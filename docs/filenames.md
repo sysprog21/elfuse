@@ -377,7 +377,9 @@ itself may fall through to the host when the sysroot does not have it. A path
 arrived at through a link keeps that fallback only for a lookup through absolute
 links: through a relative one, anything able to write a symlink into the tree
 could otherwise hand the guest a file from outside it, and a create through a
-link the resolver follows could make a new host file.
+link the resolver follows could make a new host file. The resolver does not
+follow a link that ends the name of an `open` with `O_CREAT`, which
+`docs/internals.md` lists with the other differences from Linux.
 
 A file in the sysroot that cuts short a walk through a link makes the name
 `ENOTDIR`, as on Linux, whatever the host holds. Otherwise, outside those

@@ -1851,19 +1851,29 @@ test-usb-sysfs-sysroot: $(ELFUSE_BIN) $(TEST_DIR)/test-usb-sysfs-sysroot
 	$(USB_SYSFS_BACKING)
 
 # The backing run. The lane makes the links to the host directory, whose path
-# only it knows. A '..' stops at the guest root, so both hrel targets name the
-# host directory by its absolute path in the guest, which has to lie outside
-# every root the sysroot keeps, such as /tmp and /etc, so a TMPDIR under /tmp is
-# taken by its host path.
+# only it knows, and cl, clb and mx, whose checks want an absolute target,
+# which elfuse would store as a relative one if the guest wrote it. A '..'
+# stops at the guest root, so both hrel targets name the host directory by its
+# absolute path in the guest, which has to lie outside every root the sysroot
+# keeps, such as /tmp and /etc, so a TMPDIR under /tmp is taken by its physical
+# path. clb links to a host file for the XFAIL rows, which the lane reports.
 USB_SYSFS_BACKING = tmpdir=$$(cd "$$tmpdir" && pwd -P); \
-	mkdir -p "$$tmpdir/host" "$$sysroot/lk"; \
-	: > "$$tmpdir/host/f"; \
+	mkdir -p "$$tmpdir/host" "$$sysroot/lk" \
+		"$$sysroot/dev/bus/usb"; : > "$$tmpdir/host/f"; \
 	ln -s "../..$$tmpdir/host" "$$sysroot/dev/bus/hrel"; \
 	ln -s "..$$tmpdir/host" "$$sysroot/lk/hrel"; \
 	ln -s "$$tmpdir/host" "$$sysroot/dev/bus/habs"; \
 	ln -s "$$tmpdir/host" "$$sysroot/lk/habs"; \
+	ln -s /lk/cf "$$sysroot/dev/bus/cl"; \
+	ln -s "$$tmpdir/cfb" "$$sysroot/dev/bus/clb"; \
+	ln -s /proc/self/fd/1 "$$sysroot/dev/bus/mx"; \
 	ELFUSE_USB_FIXTURE=1 $(ELFUSE_BIN) --sysroot "$$sysroot" \
-		$(TEST_DIR)/test-usb-sysfs-sysroot backing
+		$(TEST_DIR)/test-usb-sysfs-sysroot backing; \
+	if [ -e "$$tmpdir/cfb" ]; then \
+		printf "XFAIL: openat2 of clb made the host file it links to, outside the sysroot\n"; \
+	else \
+		printf "XFAIL: openat2 of clb made no host file, the recorded value moved\n"; \
+	fi
 
 # The sysroot resolvers take their byte-exact walk only on a case-sensitive
 # volume, which the default macOS one is not, so check runs this over a scratch

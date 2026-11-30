@@ -824,11 +824,15 @@ static int open_nonblocking_writer(int dirfd,
     }
 }
 
+/* @walk_flags may hold PATH_TR_CREATE_FOLLOW, which lets the path layer follow
+ * a link ending an O_CREAT name, and PATH_TR_NO_MAGICLINKS.
+ */
 int64_t sys_openat_path(guest_t *g,
                         int dirfd,
                         const char *pathp,
                         int linux_flags,
-                        int mode)
+                        int mode,
+                        unsigned int walk_flags)
 {
     /* Linux rejects O_DIRECTORY|O_CREAT while it is still building the open
      * flags, before the path is resolved and before the dirfd is validated:
@@ -859,8 +863,12 @@ int64_t sys_openat_path(guest_t *g,
     path_translation_t tx;
     unsigned int tx_flags =
         (linux_flags & LINUX_O_NOFOLLOW) ? PATH_TR_NOFOLLOW : PATH_TR_NONE;
-    if (linux_flags & LINUX_O_CREAT)
+    if (linux_flags & LINUX_O_CREAT) {
         tx_flags = PATH_TR_CREATE | PATH_TR_CREATE_PARENTS;
+        if (!(linux_flags & (LINUX_O_EXCL | LINUX_O_NOFOLLOW)))
+            tx_flags |= walk_flags & PATH_TR_CREATE_FOLLOW;
+    }
+    tx_flags |= walk_flags & PATH_TR_NO_MAGICLINKS;
     if (path_translate_at(dirfd, pathp, tx_flags, &tx) < 0)
         return linux_errno();
 
@@ -1043,7 +1051,7 @@ int64_t sys_openat_path(guest_t *g,
             path_might_use_open_intercept(rebased)) {
             host_fd_ref_close(&dir_ref);
             return sys_openat_path(g, LINUX_AT_FDCWD, rebased, linux_flags,
-                                   mode);
+                                   mode, walk_flags);
         }
         errno = ENOENT;
     }
@@ -1075,7 +1083,8 @@ int64_t sys_openat(guest_t *g,
     if (guest_read_path(g, path_gva, short_path, sizeof(short_path), path,
                         sizeof(path), &pathp) < 0)
         return -LINUX_EFAULT;
-    return sys_openat_path(g, dirfd, pathp, linux_flags, mode);
+    return sys_openat_path(g, dirfd, pathp, linux_flags, mode,
+                           PATH_TR_CREATE_FOLLOW);
 }
 
 static bool stat_identity_has_open_fd(const struct stat *target)

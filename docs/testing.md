@@ -723,6 +723,9 @@ whose parent closes its copy of the fd before the backing has been drained
 answers with its primary alone, because the backing half belongs to a stream
 that has gone. Both rows are load-bearing in pairs -- neither number alone
 separates the answers the site could give -- so both are printed.
+`test-usb-sysfs-sysroot` records an `openat2` with `O_CREAT` through a sysroot
+link to a host file, which elfuse leaves to the host to follow, and its lane
+says whether the host file was made.
 
 `test-usbdev-ioctl-departed` is the same idea with the recording moved out of
 the lane and into data. Its rows are generated from

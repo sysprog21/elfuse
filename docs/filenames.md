@@ -370,18 +370,26 @@ component is, and only the last one honors a caller's request not to. So
 ### A link may not leave the sysroot
 
 An absolute target resolves against the sysroot, exactly as the same path typed
-by the guest would, which is what a chroot-like tree owes. It does not,
-however, inherit the host fallback that a typed path gets. A path the guest
-names itself may fall through to the host when the sysroot does not have it; a
-path arrived at by following a link may not, because anything able to write a
-symlink into the tree could otherwise hand the guest a file from outside it.
+by the guest would, which is what a chroot-like tree owes. Outside the temp
+roots, such as `/tmp`, and the guest system directories, such as `/usr` and
+`/etc` apart from `/etc/hosts` and `/etc/resolv.conf`, a path the guest names
+itself may fall through to the host when the sysroot does not have it. A path
+arrived at through a link keeps that fallback only for a lookup through absolute
+links: through a relative one, anything able to write a symlink into the tree
+could otherwise hand the guest a file from outside it, and a create through a
+link the resolver follows could make a new host file.
 
-A link whose target the sysroot does not hold therefore ends one of two ways:
+A file in the sysroot that cuts short a walk through a link makes the name
+`ENOTDIR`, as on Linux, whatever the host holds. Otherwise, outside those
+roots, a link whose target the sysroot does not hold ends one of these ways:
 
 - the host has nothing there either, so the link simply dangles and the guest
   gets `ENOENT`
 - the host does have something there, which is the escape the rule exists to
-  stop, and the guest gets `ELOOP`
+  stop: the guest gets `ELOOP` after a relative link, and for a create whose
+  parent only the host holds
+- the host does have it and every link followed was absolute, so a lookup
+  reaches the host's file
 
 Operations that do not follow are untouched throughout: `lstat`, `readlink`,
 `unlink`, `rename`, and `linkat` without `AT_SYMLINK_FOLLOW` all keep seeing the

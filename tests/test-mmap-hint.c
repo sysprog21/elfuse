@@ -14,7 +14,9 @@
 #include <fcntl.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 #include "test-harness.h"
@@ -133,9 +135,79 @@ static void test_shared_file_hint_falls_back_from_2m_alignment(void)
     munmap(anchor, page);
 }
 
-int main(void)
+static void test_fixed_anon_reuse(void)
 {
+    TEST(
+        "large private remap clears the requested bytes and preserves "
+        "neighbors");
+    const size_t page = (size_t) sysconf(_SC_PAGESIZE);
+    const size_t size = 2 * 1024 * 1024 + 3 * page;
+    uint8_t *base = mmap(NULL, size, PROT_READ | PROT_WRITE,
+                         MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED) {
+        FAIL("initial mmap failed");
+        return;
+    }
+    memset(base, 0x57, size);
+    uint8_t *start = base + page;
+    size_t length = size - 2 * page;
+    if (mmap(start, length, PROT_READ | PROT_WRITE,
+             MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) != start) {
+        FAIL("private remap failed");
+    } else {
+        size_t i;
+        for (i = 0; i < size; i++) {
+            uint8_t expected = (i < page || i >= size - page) ? 0x57 : 0;
+            if (base[i] != expected)
+                break;
+        }
+        EXPECT_TRUE(i == size, "remap bytes or neighboring pages differ");
+    }
+    munmap(base, size);
+}
+
+/* The aligned interior should stay unallocated when just the ends are used.
+ * Leave half the allocation as headroom for the vCPU and page tables.
+ */
+static void test_sparse_residency(void)
+{
+    TEST("sparse mmap limits resident growth");
+    const size_t length = 128UL << 20;
+    struct rusage before, after;
+    if (getrusage(RUSAGE_SELF, &before) < 0 || before.ru_maxrss <= 0) {
+        FAIL("initial peak RSS unavailable");
+        return;
+    }
+
+    volatile uint8_t *p = mmap(NULL, length, PROT_READ | PROT_WRITE,
+                               MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) {
+        FAIL("private mmap failed");
+        return;
+    }
+    p[0] = 1;
+    p[length - 1] = 2;
+    if (getrusage(RUSAGE_SELF, &after) < 0 ||
+        after.ru_maxrss < before.ru_maxrss) {
+        FAIL("final peak RSS unavailable");
+    } else {
+        long growth = after.ru_maxrss - before.ru_maxrss;
+        EXPECT_TRUE(growth < (long) (length / 2 / 1024),
+                    "lightly touched mapping materialized its backing");
+        printf("    peak RSS grew by %ld KiB for a %zu MiB mapping\n", growth,
+               length >> 20);
+    }
+    munmap((void *) p, length);
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 2 && strcmp(argv[1], "--sparse-rss") == 0) {
+        test_sparse_residency();
+        return fails ? 1 : 0;
+    }
     test_low_hint_exact();
+    test_fixed_anon_reuse();
     test_shared_file_hint_falls_back_from_2m_alignment();
     SUMMARY("test-mmap-hint");
     return fails ? 1 : 0;

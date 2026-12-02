@@ -339,6 +339,15 @@ That has a few direct implications:
   [internals.md](internals.md), section "USB Device Passthrough", for the
   per-ioctl gaps.
 
+## Sparse anonymous mappings
+
+Set `ELFUSE_SPARSE_ZERO=1` to reclaim the backing storage of large private
+anonymous mappings as elfuse clears them. The fast path uses full host pages
+in the file-backed guest slab. Small mappings, file overlays and filesystems
+that cannot punch holes use ordinary memory clearing. This reduces resident
+memory for sparsely touched allocations. Repeatedly recycling the same range
+can cost more time than clearing it in memory.
+
 ## Diagnostic Environment Variables
 
 Off by default, and useful when a guest misbehaves rather than in normal use:

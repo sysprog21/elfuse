@@ -3556,6 +3556,40 @@ static void mmap_mark_shared_file_region(guest_t *g,
         mark_region_backing_ro(g, result_off, result_off + length);
 }
 
+/* Anonymous pages may reuse dirty slab storage. On a clone-backed slab a
+ * punched host-page interior reads as zero and consumes no new file blocks. An
+ * overlay may cover more than its guest region on a 16 KiB host.
+ */
+static void mmap_zero_slab(guest_t *g, uint64_t off, uint64_t length, int flags)
+{
+    uint8_t *base = g->host_base;
+    const int private_anon = LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS;
+    if ((flags & (LINUX_MAP_SHARED | private_anon)) == private_anon &&
+        length >= (1ULL << 20) && g->shm_fd >= 0) {
+        const char *opt = getenv("ELFUSE_SPARSE_ZERO");
+        if (opt && strcmp(opt, "1") == 0) {
+            uint64_t page = host_page_size_cached();
+            uint64_t first = ALIGN_UP(off, page);
+            uint64_t end = ALIGN_DOWN(off + length, page);
+            for (int i = 0; i < g->nregions; i++) {
+                const guest_region_t *r = &g->regions[i];
+                if (r->overlay_active && r->overlay_start < end &&
+                    first < r->overlay_end)
+                    goto clear;
+            }
+            fpunchhole_t hole = {.fp_offset = (off_t) first,
+                                 .fp_length = (off_t) (end - first)};
+            if (first < end && fcntl(g->shm_fd, F_PUNCHHOLE, &hole) == 0) {
+                memset(base + off, 0, first - off);
+                memset(base + end, 0, off + length - end);
+                return;
+            }
+        }
+    }
+clear:
+    memset(base + off, 0, length);
+}
+
 /* Commit a MAP_FIXED mapping over [result_off, result_off + length) after
  * mmap_fixed_prepare: drop the overlays and region records it replaces, bring
  * the page tables and permissions in line, and fill the memory (zero for
@@ -3625,7 +3659,7 @@ static int64_t mmap_fixed_commit(guest_t *g,
          * first).
          */
         if (flags & LINUX_MAP_ANONYMOUS) {
-            memset((uint8_t *) g->host_base + result_off, 0, length);
+            mmap_zero_slab(g, result_off, length, flags);
         } else if (fd >= 0 && (flags & LINUX_MAP_SHARED) &&
                    (result_off % host_page_size_cached() == 0) &&
                    ((uint64_t) offset % host_page_size_cached() == 0)) {
@@ -3682,7 +3716,8 @@ static int64_t mmap_fixed_commit(guest_t *g,
 static int mmap_extend_fresh(guest_t *g,
                              uint64_t result_off,
                              uint64_t length,
-                             int prot)
+                             int prot,
+                             int flags)
 {
     /* Extend page tables for this specific allocation range only.
      * guest_extend_page_tables skips already-mapped blocks, so calling it on
@@ -3735,7 +3770,7 @@ static int mmap_extend_fresh(guest_t *g,
     }
 
     /* Zero the mapped region */
-    memset((uint8_t *) g->host_base + result_off, 0, length);
+    mmap_zero_slab(g, result_off, length, flags);
     return 0;
 }
 
@@ -4021,7 +4056,7 @@ static int64_t mmap_tagged(guest_t *g,
         guest_invalidate_ptes(g, result_off, result_off + length);
 
     if (!is_prot_none && !is_fixed && !is_noreserve &&
-        mmap_extend_fresh(g, result_off, length, prot) < 0) {
+        mmap_extend_fresh(g, result_off, length, prot, flags) < 0) {
         mmap_fresh_dispose(&fresh);
         return -LINUX_ENOMEM;
     }

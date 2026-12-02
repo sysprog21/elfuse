@@ -38,7 +38,6 @@ FIXTURES="${FIXTURES_DIR:-externals/test-fixtures}"
 STATICBIN_LONG="${FIXTURES}/x86_64-musl/staticbin/bin"
 ROSETTA_PATH="${MATRIX_ROSETTA_TRANSLATOR:-/Library/Apple/usr/libexec/oah/RosettaLinux/rosetta}"
 
-SHORTDIR=/tmp/elfuse-r
 STATICBIN=""
 
 # Shared report_pass / report_fail / report_skip + Results: summary emitter.
@@ -102,8 +101,8 @@ fi
 
 require_timeout
 
-rm -rf "$SHORTDIR"
-mkdir -p "$SHORTDIR"
+SHORTDIR=$(mktemp -d /tmp/elfuse-r.XXXXXX)
+trap 'rm -rf "$SHORTDIR"' EXIT
 staticbin_abs="$(cd "$STATICBIN_LONG" && pwd)"
 STATICBIN="$staticbin_abs"
 
@@ -114,7 +113,6 @@ STATICBIN="$staticbin_abs"
 # tests are meant to exercise.
 export HOME="$SHORTDIR"
 
-trap 'rm -rf "$SHORTDIR"' EXIT
 
 printf 'elfuse:    %s\n' "$ELFUSE"
 printf 'fixtures:  %s\n' "$STATICBIN"
@@ -252,6 +250,34 @@ elif [ "$env_warm_rc" = "124" ]; then
 else
     report_fail "env-execve-warm: rc=$env_warm_rc (expected 0)"
 fi
+
+# Give BusyBox a fixed segment above both default mmap arenas without allocating
+# a multi-gigabyte fixture. Rosetta reserves the intervening span.
+large="$SHORTDIR/busybox"
+python3 - "$STATICBIN/busybox" "$large" <<'PYTHON'
+import struct
+import sys
+from pathlib import Path
+
+data = bytearray(Path(sys.argv[1]).read_bytes())
+offset = struct.unpack_from("<Q", data, 32)[0]
+size, count = struct.unpack_from("<HH", data, 54)
+for index in range(count):
+    pos = offset + index * size
+    if struct.unpack_from("<I", data, pos)[0] == 4:  # replace PT_NOTE
+        address = 9 << 30
+        struct.pack_into("<IIQQQQQQ", data, pos, 1, 4, 0, address, address,
+                         1, 4096, 4096)
+        break
+else:
+    raise ValueError("the static BusyBox fixture has no note header")
+path = Path(sys.argv[2])
+path.write_bytes(data)
+path.chmod(0o755)
+PYTHON
+run_static_check "large-image-fork-exec" "^large-image-ok$" 0 "$large" sh -c \
+    '("$1" true) & child=$!; wait "$child" || exit 1; exec "$1" echo large-image-ok' \
+    sh "$large"
 
 # Summary
 

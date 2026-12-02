@@ -162,10 +162,18 @@ int elfuse_launch(const launch_args_t *args)
     if (args->has_creds)
         proc_set_initial_ids(args->uid, args->gid);
 
-    if (guest_bootstrap_prepare(
-            &g, args->elf_path, elf_host_temp, elf_guest_path, args->sysroot,
-            args->guest_argc, args->guest_argv, envp_use, shim_bin,
-            shim_bin_len, args->verbose, &guest_initialized, &boot) < 0)
+    int image_fd = elf_open_image(args->elf_path, false);
+    if (image_fd < 0) {
+        log_error("cannot open %s: %s", args->elf_path, strerror(errno));
+        goto fail;
+    }
+    int result = guest_bootstrap_prepare(
+        &g, &image_fd, args->elf_path, elf_host_temp, elf_guest_path,
+        args->sysroot, args->guest_argc, args->guest_argv, envp_use, shim_bin,
+        shim_bin_len, args->verbose, &guest_initialized, &boot);
+    if (image_fd >= 0)
+        close(image_fd);
+    if (result < 0)
         goto fail;
 
     /* A FUSE-materialized temp has been loaded; drop it once the guest has its

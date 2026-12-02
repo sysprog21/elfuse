@@ -633,6 +633,26 @@ fail:
     return -1;
 }
 
+int elf_open_image(const char *path, bool nofollow)
+{
+    int flags = O_RDONLY | O_CLOEXEC;
+    if (nofollow)
+        flags |= O_NOFOLLOW;
+    int fd = open(path, flags);
+    if (fd < 0 || fd > STDERR_FILENO)
+        return fd;
+
+    /* The guest inherits the host's standard streams. Keep the image out of
+     * those slots when the launcher starts with a closed stream.
+     */
+    int image_fd = fcntl(fd, F_DUPFD_CLOEXEC, STDERR_FILENO + 1);
+    int saved_errno = errno;
+    close(fd);
+    if (image_fd < 0)
+        errno = saved_errno;
+    return image_fd;
+}
+
 int elf_load(const char *path, elf_info_t *info)
 {
     int fd = open(path, O_RDONLY | O_CLOEXEC);

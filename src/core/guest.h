@@ -20,6 +20,7 @@
 #pragma once
 
 #include <Hypervisor/Hypervisor.h>
+#include "core/elf.h"
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -491,6 +492,9 @@ typedef struct {
      * in the same process) cannot cross-pollute each other's allocator state.
      */
     uint64_t mmap_rw_gap_hint, mmap_rx_gap_hint;
+    /* Runtime arena floors and the limit of the initially mapped heap. */
+    uint64_t mmap_rx_base, mmap_rw_base;
+    uint64_t brk_premap_end;
 
     uint64_t ttbr0; /* TTBR0 value (IPA of L0 page table) */
     uint64_t ttbr1; /* TTBR1 value (IPA of L0 kernel page table; 0 if unused) */
@@ -819,6 +823,13 @@ bool guest_image_placement(uint64_t load_max,
  * fields untouched when it does.
  */
 bool guest_place_image(guest_t *g, uint64_t load_max);
+
+/* Check the Rosetta layout against the guest arena limit. An optional output
+ * guest receives the layout only after the entire placement fits.
+ */
+bool guest_rosetta_image_placement(const elf_info_t *target,
+                                   uint64_t limit,
+                                   guest_t *out);
 
 /* The runtime infrastructure reserve, [interp_base - INFRA_RESERVE,
  * interp_base): page table pool, shim text and shim data.

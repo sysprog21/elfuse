@@ -262,6 +262,52 @@ bool guest_place_image(guest_t *g, uint64_t load_max)
     return true;
 }
 
+/* Rosetta reserves the span of a fixed-address executable before mapping its
+ * segments. A reservation that covers the stack or a seeded mmap arena fails
+ * even if the overlapping address falls between two PT_LOADs.
+ */
+bool guest_rosetta_image_placement(const elf_info_t *target,
+                                   uint64_t limit,
+                                   guest_t *out)
+{
+    uint64_t lo = target->load_min, hi = target->load_max;
+    uint64_t brk = BRK_BASE_DEFAULT, stack = STACK_TOP_DEFAULT;
+    uint64_t rx = MMAP_RX_BASE, rw = MMAP_BASE, brk_end = MMAP_RX_BASE;
+    /* The seeded heap, stack and RX arena form one contiguous window. */
+    bool overlaps = (lo < MMAP_RX_INITIAL_END && brk < hi) ||
+                    (lo < MMAP_INITIAL_END && rw < hi);
+    uint64_t image_end;
+    if (target->e_type == ET_EXEC && !align_up_ok(hi, BLOCK_2MIB, &image_end))
+        return false;
+    if (target->e_type == ET_EXEC && overlaps) {
+        /* Preserve the default distances from the break to the stack and
+         * executable arena. Keep the writable arena at its usual address while
+         * the relocated executable arena still fits below it.
+         */
+        brk = image_end;
+        uint64_t shift = brk - BRK_BASE_DEFAULT;
+        if (!window_fits(shift, MMAP_RX_INITIAL_END, limit))
+            return false;
+        stack = shift + STACK_TOP_DEFAULT;
+        rx = shift + MMAP_RX_BASE;
+        brk_end = stack - STACK_SIZE;
+        if (rx + BLOCK_2MIB > rw) {
+            if (!window_fits(shift, MMAP_INITIAL_END, limit))
+                return false;
+            rw = shift + MMAP_BASE;
+        }
+    }
+    if (out) {
+        out->brk_base = out->brk_current = brk;
+        out->stack_top = stack;
+        out->stack_base = stack - STACK_SIZE;
+        out->brk_premap_end = brk_end;
+        out->mmap_rx_base = out->mmap_rx_next = rx;
+        out->mmap_rw_base = out->mmap_next = rw;
+    }
+    return true;
+}
+
 /* Compute infrastructure placement from guest_size. */
 static bool compute_infra_layout(guest_t *g)
 {
@@ -449,6 +495,9 @@ int guest_init(guest_t *g, uint64_t size, uint32_t ipa_bits)
     g->brk_current = BRK_BASE_DEFAULT;
     g->mmap_next = MMAP_BASE;
     g->mmap_rx_next = MMAP_RX_BASE;
+    g->mmap_rx_base = MMAP_RX_BASE;
+    g->mmap_rw_base = MMAP_BASE;
+    g->brk_premap_end = MMAP_RX_BASE;
 
     /* Query the maximum IPA size supported by the hardware/kernel. macOS 15+ on
      * Apple Silicon reports 40 bits (1TiB). Older versions or fallback yields
@@ -636,6 +685,9 @@ int guest_init_from_shm(guest_t *g,
     g->brk_current = BRK_BASE_DEFAULT;
     g->mmap_next = MMAP_BASE;
     g->mmap_rx_next = MMAP_RX_BASE;
+    g->mmap_rx_base = MMAP_RX_BASE;
+    g->mmap_rw_base = MMAP_BASE;
+    g->brk_premap_end = MMAP_RX_BASE;
     g->guest_size = size;
     g->ipa_bits = ipa_bits;
 
@@ -1853,6 +1905,9 @@ void guest_reset(guest_t *g)
     g->mmap_end = MMAP_INITIAL_END;
     g->mmap_rx_next = MMAP_RX_BASE;
     g->mmap_rx_end = MMAP_RX_INITIAL_END;
+    g->mmap_rx_base = MMAP_RX_BASE;
+    g->mmap_rw_base = MMAP_BASE;
+    g->brk_premap_end = MMAP_RX_BASE;
     g->mmap_rw_gap_hint = 0;
     g->mmap_rx_gap_hint = 0;
     g->ttbr0 = 0;
@@ -1917,16 +1972,16 @@ int guest_get_used_regions(const guest_t *g,
      * contain PROT_NONE pages (zero-fill, no cost to copy). This is
      * conservative but correct for fork state transfer.
      */
-    if (n < max && g->mmap_next > MMAP_BASE) {
-        out[n].offset = MMAP_BASE;
-        out[n].size = g->mmap_next - MMAP_BASE;
+    if (n < max && g->mmap_next > g->mmap_rw_base) {
+        out[n].offset = g->mmap_rw_base;
+        out[n].size = g->mmap_next - g->mmap_rw_base;
         n++;
     }
 
     /* mmap RX region (code mappings from dynamic linker) */
-    if (n < max && g->mmap_rx_next > MMAP_RX_BASE) {
-        out[n].offset = MMAP_RX_BASE;
-        out[n].size = g->mmap_rx_next - MMAP_RX_BASE;
+    if (n < max && g->mmap_rx_next > g->mmap_rx_base) {
+        out[n].offset = g->mmap_rx_base;
+        out[n].size = g->mmap_rx_next - g->mmap_rx_base;
         n++;
     }
 

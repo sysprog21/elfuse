@@ -203,18 +203,6 @@ static void exec_cleanup_inputs(exec_ctx_t *c)
     free(c->envp_buf);
 }
 
-/* Open an execve image (binary or interpreter). For a shm redirect, force
- * O_NOFOLLOW so a symlink leaf cannot point the exec at a host file; a real
- * binary in /dev/shm still opens. See dev_shm_resolve_path().
- */
-static int exec_open_image(const char *host_path, bool shm_nofollow)
-{
-    int oflags = O_RDONLY | O_CLOEXEC;
-    if (shm_nofollow)
-        oflags |= O_NOFOLLOW;
-    return open(host_path, oflags);
-}
-
 static int exec_resolve_guest_host_path(const char *guest_path,
                                         char *host_path,
                                         size_t host_path_sz,
@@ -261,7 +249,7 @@ static int exec_resolve_guest_host_path(const char *guest_path,
  * would fail to launch.
  *
  * A shm redirect is probed without following the leaf, because that is the rule
- * exec_open_image then opens under. access(2) follows, so a symlink in the shm
+ * elf_open_image then opens under. access(2) follows, so a symlink in the shm
  * backing directory would answer "usable" for a path the O_NOFOLLOW open
  * refuses with ELOOP, and the fallback that would have found the loader is
  * skipped. Elsewhere following is right: an interpreter is routinely a symlink,
@@ -692,7 +680,7 @@ static int64_t exec_preload_interp(const guest_t *g,
 
     log_debug("execve: pre-validating interpreter: %s", interp->resolved);
 
-    interp->fd = exec_open_image(interp->resolved, shm);
+    interp->fd = elf_open_image(interp->resolved, shm);
     if (interp->fd < 0) {
         log_error("execve: failed to open interpreter: %s", interp->resolved);
         return linux_errno();
@@ -1338,7 +1326,9 @@ static void exec_enter_new_image(hv_vcpu_t vcpu,
 static void exec_enter_rosetta_image(hv_vcpu_t vcpu,
                                      guest_t *g,
                                      bool verbose,
+                                     int *image_fd,
                                      const char *path_host,
+                                     const elf_info_t *target,
                                      const char *owned_rosetta_temp,
                                      const char *path,
                                      int argc,
@@ -1360,8 +1350,8 @@ static void exec_enter_rosetta_image(hv_vcpu_t vcpu,
     }
     uint64_t r_entry = 0, r_sp = 0, r_ttbr0 = 0;
     if (guest_bootstrap_rosetta_post_reset(
-            g, path_host, owned_rosetta_temp != NULL, path, argc,
-            (const char **) argv, envp, shim_size, false, &r_entry, &r_sp,
+            g, image_fd, path_host, owned_rosetta_temp != NULL, path, target,
+            argc, (const char **) argv, envp, shim_size, false, &r_entry, &r_sp,
             &r_ttbr0) < 0) {
         /* Post-PNR fatal failure. The temp flag was cleared up front so
          * exec_cleanup_inputs would be a no-op, and rosettad never reached its
@@ -1639,7 +1629,7 @@ static int64_t exec_validate_image(guest_t *g,
             return -LINUX_ENOEXEC;
         }
 
-        /* rosetta_finalize pre-opens the x86_64 binary at a guest fd >= 3 past
+        /* rosetta_finalize installs the x86_64 binary at a guest fd >= 3 past
          * the point of no return, where an EMFILE would be fatal. The guest fd
          * ceiling is far below the host limit, so a guest can fill its table
          * without the pre-PNR elf_load host open failing first. Reject here
@@ -1649,6 +1639,10 @@ static int64_t exec_validate_image(guest_t *g,
             log_error("execve: no free guest fd for the Rosetta binary: %s",
                       path);
             return -LINUX_EMFILE;
+        }
+        if (!guest_rosetta_image_placement(elf_info, g->mmap_limit, NULL)) {
+            log_error("execve: %s leaves no room for the Rosetta layout", path);
+            return -LINUX_ENOEXEC;
         }
         target_is_rosetta = true;
     }
@@ -2041,7 +2035,7 @@ static int64_t exec_follow_shebangs(exec_ctx_t *c, bool *is_script)
 
         /* Close old fd and open the new interpreter */
         close(c->exec_fd);
-        c->exec_fd = exec_open_image(c->path_host, c->path_host_shm);
+        c->exec_fd = elf_open_image(c->path_host, c->path_host_shm);
         if (c->exec_fd < 0) {
             err = linux_errno();
             return err;
@@ -2177,7 +2171,7 @@ int64_t sys_execve(hv_vcpu_t vcpu,
     /* Open the directly-executed file first and bind it to an fd to avoid
      * TOCTOU.
      */
-    c.exec_fd = exec_open_image(c.path_host, c.path_host_shm);
+    c.exec_fd = elf_open_image(c.path_host, c.path_host_shm);
     if (c.exec_fd < 0) {
         err = linux_errno();
         goto fail;
@@ -2304,9 +2298,9 @@ int64_t sys_execve(hv_vcpu_t vcpu,
             c.interp_host_temp = false;
         }
 
-        exec_enter_rosetta_image(vcpu, g, verbose, c.path_host,
-                                 owned_rosetta_temp, c.path, c.argc, c.argv,
-                                 c.envp, shim_size);
+        exec_enter_rosetta_image(vcpu, g, verbose, &c.exec_fd, c.path_host,
+                                 &elf_info, owned_rosetta_temp, c.path, c.argc,
+                                 c.argv, c.envp, shim_size);
         free(temp_str);
         if (c.exec_fd >= 0)
             close(c.exec_fd);

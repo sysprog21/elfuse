@@ -13,10 +13,9 @@
  *   (0x800000000000). The primary-buffer placement is required because HVF o
  *   Apple Silicon caps Stage-2 hv_vm_map at the hardware-default IPA width (36
  *   bits on M1), so a separate high-IPA mapping is not viable.
- * - rosetta_finalize() runs after guest_build_page_tables(), installing TTBR0
- *   kbuf user-VA alias, builds the vDSO, registers semantic regions for
- *   /proc/self/maps, pre-opens the x86_64 binary at the lowest free guest fd
- *   >= 3, constructs binfmt_misc-style argv, and refreshes proc state.
+ * - rosetta_finalize() installs the kbuf alias after page-table setup.
+ *   It assigns the validated image the lowest free guest fd >= 3, builds the
+ *   binfmt_misc argument vector, and publishes the command line.
  *
  * Bootstrap-side wiring (placement, kbuf, page-tables, binary fd, binfmt argv,
  * TTBR0 kbuf alias, VZ probe ioctls, rosettad socket bridge and AOT cache) is
@@ -69,13 +68,7 @@
 #define ROSETTA_VZ_SIG_LEN 69
 #define ROSETTAD_SOCKET_PATH "/run/rosettad/rosetta.sock"
 
-/* Record the x86_64 binary path for both Rosetta consumers:
- * - VZ_CAPS exposes a 42-byte inline path field to rosetta itself. When the
- *   original host path is longer, publish a short runtime alias instead of a
- *   truncated string.
- * - The host-side translate subprocess needs the full original path. Subsequent
- * calls overwrite the previous value (execve into a different x86_64 binary).
- */
+/* Publish the VZ_CAPS fd alias and retain the original host path. */
 void rosettad_set_binary_path(const char *path,
                               bool take_ownership,
                               int bin_guest_fd);
@@ -190,16 +183,12 @@ int rosetta_prepare(guest_t *g,
                     bool verbose,
                     rosetta_result_t *result);
 
-/* Second-pass rosetta setup, runs after guest_build_page_tables(): install the
- * TTBR0 user-VA alias for the kbuf, pre-open the x86_64 binary at the lowest
- * free guest fd >= 3 (returned via out_execfd for AT_EXECFD), build the
- * binfmt_misc argv ([ROSETTA_PATH, binary, original argv[1..]]) for
- * build_linux_stack to consume, and refresh proc state. The remaining runtime
- * blocker after this stage is high-VA mmap support for Rosetta's own internal
- * fixed-address allocations.
+/* Install the kbuf alias and transfer the validated image to the guest fd
+ * table. On success, *image_fd is -1 and *out_execfd is the guest's AT_EXECFD.
+ * The caller retains *image_fd on failure.
  */
 int rosetta_finalize(guest_t *g,
-                     hv_vcpu_t vcpu,
+                     int *image_fd,
                      const char *binary_host_path,
                      bool binary_host_path_temp,
                      const char *binary_guest_path,

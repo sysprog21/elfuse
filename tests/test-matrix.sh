@@ -633,18 +633,22 @@ test_pipe()
     pipe_report "$label" "$pattern" "$rc" "$output"
 }
 
-# test_held_stdin <runner> <label> <regex> <cmd...>: like test_pipe, but fd 0 is
-# an empty pipe whose writer stays open while the guest runs, a description the
-# guest did not create.
+# test_held_stdin <runner> <label> <regex> <input> <cmd...>: like test_pipe, but
+# the writer of the fd 0 pipe stays open after <input> while the guest runs, a
+# description the guest did not create.
 test_held_stdin()
 {
-    local runner="$1" label="$2" pattern="$3"
-    shift 3
+    local runner="$1" label="$2" pattern="$3" input="$4"
+    shift 4
 
     maybe_qemu_skip "$runner" "$label" && return
 
     local output rc
-    if output=$($runner "$@" < <(sleep 30)); then rc=0; else rc=$?; fi
+    if output=$($runner "$@" < <(printf '%s' "$input"; sleep 30)); then
+        rc=0
+    else
+        rc=$?
+    fi
     pipe_report "$label" "$pattern" "$rc" "$output"
 }
 
@@ -936,7 +940,9 @@ run_unit_tests()
         "$bindir/test-synthetic-wait-signal"
     test_check "$runner" "test-sigpipe" "0 failed" "$bindir/test-sigpipe"
     test_held_stdin "$runner" "splice SPLICE_F_NONBLOCK on held stdin" \
-        "stdin splice: EAGAIN" "$bindir/test-io-opt" stdin
+        "stdin splice: EAGAIN" "" "$bindir/test-io-opt" stdin
+    test_held_stdin "$runner" "splice short count from held stdin" \
+        "stdin splice: 5 bytes" "hello" "$bindir/test-io-opt" stdin-short
 
     printf "\nNegative tests\n"
     test_check "$runner" "test-negative" "0 failed" "$bindir/test-negative"

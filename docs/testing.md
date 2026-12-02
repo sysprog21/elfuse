@@ -526,13 +526,13 @@ they verify, are:
   rootfs (see `glibc-hello` / `glibc-hello-via-ldso` and
   `env-execve`).
 
-- `tests/test-rosetta-statics.sh` (20): `echo`, `true`, `false`,
+- `tests/test-rosetta-statics.sh` (21 in the floor): `echo`, `true`, `false`,
   `printenv`, `expr-zero`, `expr-mul`, `basename`, `dirname`,
   `stat-self`, `factor`, `seq`, `sha256sum`, `md5sum`, `uname-m`, `arch`,
   `busybox-arch-subcommand`, `date-utc`, `id-u`, `nproc`,
-  `env-execve` -- statically-linked Alpine busybox applets,
+  `env-execve`, `large-image-fork-exec` -- statically-linked Alpine busybox applets,
   exercising VZ ioctl gate, `/proc/self/exe` redirect, high-VA mmap,
-  and the kbuf alias.
+  and the kbuf alias. The suite also runs `env-execve-warm`, for 22 results.
 
 - `tests/test-rosetta-alpine.sh` (33): `cat-fruits-first-line`,
   `wc-l-fruits`, `wc-l-lines`, `wc-c-lines`, `ls-data`, `stat-data`,
@@ -584,7 +584,11 @@ they verify, are:
   per-thread `TPIDR_EL0` setup on additional threads surfaces as
   isolation failure rather than as a silent crash.
 
-Total: 71 expected passes, 0 expected failures.
+The seven suites contribute a floor of 72 passes with the translator installed.
+
+The statics suite also checks a fixed-address executable spanning the default
+stack and both mmap arenas. Its BusyBox shell forks, waits, and executes
+another copy to check that image placement survives both transitions.
 
 ### Per-Host Baseline Capture
 
@@ -594,15 +598,13 @@ different paths under different IPA widths:
 
 - `apple-m1-m2`: 36-bit native IPA, exercises the overflow-segment
   path. Captured on this codebase against Apple M1 hardware
-  (MacBookAir10,1). The seven sub-suites land at 71/0/0.
+  (MacBookAir10,1). The original seven-suite baseline was 71 passes.
 
 - `apple-m3-plus`: 40-bit native IPA, exercises the bisected-slab
-  path (and the M5 slab-bisection variant). Currently held equal to
-  `apple-m1-m2` pending operator capture on real M3+ hardware. When
-  that capture lands, only the
-  `"elfuse-x86_64:apple-m3-plus|<min_pass>|<max_fail>"` row in the
-  `EXPECTED_BASELINES` array in `tests/test-matrix.sh` moves; the
-  M1/M2 row stays intact.
+  path (and the M5 slab-bisection variant). An Apple M5 passed 80 checks
+  with all local Rosetta fixtures. The 72-pass floor counts the required
+  cases. Raise the corresponding host row when another required case joins
+  the inventory. Optional fixtures can increase an individual run's total.
 
 - `apple-unknown`: fallback for SoC brand strings the detector does
   not recognise. Inherits the M1/M2 numbers and triggers a one-line

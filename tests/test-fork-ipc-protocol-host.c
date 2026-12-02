@@ -25,9 +25,10 @@
 #define PREVIOUS_ELFQ_MAGIC 0x454C4651U
 #define PREVIOUS_ELFR_MAGIC 0x454C4652U
 #define PREVIOUS_ELFS_MAGIC 0x454C4653U
+#define PREVIOUS_ELFT_MAGIC 0x454C4654U
 
-_Static_assert(FORK_IPC_PROTOCOL_MAGIC == 0x454C4654U,
-               "fork IPC protocol magic must remain ELFT until the next "
+_Static_assert(FORK_IPC_PROTOCOL_MAGIC == 0x454C4655U,
+               "fork IPC protocol magic must remain ELFU until the next "
                "incompatible wire-format change");
 _Static_assert(IPC_MAGIC_HEADER == FORK_IPC_PROTOCOL_MAGIC,
                "header magic must be the protocol identity");
@@ -49,6 +50,8 @@ _Static_assert(FORK_IPC_PROTOCOL_MAGIC != PREVIOUS_ELFR_MAGIC,
                "the rlimit table in the header requires rejecting ELFR peers");
 _Static_assert(FORK_IPC_PROTOCOL_MAGIC != PREVIOUS_ELFS_MAGIC,
                "the region shm_attach field requires rejecting ELFS peers");
+_Static_assert(FORK_IPC_PROTOCOL_MAGIC != PREVIOUS_ELFT_MAGIC,
+               "arena floors in the header require rejecting ELFT peers");
 _Static_assert(IPC_MAGIC_SENTINEL != FORK_IPC_PROTOCOL_MAGIC,
                "process-state sentinel must not alias the header protocol");
 

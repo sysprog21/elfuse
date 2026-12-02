@@ -49,14 +49,9 @@
 #include "syscall/internal.h" /* fd_alloc_from, fd_publish_linux_flags, FD_REGULAR */
 #include "syscall/proc.h" /* proc_set_cmdline */
 
-/* The VZ_CAPS payload only has room for a 42-byte inline path. Publish
- * /proc/self/fd/<bin_guest_fd> there when the real host path is longer so
- * rosetta sees a valid reopenable path without truncation, while the host-side
- * translator subprocess still retains the full original binary path. Both
- * buffers are read by the VZ_CAPS ioctl handler from any vCPU; writes happen
- * during rosetta_finalize on execve. A pthread_mutex covers both setter and
- * snapshot reader so a multi-vCPU guest doing concurrent execves cannot observe
- * a torn or stale string.
+/* Publish a short VZ_CAPS alias to the same open file as AT_EXECFD. Keep the
+ * original host path for diagnostics and temporary-file ownership. The mutex
+ * protects readers on other vCPUs while exec replaces the published image.
  */
 static pthread_mutex_t rosettad_path_lock = PTHREAD_MUTEX_INITIALIZER;
 static char rosettad_binary_path[PATH_MAX];
@@ -104,17 +99,10 @@ void rosettad_set_binary_path(const char *path,
     memcpy(rosettad_binary_path, path, full_n);
     rosettad_binary_path[full_n] = '\0';
 
-    const char *caps_path = path;
-    char fd_path[sizeof("/proc/self/fd/") + 11];
-    if (n >= sizeof(rosettad_caps_binary_path)) {
-        snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", bin_guest_fd);
-        caps_path = fd_path;
-        log_debug("rosetta: using %s as caps binary path for long target %s",
-                  caps_path, path);
-    }
-    size_t caps_n = strlen(caps_path);
-    memcpy(rosettad_caps_binary_path, caps_path, caps_n);
-    rosettad_caps_binary_path[caps_n] = '\0';
+    snprintf(rosettad_caps_binary_path, sizeof(rosettad_caps_binary_path),
+             "/proc/self/fd/%d", bin_guest_fd);
+    log_debug("rosetta: using %s as caps binary path for %s",
+              rosettad_caps_binary_path, path);
 
     if (take_ownership)
         str_copy_trunc(rosettad_owned_binary_path, path,
@@ -375,7 +363,7 @@ int rosetta_prepare(guest_t *g,
 }
 
 int rosetta_finalize(guest_t *g,
-                     hv_vcpu_t vcpu,
+                     int *image_fd,
                      const char *binary_host_path,
                      bool binary_host_path_temp,
                      const char *binary_guest_path,
@@ -388,11 +376,10 @@ int rosetta_finalize(guest_t *g,
                      uint64_t *out_vdso_addr,
                      int *out_execfd)
 {
-    (void) vcpu;          /* TCR_EL1 / TTBR1_EL1 set in bootstrap_create_vcpu */
     (void) out_vdso_addr; /* bootstrap drives vdso_build directly */
 
-    if (!g || !binary_host_path || !binary_guest_path || !rr || !out_argc ||
-        !out_argv || !out_execfd)
+    if (!g || !image_fd || *image_fd < 0 || !binary_host_path ||
+        !binary_guest_path || !rr || !out_argc || !out_argv || !out_execfd)
         return -1;
     *out_argc = 0;
     *out_argv = NULL;
@@ -405,21 +392,6 @@ int rosetta_finalize(guest_t *g,
      */
     const char **rosetta_argv = NULL;
     int rosetta_argc = 0;
-
-    /* Pre-open the x86_64 binary so it can be installed at a guest fd once the
-     * full setup succeeds. Rosetta locates its target via the VZ_CAPS binary
-     * path (the full guest path, or /proc/self/fd/<execfd> when that path does
-     * not fit the 42-byte inline field) plus AT_EXECFD (binfmt_misc
-     * convention). This is the first fallible step, so every goto fail below
-     * sees bin_host_fd already set (open returns -1 on failure, which the fail
-     * label treats as nothing to close).
-     */
-    int bin_host_fd = open(binary_host_path, O_RDONLY);
-    if (bin_host_fd < 0) {
-        log_error("rosetta_finalize: failed to open binary '%s': %s",
-                  binary_host_path, strerror(errno));
-        goto fail;
-    }
 
     /* Construct binfmt_misc-style argv. The lossy form is chosen here:
      *   argv = [ROSETTA_PATH, binary_path, original_argv[1..argc-1], NULL]
@@ -468,9 +440,7 @@ int rosetta_finalize(guest_t *g,
 
     /* Install the guest binary fd last so any earlier failure unwinds without
      * needing to roll back the ownership transfer. fd_alloc_from is the final
-     * fallible step; once it succeeds, the host fd is owned by the guest fd
-     * table and no goto fail must be introduced below, or the fail handler
-     * would double-close it.
+     * fallible step; once it succeeds, the guest fd table owns the image.
      *
      * Use the lowest free non-stdio slot rather than a hardcoded fd 3: at
      * initial launch only stdio (0-2) is open, so this still lands on 3, but on
@@ -486,13 +456,15 @@ int rosetta_finalize(guest_t *g,
      * RLIMIT_NOFILE, so the pre-PNR elf_load host open does not catch this
      * first; the preflight is the real guard and this branch is the backstop.
      */
-    int bin_guest_fd = fd_alloc_from(3, FD_REGULAR, bin_host_fd, NULL, NULL);
+    int bin_guest_fd = fd_alloc_from(3, FD_REGULAR, *image_fd, NULL, NULL);
     if (bin_guest_fd < 0) {
         log_error("rosetta_finalize: fd_alloc_from(3) failed");
         goto fail;
     }
 
-    /* Ownership of bin_host_fd is now held by the guest fd table. Mark the
+    *image_fd = -1;
+
+    /* The guest fd table now owns the descriptor used for placement. Mark the
      * rosetta target fd CLOEXEC so a rosetta-to-native execve does not leak it
      * into the new image. Publish through the fd_lock helper rather than a bare
      * store so this writer stays on the same lock domain as every other
@@ -526,8 +498,6 @@ int rosetta_finalize(guest_t *g,
     return 0;
 
 fail:
-    if (bin_host_fd >= 0)
-        close(bin_host_fd);
     free(rosetta_argv);
     return -1;
 }

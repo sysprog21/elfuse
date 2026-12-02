@@ -149,12 +149,30 @@ static int fork_child_restore_layout(guest_t *g, const ipc_header_t *hdr)
                   (unsigned long long) hdr->ttbr0);
         return -1;
     }
+    if (hdr->mmap_rx_base < MMAP_RX_BASE ||
+        hdr->mmap_rx_base >= g->mmap_limit || hdr->mmap_rw_base < MMAP_BASE ||
+        hdr->mmap_rw_base > g->mmap_limit ||
+        g->mmap_limit - hdr->mmap_rw_base < BLOCK_2MIB ||
+        hdr->mmap_rw_base < hdr->mmap_rx_base ||
+        hdr->mmap_rw_base - hdr->mmap_rx_base < BLOCK_2MIB ||
+        hdr->mmap_next < hdr->mmap_rw_base ||
+        hdr->mmap_rx_next < hdr->mmap_rx_base ||
+        hdr->brk_premap_end < hdr->brk_base ||
+        hdr->brk_premap_end > hdr->mmap_rx_base ||
+        ((hdr->mmap_rx_base | hdr->mmap_rw_base | hdr->brk_premap_end) &
+         (BLOCK_2MIB - 1)) != 0) {
+        log_error("fork-child: invalid guest arena boundaries");
+        return -1;
+    }
     g->brk_base = hdr->brk_base;
     g->brk_current = hdr->brk_current;
     g->elf_load_min = hdr->elf_load_min;
     g->stack_base = hdr->stack_base;
     g->stack_top = hdr->stack_top;
     g->start_stack = hdr->start_stack;
+    g->mmap_rx_base = hdr->mmap_rx_base;
+    g->mmap_rw_base = hdr->mmap_rw_base;
+    g->brk_premap_end = hdr->brk_premap_end;
     g->mmap_next = hdr->mmap_next;
     g->mmap_end = hdr->mmap_end;
     g->pt_pool_next = hdr->pt_pool_next;
@@ -1834,6 +1852,9 @@ static void fork_build_header(const guest_t *g,
         .stack_base = g->stack_base,
         .stack_top = g->stack_top,
         .start_stack = g->start_stack,
+        .mmap_rx_base = g->mmap_rx_base,
+        .mmap_rw_base = g->mmap_rw_base,
+        .brk_premap_end = g->brk_premap_end,
         .mmap_next = g->mmap_next,
         .mmap_end = g->mmap_end,
         .pt_pool_next = g->pt_pool_next,

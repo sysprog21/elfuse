@@ -82,6 +82,18 @@ jobs:
           brew install --quiet $BREW_PKGS
           "$CLANG_TIDY" --version | head -1
 
+      - name: Compare GNU and LLVM shim extraction
+        run: |
+          llvm_objcopy=/opt/homebrew/opt/llvm/bin/llvm-objcopy
+          for mode in release debug; do
+            flags="-arch arm64"
+            if [ "$mode" = debug ]; then flags="$flags -g"; fi
+            dir="build/shim-$mode"
+            make BUILD_DIR="$dir" SHIM_ASFLAGS="$flags" OBJCOPY="$llvm_objcopy" "$dir/shim.bin"
+            "$GNU_OBJCOPY" -O binary "$dir/shim.o" "$dir/shim.gnu.bin"
+            cmp "$dir/shim.bin" "$dir/shim.gnu.bin"
+          done
+
       - name: clang-tidy (make lint)
         run: make lint
 

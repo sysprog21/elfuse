@@ -49,6 +49,7 @@
 #include "syscall/abi.h"
 #include "syscall/linux-wire.h"
 #include "syscall/asyncio.h"
+#include "syscall/chown-overlay.h"
 #include "syscall/exec.h"
 #include "syscall/fd.h"
 #include "syscall/fuse.h"
@@ -1880,11 +1881,17 @@ static int64_t sc_memfd_create(guest_t *g,
     int fd = tmpfile_anon("memfd");
     if (fd < 0)
         return linux_errno();
+    struct stat st;
+    bool record = chown_overlay_creator_differs() && fstat(fd, &st) == 0;
     int gfd = fd_alloc(FD_REGULAR, fd, NULL);
     if (gfd < 0) {
         close(fd);
         return linux_errno();
     }
+
+    /* Not before fd_alloc: the close above would leave the record behind. */
+    if (record)
+        chown_overlay_record_creator(&st);
 
     /* Linux opens a memfd O_RDWR (shmem_file_setup then get_unused_fd_flags),
      * and F_GETFL answers a regular file's access mode from the shadow because

@@ -102,14 +102,21 @@ static void fill_dir_attr(struct fuse_attr *attr)
     attr->blksize = 4096;
 }
 
+/* The owner the daemon reports for the file: argv[1] and argv[2] when given,
+ * which the lane sets to the host user's uid and gid, numbers elfuse rewrites
+ * for host files only.
+ */
+static uint32_t file_uid;
+static uint32_t file_gid;
+
 static void fill_file_attr(struct fuse_attr *attr)
 {
     memset(attr, 0, sizeof(*attr));
     attr->ino = 2;
     attr->mode = S_IFREG | 0644;
     attr->nlink = 1;
-    attr->uid = getuid();
-    attr->gid = getgid();
+    attr->uid = file_uid;
+    attr->gid = file_gid;
     attr->size = sizeof(hello_data) - 1;
     attr->blocks = 1;
     attr->blksize = 4096;
@@ -541,6 +548,12 @@ static int test_file_access(fuse_env_t *env, const char *mount_dir)
         fprintf(stderr, "unexpected file stat\n");
         return 1;
     }
+    if (st.st_uid != file_uid || st.st_gid != file_gid) {
+        fprintf(stderr, "file owner %u:%u, daemon reported %u:%u\n",
+                (unsigned) st.st_uid, (unsigned) st.st_gid, (unsigned) file_uid,
+                (unsigned) file_gid);
+        return 1;
+    }
 
     int pathfd = open(hello_path, O_PATH);
     if (pathfd < 0)
@@ -821,9 +834,11 @@ static int test_daemon_death(fuse_env_t *env)
     return 0;
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     fuse_env_t env = {0};
+    file_uid = argc > 1 ? (uint32_t) strtoul(argv[1], NULL, 10) : getuid();
+    file_gid = argc > 2 ? (uint32_t) strtoul(argv[2], NULL, 10) : getgid();
 
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));

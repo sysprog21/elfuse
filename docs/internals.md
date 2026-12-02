@@ -1806,9 +1806,10 @@ where Linux serves the node.
 
 Only the search on the name before a `..` uses the guest's IDs; the host walks
 every other name with the host user's credentials, as for any sysroot path. With
-`mine` at mode `700` and owned by the host user, the default guest uid 1000
-reaches `/dev/bus/mine/f`, where Linux answers `EACCES`, and gets `EACCES`, as
-on Linux, for `/dev/bus/mine/../usb/001/001`. Under `--fakeroot`, with `other`
+`mine` at mode `700` and owned by the host user, a guest started with
+`--fakeroot` sees `mine` as root's; after `seteuid(4242)` it reaches
+`/dev/bus/mine/f`, where Linux answers `EACCES`, and gets `EACCES`, as on Linux,
+for `/dev/bus/mine/../usb/001/001`. Under `--fakeroot`, with `other`
 at mode `000` and a host user other than root,
 `/dev/bus/other/f/../../usb/001/001` is `EACCES` for a file `f`, where Linux
 answers `ENOTDIR`. The search check and the lookup of the rewritten name are two

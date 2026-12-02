@@ -468,14 +468,14 @@ static bool exec_matches_fakeroot_target(const struct stat *st)
 
 /* Is ID something the guest can actually mean?
  *
- * A sysroot is an ordinary directory tree owned by whoever unpacked it, and
- * elfuse maps no host IDs into the guest, so most files report the invoking
- * macOS user (e.g. 501) -- an ID that exists nowhere in the guest's own
- * /etc/passwd. Honouring setuid on such a file would leave the process at an
- * effective ID that is neither root nor its own, failing both `euid == 0`
- * privilege checks and ownership comparisons against guest IDs, and the granted
- * ID would follow whoever happens to own the tree rather than anything the
- * guest chose.
+ * A sysroot is an ordinary directory tree owned by whoever unpacked it, most
+ * often the invoking macOS user (e.g. 501), an ID that exists nowhere in the
+ * guest's own /etc/passwd; the guest's own stat shows those files as its launch
+ * user's instead (chown_overlay_apply). Honouring setuid on the host owner
+ * would leave the process at an effective ID that is neither root nor its own,
+ * failing both `euid == 0` privilege checks and ownership comparisons against
+ * guest IDs, and the granted ID would follow whoever happens to own the tree
+ * rather than anything the guest chose.
  *
  * Accept only root and the caller's own ID, and only when both views of
  * ownership agree on it.
@@ -491,8 +491,12 @@ static bool exec_matches_fakeroot_target(const struct stat *st)
  *
  * Requiring agreement grants nothing new: root still means a file the host
  * really owns as root, and a guest chown can only ever withdraw an elevation,
- * never create one. The caller's own ID makes the bit a no-op, as on Linux.
- * Anything else leaves the ID untouched and the program simply runs
+ * never create one. The host user's files show the launch ids
+ * (chown_overlay_apply), so under --fakeroot a host-user set-uid file shows
+ * root and still does not elevate: trusting that shown owner would hand root to
+ * any process that dropped it, since elfuse lets such a process chmod and chown
+ * the host user's files. The caller's own ID makes the bit a no-op, as on
+ * Linux. Anything else leaves the ID untouched and the program simply runs
  * unprivileged -- the outcome Linux gives for a setuid binary on a nosuid
  * mount, and never an exec failure.
  */

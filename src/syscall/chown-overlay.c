@@ -7,13 +7,18 @@
 
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
+#include "debug/log.h"
 #include "runtime/fork-state.h"
 #include "syscall/chown-overlay.h"
+#include "syscall/proc.h"
+#include "syscall/synth-dev.h"
 
 /* Open-chained hash table on (dev, ino). The stat fast path has to stay cheap,
  * so an atomic entry counter lets chown_overlay_apply skip the lock entirely
@@ -26,8 +31,10 @@
 
 /* Wire-format guardrail. 24 bytes per record (dev, ino, uid, gid), so the cap
  * bounds the recv-side allocation regardless of what the IPC stream claims. 1M
- * entries is far above any plausible package-installer workload (dpkg etc.) but
- * small enough that a corrupted count cannot allocate gigabytes.
+ * entries is above a chown-heavy install (dpkg) but small enough that a
+ * corrupted count cannot allocate gigabytes. The table itself stops there too:
+ * a run that creates more files than that under ELFUSE_FAKEROOT_EXEC, one
+ * record each, would otherwise fail every later fork.
  */
 #define CHOWN_OVERLAY_MAX_ENTRIES (1u << 20)
 
@@ -92,16 +99,25 @@ static void clear_all_locked(void)
     atomic_store_explicit(&entry_count, 0, memory_order_release);
 }
 
-int chown_overlay_set(uint64_t dev,
-                      uint64_t ino,
-                      uint32_t new_owner,
-                      uint32_t new_group,
-                      uint32_t cur_uid,
-                      uint32_t cur_gid)
+/* chown_overlay_set. With replace, an entry already on (dev, ino) is dropped
+ * first, under the same lock hold, so no other thread sees or changes the table
+ * in between. A new entry past CHOWN_OVERLAY_MAX_ENTRIES fails like a failed
+ * allocation.
+ */
+static int overlay_set(uint64_t dev,
+                       uint64_t ino,
+                       uint32_t new_owner,
+                       uint32_t new_group,
+                       uint32_t cur_uid,
+                       uint32_t cur_gid,
+                       bool replace)
 {
     int rc = 0;
 
     pthread_rwlock_wrlock(&overlay_lock);
+
+    if (replace)
+        remove_locked(dev, ino);
 
     overlay_entry_t *e = find_locked(dev, ino);
     if (!e) {
@@ -110,6 +126,11 @@ int chown_overlay_set(uint64_t dev,
         if (next_uid == cur_uid && next_gid == cur_gid)
             goto out;
 
+        if (atomic_load_explicit(&entry_count, memory_order_relaxed) >=
+            CHOWN_OVERLAY_MAX_ENTRIES) {
+            rc = -1;
+            goto out;
+        }
         e = calloc(1, sizeof(*e));
         if (!e) {
             rc = -1;
@@ -151,6 +172,16 @@ out:
     return rc;
 }
 
+int chown_overlay_set(uint64_t dev,
+                      uint64_t ino,
+                      uint32_t new_owner,
+                      uint32_t new_group,
+                      uint32_t cur_uid,
+                      uint32_t cur_gid)
+{
+    return overlay_set(dev, ino, new_owner, new_group, cur_uid, cur_gid, false);
+}
+
 void chown_overlay_clear(uint64_t dev, uint64_t ino)
 {
     /* Skipping the lock when the table is empty saves one rwlock op when no
@@ -166,8 +197,121 @@ void chown_overlay_clear(uint64_t dev, uint64_t ino)
     pthread_rwlock_unlock(&overlay_lock);
 }
 
+/* The host euid and egid elfuse runs under, read once. macOS makes elfuse the
+ * owner of every file it creates; the group is the directory's, which is the
+ * host egid only in a directory of that group.
+ */
+static pthread_once_t host_ids_once = PTHREAD_ONCE_INIT;
+static uid_t host_uid;
+static gid_t host_gid;
+
+/* The guest's ids at launch, which the host user's ids are shown as. Written
+ * before any guest code runs (chown_overlay_set_owner at launch,
+ * chown_overlay_recv in a fork child) and only read after that, so no lock.
+ */
+static uint32_t owner_uid;
+static uint32_t owner_gid;
+
+static void host_ids_init(void)
+{
+    host_uid = geteuid();
+    host_gid = getegid();
+}
+
+void chown_overlay_set_owner(uint32_t uid, uint32_t gid)
+{
+    owner_uid = uid;
+    owner_gid = gid;
+}
+
+/* Whether the default rule of chown_overlay_apply covers st. Not when elfuse
+ * runs as host root, whose ids own the system files and must not become the
+ * guest's (a root-owned setuid image would stop raising the euid), and not for
+ * an inode an emulation layer made up: a FUSE inode carries the daemon's ids, a
+ * /proc one the guest's own, and a USB one root's. The /dev/pts/N stat procemu
+ * makes up carries st_dev 0, none of those ids, so the rule still covers it.
+ */
+static bool default_rule_covers(const struct stat *st)
+{
+    pthread_once(&host_ids_once, host_ids_init);
+    return host_uid != 0 && st->st_dev != (dev_t) FUSE_FAKE_DEV &&
+           st->st_dev != PROC_SYNTH_DEV && st->st_dev != USB_SYNTH_DEV;
+}
+
+void chown_overlay_base_owner(const struct stat *host_st,
+                              uint32_t *uid,
+                              uint32_t *gid)
+{
+    bool covered = default_rule_covers(host_st);
+    *uid = covered && host_st->st_uid == host_uid ? owner_uid
+                                                  : (uint32_t) host_st->st_uid;
+    *gid = covered && host_st->st_gid == host_gid ? owner_gid
+                                                  : (uint32_t) host_st->st_gid;
+}
+
+bool chown_overlay_creator_differs(void)
+{
+    pthread_once(&host_ids_once, host_ids_init);
+    return host_uid != 0 &&
+           (proc_get_euid() != owner_uid || proc_get_egid() != owner_gid);
+}
+
+void chown_overlay_record_creator(const struct stat *host_st)
+{
+    uint64_t dev = (uint64_t) host_st->st_dev;
+    uint64_t ino = (uint64_t) host_st->st_ino;
+
+    /* An entry left from an inode the host reused belongs to another file, so
+     * it goes here, and in the overlay_set below.
+     */
+    if (!default_rule_covers(host_st)) {
+        chown_overlay_clear(dev, ino);
+        return;
+    }
+
+    /* Linux gives a new file the creator's fsuid and fsgid, which elfuse keeps
+     * equal to the euid and egid. Only an id the host user holds is replaced: a
+     * group other than the host user's, which macOS took from the directory,
+     * stays.
+     */
+    uint32_t base_uid, base_gid;
+    chown_overlay_base_owner(host_st, &base_uid, &base_gid);
+    uint32_t uid =
+        host_st->st_uid == host_uid ? proc_get_euid() : (uint32_t) -1;
+    uint32_t gid =
+        host_st->st_gid == host_gid ? proc_get_egid() : (uint32_t) -1;
+
+    /* The file exists already: failing the call would leave it behind with an
+     * error, so without a record it shows the launch owner instead. Logged
+     * once, since a full table fails every later create the same way.
+     */
+    static _Atomic bool logged;
+    if (overlay_set(dev, ino, uid, gid, base_uid, base_gid, true) < 0 &&
+        !atomic_exchange_explicit(&logged, true, memory_order_relaxed))
+        log_error(
+            "chown overlay: no record for a new file, out of memory or at the "
+            "cap of %u; such files show the starting user",
+            CHOWN_OVERLAY_MAX_ENTRIES);
+}
+
 void chown_overlay_apply(struct stat *st)
 {
+    /* Default rule, ahead of any recorded override: what the host user owns,
+     * the guest's launch user owns. Linux gives a new file its creator's ids,
+     * and here every file the guest creates belongs to the host user, whose ids
+     * the guest does not have. Programs that compare st_uid with geteuid()
+     * refuse their own files otherwise. Fixed ids, not the caller's current
+     * ones, so that the owner of a file does not depend on who calls stat; a
+     * creator whose ids differ from them gets an entry at creation
+     * (chown_overlay_record_creator).
+     */
+    if (default_rule_covers(st)) {
+        if (st->st_uid == host_uid)
+            st->st_uid = owner_uid;
+        if (st->st_gid == host_gid)
+            st->st_gid = owner_gid;
+    }
+
     if (atomic_load_explicit(&entry_count, memory_order_acquire) == 0)
         return;
 
@@ -177,7 +321,7 @@ void chown_overlay_apply(struct stat *st)
         find_locked((uint64_t) st->st_dev, (uint64_t) st->st_ino);
     if (e) {
         /* Skip sentinel fields: (uint32_t)-1 means "no override recorded" for
-         * that field, so leave the host value untouched.
+         * that field, so leave the value the default rule gave.
          */
         if (e->uid != (uint32_t) -1)
             st->st_uid = e->uid;
@@ -188,9 +332,10 @@ void chown_overlay_apply(struct stat *st)
     pthread_rwlock_unlock(&overlay_lock);
 }
 
-/* Wire format: uint32_t count, followed by count records of { uint64_t dev;
- * uint64_t ino; uint32_t uid; uint32_t gid; }. Matches the in-memory layout so
- * the child can install the table without an intermediate translation step.
+/* Wire format: uint32_t owner_uid, owner_gid and count, followed by count
+ * records of { uint64_t dev; uint64_t ino; uint32_t uid; uint32_t gid; }.
+ * Matches the in-memory layout so the child can install the table without an
+ * intermediate translation step.
  */
 typedef struct {
     uint64_t dev;
@@ -205,17 +350,22 @@ int chown_overlay_send(int ipc_sock)
 
     size_t n = atomic_load_explicit(&entry_count, memory_order_acquire);
 
-    /* The cap is well above any realistic chown-heavy workload (dpkg). Hitting
-     * it indicates a runaway table or a bug, not a legitimate parent; refuse to
-     * truncate-on-success and fail the fork so the caller sees the problem.
+    /* Past the cap the child could not take the table whole (see
+     * CHOWN_OVERLAY_MAX_ENTRIES). Refuse to truncate-on-success and fail the
+     * fork so the caller sees the problem.
      */
     if (n > CHOWN_OVERLAY_MAX_ENTRIES) {
         pthread_rwlock_unlock(&overlay_lock);
+        log_error(
+            "chown overlay: %zu records of changed owners, more than the %u a "
+            "fork can carry",
+            n, CHOWN_OVERLAY_MAX_ENTRIES);
         return -1;
     }
     uint32_t count = (uint32_t) n;
 
-    if (fork_ipc_write_all(ipc_sock, &count, sizeof(count)) < 0) {
+    uint32_t head[3] = {owner_uid, owner_gid, count};
+    if (fork_ipc_write_all(ipc_sock, head, sizeof(head)) < 0) {
         pthread_rwlock_unlock(&overlay_lock);
         return -1;
     }
@@ -251,11 +401,13 @@ int chown_overlay_send(int ipc_sock)
 
 int chown_overlay_recv(int ipc_sock)
 {
-    uint32_t count;
-    if (fork_ipc_read_all(ipc_sock, &count, sizeof(count)) < 0)
+    uint32_t head[3];
+    if (fork_ipc_read_all(ipc_sock, head, sizeof(head)) < 0)
         return -1;
+    uint32_t count = head[2];
     if (count > CHOWN_OVERLAY_MAX_ENTRIES)
         return -1;
+    chown_overlay_set_owner(head[0], head[1]);
 
     /* Read every record into a transient buffer before touching the live table.
      * Keeps the rwlock free for siblings during the blocking IO, and a partial

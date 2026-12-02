@@ -68,12 +68,14 @@
 
 #include "syscall/linux-wire.h"
 #include "syscall/fd.h"
+#include "syscall/fs.h"
 #include "syscall/fuse.h"
 #include "syscall/internal.h"
 #include "syscall/net-identity.h"
 #include "syscall/path.h"
 #include "syscall/proc.h"
 #include "syscall/sys.h"
+#include "syscall/synth-dev.h"
 
 /* Return the shared /dev/shm emulation directory, creating it on first call.
  * Linux POSIX shm names live in one namespace, so this must not be keyed by the
@@ -763,11 +765,10 @@ int proc_dev_shm_resolve(const char *guest_suffix,
     return dev_shm_resolve_path(guest_suffix, host_path, host_path_sz);
 }
 
-/* Give synthetic procfs nodes stable identities so directory walkers do not
- * collapse distinct paths into one inode and falsely report filesystem loops.
+/* Give synthetic procfs nodes stable identities (st_dev PROC_SYNTH_DEV) so
+ * directory walkers do not collapse distinct paths into one inode and falsely
+ * report filesystem loops.
  */
-#define PROC_SYNTH_DEV ((dev_t) 0x504f)
-
 static ino_t proc_synth_ino(const char *path)
 {
     /* Masked to a Linux-looking nonzero positive inode. */
@@ -2625,12 +2626,12 @@ static int proc_open_dev_shm_file(int linux_flags, const char *path, int mode)
     char host_path[512];
     if (dev_shm_resolve_path(path + 9, host_path, sizeof(host_path)) < 0)
         return -1;
-    int oflags = translate_open_flags(linux_flags);
 
     /* O_NOFOLLOW: do not follow symlinks created by the guest inside the shm
      * directory (prevents symlink-based escape).
      */
-    return open(host_path, oflags | O_NOFOLLOW, mode);
+    int oflags = translate_open_flags(linux_flags) | O_NOFOLLOW;
+    return open_host_file(AT_FDCWD, host_path, oflags, mode);
 }
 
 /* /proc/self/io -> synthetic I/O counters. Some node-style observability

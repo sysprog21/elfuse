@@ -34,6 +34,19 @@ int64_t sys_statx(guest_t *g,
                   uint64_t statxbuf_gva);
 
 /* open/close/dup/fcntl */
+
+/* Open the host file at dirfd/path with host flags, waiting for a FIFO's reader
+ * as an interruptible guest open does. When the caller's ids differ from the
+ * launch ids, a file this call creates gets a creator record
+ * (chown_overlay_record_creator). O_CREAT alone does not say whether the file
+ * was there, so the create runs with O_EXCL and an existing file is opened
+ * without O_CREAT. Through a dangling symlink, a file another process creates
+ * at the target just before this call does gets a record too.
+ *
+ * Returns the fd, or -1 with errno set.
+ */
+int open_host_file(int dirfd, const char *path, int flags, mode_t mode);
+
 int64_t sys_openat(guest_t *g,
                    int dirfd,
                    uint64_t path_gva,

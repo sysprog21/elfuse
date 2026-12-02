@@ -355,6 +355,22 @@ Off by default, and useful when a guest misbehaves rather than in normal use:
 - `ELFUSE_DISABLE_TLBI_RANGE=1`: refuse `FEAT_TLBIRANGE` and fall back to
   per-page and broadcast invalidation, which separates a stale-TLB bug from
   the range-encoding path.
+- `ELFUSE_VM_PROFILE=1` prints one record per normal vCPU loop return.
+  Any nonempty value except `0` enables it. Redirect host stderr before
+  launch to collect the records. Each host process takes a private copy of
+  stderr at its first loop entry. If the copy fails, profiling stays off
+  in that process. Guest `pid` and `tid` identify the thread.
+  `host_pid` is the macOS process ID and `vcpu` is a reusable
+  Hypervisor.framework handle. `runs` counts completed
+  `hv_vcpu_run` calls, including timer and cancellation exits.
+  `vm_ns` measures wall time inside those calls, including hypervisor
+  handling. `host_ns` measures the rest of the loop, including waits.
+  Both use the host monotonic clock and include descheduling and sleep.
+  Only the leader's record continues across a successful exec. A worker
+  that hands exec to the leader prints its own record as it stops.
+  Fatal exits such as a failed hypervisor call (status 1) or a failed
+  exec after teardown (128) bypass reporting. Detached workers still
+  running when the process exits may leave no record.
 
 ## OCI Images
 

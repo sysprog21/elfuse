@@ -274,6 +274,28 @@ The first x86_64 launch may pause briefly while the AOT cache under
 `$HOME/.cache/elfuse-rosettad/` warms up; subsequent launches reuse
 the SHA-256-keyed translations.
 
+### Memory ordering
+
+Only the exact value `ELFUSE_REQUIRE_TSO=1` requires total store ordering
+for translated x86-64 code. elfuse reads the policy at launch and checks
+ACTLR_EL1 on each vCPU entering the Rosetta Linux translator, including
+clone workers, fork children and exec from AArch64. An x86-64 to x86-64
+exec retains the setting. If elfuse cannot read ACTLR_EL1 or set and
+verify its EnTSO bit, it exits with status 125 before running translated
+code.
+
+While a translated image runs with TSO required, `PR_SET_MEM_MODEL`
+accepts `PR_SET_MEM_MODEL_TSO` and rejects `PR_SET_MEM_MODEL_DEFAULT` with
+`EINVAL`. If `PR_GET_MEM_MODEL` cannot confirm TSO, elfuse exits with
+status 125.
+
+An exec into AArch64 requests the default model. If reset fails, elfuse
+warns once and continues. Native code can run with stronger ordering.
+For native AArch64 images and translated images without required TSO,
+setting DEFAULT returns 0 after a verified reset. An unreadable ACTLR_EL1
+or a failed reset returns `EINVAL`. Setting TSO also returns `EINVAL` for
+these images.
+
 ## Dynamic Linking And Sysroots
 
 Dynamic Linux guests need a sysroot that contains the expected interpreter and

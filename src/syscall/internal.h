@@ -227,6 +227,13 @@
 #include "linux-limits.h"
 #include "runtime/thread.h"
 
+/* Called on the thread owning the vCPU.
+ *
+ * Return NULL on verified success or a diagnostic describing which ACTLR_EL1
+ * operation failed.
+ */
+const char *guest_cpu_set_tso(hv_vcpu_t vcpu, bool enabled);
+
 /* Whether the guest's effective IDs may execute a file with this stat: 0, or a
  * negative Linux errno. The caller applies the chown overlay first when the
  * stat came from the host (src/syscall/exec.c).

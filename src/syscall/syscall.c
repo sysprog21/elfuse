@@ -85,8 +85,7 @@
  * (e.g., the Nix-pinned apple-sdk-14.4) lack the enumerator. The encoding is
  * stable: op0=3, op1=0, CRn=1, CRm=0, op2=1 -> 0xc081. Hypervisor.framework
  * exposes ACTLR_EL1 only on hardware/OS combinations where the bit is
- * meaningful (Apple Silicon TSO toggle); older platforms simply leave actlr at
- * 0, which falls through to PR_SET_MEM_MODEL_DEFAULT.
+ * meaningful. A failed initial read leaves the toggle unavailable.
  *
  * The guard checks the SDK version rather than the macro presence: on macOS 15+
  * the symbol is an enumerator (not a #define), so a plain #ifndef would always
@@ -96,6 +95,36 @@
 #define HV_SYS_REG_ACTLR_EL1 ((hv_sys_reg_t) 0xc081)
 #endif
 
+#define ACTLR_ENTSO (1ULL << 1)
+
+static bool guest_cpu_tso_enabled(hv_vcpu_t vcpu)
+{
+    uint64_t actlr;
+    if (hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ACTLR_EL1, &actlr) != HV_SUCCESS)
+        return false;
+    return (actlr & ACTLR_ENTSO) != 0;
+}
+
+const char *guest_cpu_set_tso(hv_vcpu_t vcpu, bool enabled)
+{
+    uint64_t actlr;
+
+    /* test-rosetta-cli.sh matches this reason only on entry to Rosetta. A
+     * readback failure must remain distinct.
+     */
+    if (hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ACTLR_EL1, &actlr) != HV_SUCCESS)
+        return "ACTLR_EL1 unreadable";
+    uint64_t next = enabled ? actlr | ACTLR_ENTSO : actlr & ~ACTLR_ENTSO;
+    if (next == actlr)
+        return NULL;
+    if (hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_ACTLR_EL1, next) != HV_SUCCESS)
+        return "ACTLR_EL1 write failed";
+    if (hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ACTLR_EL1, &actlr) != HV_SUCCESS)
+        return "ACTLR_EL1 readback failed";
+    if (((actlr ^ next) & ACTLR_ENTSO) != 0)
+        return "ACTLR_EL1.EnTSO did not stick";
+    return NULL;
+}
 
 void syscall_init(void)
 {
@@ -1446,17 +1475,43 @@ static int64_t sc_prctl(guest_t *g,
         if ((int) x1 == LINUX_PR_SET_VMA_ANON_NAME)
             return 0;
         return -LINUX_EINVAL;
-    case LINUX_PR_SET_MEM_MODEL:
-        return -LINUX_EINVAL;
+    case LINUX_PR_SET_MEM_MODEL: {
+        bool required = g->is_rosetta && proc_tso_required();
+        if (x2 || x3 || x4)
+            return -LINUX_EINVAL;
+        if (x1 == LINUX_PR_SET_MEM_MODEL_DEFAULT) {
+            /* A translated thread cannot opt out of the launch contract. */
+            if (required)
+                return -LINUX_EINVAL;
+            if (current_thread &&
+                guest_cpu_set_tso(current_thread->vcpu, false))
+                return -LINUX_EINVAL;
+            return 0;
+        }
+        if (x1 != LINUX_PR_SET_MEM_MODEL_TSO || !required || !current_thread)
+            return -LINUX_EINVAL;
+        const char *error = guest_cpu_set_tso(current_thread->vcpu, true);
+        if (error) {
+            log_error(
+                "cannot verify required TSO for the Rosetta Linux "
+                "translator: %s",
+                error);
+            return sc_exit_group(g, 125, 0, 0, 0, 0, 0, verbose);
+        }
+        return 0;
+    }
     case LINUX_PR_GET_MEM_MODEL:
         if (x1 || x2 || x3 || x4)
             return -LINUX_EINVAL;
-        if (current_thread) {
-            uint64_t actlr = 0;
-            hv_vcpu_get_sys_reg(current_thread->vcpu, HV_SYS_REG_ACTLR_EL1,
-                                &actlr);
-            return (actlr & (1ULL << 1)) ? LINUX_PR_SET_MEM_MODEL_TSO
-                                         : LINUX_PR_SET_MEM_MODEL_DEFAULT;
+        if (!current_thread)
+            return LINUX_PR_SET_MEM_MODEL_DEFAULT;
+        if (guest_cpu_tso_enabled(current_thread->vcpu))
+            return LINUX_PR_SET_MEM_MODEL_TSO;
+        if (g->is_rosetta && proc_tso_required()) {
+            log_error(
+                "required TSO is no longer active for the Rosetta Linux "
+                "translator");
+            return sc_exit_group(g, 125, 0, 0, 0, 0, 0, verbose);
         }
         return LINUX_PR_SET_MEM_MODEL_DEFAULT;
     default:

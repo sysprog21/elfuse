@@ -181,6 +181,27 @@ run_elfuse()
     fi
 }
 
+# GET reports DEFAULT even if the register is unreadable. Check a fresh HVF vCPU
+# independently of the guest SET DEFAULT result under test.
+run_elfuse_tier_a()
+{
+    local probe="${TEST_TMPDIR:?}/probe-actlr" rc=0
+    timeout 30 xcrun clang -arch arm64 -framework Hypervisor -I"$REPO_ROOT/src" \
+        "$REPO_ROOT/tests/probe-actlr.c" -o "$probe" || return 1
+    timeout 30 codesign --entitlements "$REPO_ROOT/entitlements.plist" \
+        -f -s "${SIGN_IDENTITY:--}" "$probe" 2>&1 || return 1
+    timeout 30 "$probe" || rc=$?
+    case "$rc" in
+        0) ;;
+        2) set -- "$@" --actlr-unreadable ;;
+        *)
+            printf 'probe-actlr failed (exit %d)\n' "$rc"
+            return "$rc"
+            ;;
+    esac
+    run_elfuse "$@"
+}
+
 # run_elfuse with the fork forced onto the region copy, and its debug log on
 # stdout for test_check to read.
 run_elfuse_region_copy()
@@ -1339,7 +1360,11 @@ run_unit_tests()
     test_rc "$runner" "test-ancillary" 0 "$bindir/test-ancillary"
 
     printf "\nTier A compatibility\n"
-    test_rc "$runner" "test-tier-a" 0 "$bindir/test-tier-a"
+    if [ "$runner" = run_elfuse ]; then
+        test_rc run_elfuse_tier_a "test-tier-a" 0 "$bindir/test-tier-a"
+    else
+        test_rc "$runner" "test-tier-a" 0 "$bindir/test-tier-a"
+    fi
 
     printf "\nLinux syscall fidelity\n"
     test_rc "$runner" "test-syscall-fidelity" 0 "$bindir/test-syscall-fidelity"
@@ -1823,7 +1848,7 @@ run_suite()
 # reviewers see the new headline numbers explicitly.
 #
 # elfuse-x86_64 baseline (79) counts the following eight Rosetta sub-suites:
-#   test-rosetta-cli.sh            = 4
+#   test-rosetta-cli.sh            = 4 (+3 conditional TSO probes)
 #   test-rosetta-failure-modes.sh  = 3
 #   test-rosetta-statics.sh        = 20
 #   test-rosetta-alpine.sh         = 33

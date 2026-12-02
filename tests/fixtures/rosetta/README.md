@@ -18,6 +18,19 @@ Rosetta x86_64 test fixtures vendored for self-contained matrix coverage.
   - used by `tests/test-rosetta-fixed-high.sh`
   - the command below reproduces it byte for byte on Ubuntu 24.04 with
     `gcc-13` 13.3.0-6ubuntu2~24.04.1 and `libc6-dev` 2.39-0ubuntu8.9
+- `x86_64-rosetta-tso`
+  - static x86_64 Linux ELF built from `tests/x86_64-rosetta-tso.c`
+  - used by `tests/test-rosetta-cli.sh` with an AArch64 build of the same source
+  - to reproduce the stripped fixture from the repository root with Zig 0.14.1
+    and musl, run
+
+    ```sh
+    zig cc -target x86_64-linux-musl -Os -static -pthread -s \
+        -o tests/fixtures/rosetta/x86_64-rosetta-tso tests/x86_64-rosetta-tso.c
+    ```
+
+    For a local rebuild with another x86_64 Linux compiler, replace
+    `zig cc -target x86_64-linux-musl` with `"$X86_64_CC"`.
 - `x86_64-glibc-rootfs.tar.gz`
   - minimal x86_64 glibc rootfs used by `tests/test-rosetta-glibc.sh`
   - contains `hello-dynamic`, `dlopen-probe`, `tls-probe`,
@@ -34,11 +47,10 @@ These fixtures exist so `make test-rosetta-all` and
 `bash tests/test-matrix.sh elfuse-x86_64` do not require a private build host,
 `ld.lld`, or an ad hoc local cross-toolchain.
 
-The cited `tests/*.c` sources are not wired into any in-tree build rule
-(the elfuse Makefile builds aarch64 host binaries; these fixtures are
-x86_64 Linux ELFs). When one of them changes, the binary has to be
-rebuilt out of tree on an x86_64 Linux host and the result re-vendored
-here. Rough recipe:
+The in-tree build rules do not rebuild the x86_64 binaries. When a cited
+`tests/*.c` source changes, rebuild and re-vendor its fixture here. Use
+the command above for the TSO fixture and the following recipe for the
+glibc fixtures.
 
 ```
 # On an x86_64 Linux host with gcc + the matching glibc dev headers:

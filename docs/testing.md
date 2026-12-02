@@ -181,6 +181,15 @@ What they do:
 - `make test-fuse-alpine`: validate guest `/dev/fuse` + `mount("fuse")`
   against the Alpine musl sysroot fixture
 - `make test-gdbstub`: debugger integration checks against the built-in GDB stub
+- `make test-box64`: run the four scripts under `tests/box64` (bash,
+  coreutils, perl and sqlite3; 10, 11, 10 and 6 steps) with the x86_64
+  programs of a sysroot under box64, with Rosetta off. Each step prints `PASS`
+  or `FAIL`, and the lane exits 0 only when every step passes. elfuse fetches
+  no box64: `GUEST_BOX64_SYSROOT` names a sysroot holding an aarch64
+  `/usr/bin/box64` with its aarch64 libraries and the x86_64 programs with
+  theirs (a Debian amd64 root with an arm64 box64 and its libraries added).
+  The steps are verified with box64 v0.4.4, built from the upstream tag. The
+  lane fails when the variable is unset, so `make check` does not run it
 - `make test-sharun`: run sharun and its probe under elfuse in six arms of
   increasing host requirements. The prebuilt launcher (`--version`) is a static
   aarch64 ELF and runs anywhere elfuse does; the x86_64 build of the same

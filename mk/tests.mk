@@ -14,7 +14,8 @@ ELFUSE_HOST_NOFILE_MIN ?= $(shell bash "$(CURDIR)/tests/test-config.sh" --host-n
         test-rosetta-cli test-rosetta-statics test-rosetta-failure-modes \
         test-rosetta-alpine test-rosetta-audit test-rosetta-jit \
         test-rosetta-glibc test-rosetta-madvise test-rosetta-msync \
-        test-rosetta-mremap test-rosetta-bss test-rosetta-kbuf-exec test-rosetta-all test-sharun bench-rosetta \
+        test-rosetta-mremap test-rosetta-bss test-rosetta-kbuf-exec test-rosetta-all test-sharun test-box64 \
+        bench-rosetta \
         test-matrix test-matrix-elfuse-aarch64 test-matrix-qemu-aarch64 \
         test-full test-multi-vcpu test-rwx test-sysroot-rename \
         test-case-collision test-case-collision-fallback test-getdents64-overlong \
@@ -1493,6 +1494,13 @@ endif
 ## cross-built probe always, plus a bundle assembled from those two.
 test-sharun: $(ELFUSE_BIN) $(TEST_SHARUN_PROBE_DIR:%=%/probe)
 	$(call RUN_OPTIONAL_SKIP77,FIXTURES_DIR="$(FIXTURES_DIR)" CROSS_COMPILE="$(CROSS_COMPILE)" SHARUN_FIXTURE_DIR="$(SHARUN_FIXTURE_DIR)" MATRIX_ROSETTA_TRANSLATOR="$(MATRIX_ROSETTA_TRANSLATOR)" ELFUSE_NO_ROSETTA="$(ELFUSE_NO_ROSETTA)" TEST_TIMEOUT="$(TEST_TIMEOUT)" bash tests/test-sharun.sh $(ELFUSE_BIN) $(TEST_SHARUN_PROBE_DIR),test-sharun)
+
+# elfuse fetches no box64: the sysroot is the user's, named by
+# GUEST_BOX64_SYSROOT, and the lane fails without one. That is why make check
+# does not run it.
+## Run x86_64 bash, coreutils, perl and sqlite3 under box64 from GUEST_BOX64_SYSROOT
+test-box64: $(ELFUSE_BIN)
+	GUEST_BOX64_SYSROOT="$(GUEST_BOX64_SYSROOT)" bash tests/test-box64.sh $(ELFUSE_BIN)
 
 $(BUILD_DIR)/busybox: | $(BUILD_DIR)
 	@printf "$(BLUE)▸ Downloading$(RESET) busybox-static (arm64) from $(BUSYBOX_PACKAGE_PAGE)\n"

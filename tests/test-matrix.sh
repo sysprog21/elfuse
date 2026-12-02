@@ -1123,7 +1123,12 @@ run_unit_tests()
 
     printf "\nGuard page / mmap edge cases\n"
     test_check "$runner" "test-guard-page" "PASS" "$bindir/test-guard-page"
-    test_rc "$runner" "test-mmap-hint" 0 "$bindir/test-mmap-hint"
+    ELFUSE_SPARSE_ZERO=0 test_rc "$runner" "test-mmap-hint" 0 "$bindir/test-mmap-hint"
+    if [ "$runner" = "run_elfuse" ]; then
+        ELFUSE_SPARSE_ZERO=1 test_rc "$runner" "test-mmap-hint-sparse" 0 "$bindir/test-mmap-hint"
+        run_summary_suite "test-mmap-sparse-residency" \
+            python3 "$REPO_ROOT/tests/test-mmap-sparse.py" "$ELFUSE" "$bindir/test-mmap-hint" || true
+    fi
 
     test_rc "$runner" "test-mmap-sigbus-efault" 0 "$bindir/test-mmap-sigbus-efault"
     test_check "$runner" "test-brk-stack" "0 failed" "$bindir/test-brk-stack"
@@ -1845,8 +1850,11 @@ run_suite()
 # futex wake that crosses processes. No fixture, not in either skip list; on an
 # older host it skips its cross-process cases and still passes. 284 and 259,
 # observed here at 354 and 327.
+#
+# Sparse remapping adds one unconditional elfuse-aarch64 case. The residency
+# check requires hole punching in /tmp and can skip, so the floor rises by one.
 EXPECTED_BASELINES=(
-    "elfuse-aarch64|284|0"
+    "elfuse-aarch64|285|0"
     "qemu-aarch64|259|0"
     "elfuse-x86_64:apple-m1-m2|79|0"
     "elfuse-x86_64:apple-m3-plus|79|0"

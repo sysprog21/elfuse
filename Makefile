@@ -211,6 +211,13 @@ $(BUILD_DIR)/test-used-regions-host: $(BUILD_DIR)/test-used-regions-host.o \
 	@echo "  LD      $@"
 	$(Q)$(CC) $(CFLAGS) -o $@ $^ $(HVF_LDFLAGS)
 
+# The test includes mem.c to intercept fcntl. Drop the unused syscall paths
+# and their dependencies.
+$(BUILD_DIR)/test-mmap-sparse-host: $(BUILD_DIR)/test-mmap-sparse-host.o \
+		$(BUILD_DIR)/core/guest.o $(BUILD_DIR)/debug/log.o | $(BUILD_DIR)
+	@echo "  LD      $@"
+	$(Q)$(CC) $(CFLAGS) -Wl,-dead_strip -o $@ $^ $(HVF_LDFLAGS)
+
 ## Build the vCPU run-loop hook API compile test (native macOS binary).
 $(BUILD_DIR)/test-vcpu-run-hooks-host: \
 		$(BUILD_DIR)/test-vcpu-run-hooks-host.o | $(BUILD_DIR)

@@ -593,12 +593,18 @@ msync and mremap suites in its final result.
   per-thread `TPIDR_EL0` setup on additional threads surfaces as
   isolation failure rather than as a silent crash.
 
-- `tests/test-rosetta-bss.py` (8) reports `BSS load across partial page`,
+- `tests/test-rosetta-bss.py` (8 baseline, 13 total) reports `BSS load across partial page`,
   `BSS load across multiple pages`, `read-only BSS`, `executable BSS`,
   `execve into an ELF with an unaligned BSS segment`, `fork and child execve`,
   `guest paths with a sysroot and short or unset TMPDIR`, and
-  `staging failure and aligned control`. Set `ELFUSE_TEST_BSS_STAGING_DIR`
-  to a directory on another volume to exercise the data-copy fallback.
+  `staging failure and aligned control`. The 1 and 9 GiB fixtures check
+  the restored RX and RW floors and both kinds of mmap in the child before
+  exec. A fixed image at 1 TiB goes through fork and exec above the slab.
+  Two more cases check ENOEXEC for an oversized relocation and readlink
+  after reusing AT_EXECFD in the same process. All five count as failures
+  on error. The shared pass floor awaits a capture on M1/M2 hardware.
+  Set `ELFUSE_TEST_BSS_STAGING_DIR` to a directory on another volume to
+  exercise the data-copy fallback.
   The workaround applies to the main executable. Native Linux exposes the
   original segment in `AT_PHDR` and `dl_iterate_phdr`. Under Rosetta these
   interfaces expose the staged segment's aligned start and enlarged memory

@@ -228,18 +228,6 @@ static void exec_cleanup_inputs(exec_ctx_t *c)
     free(c->envp_buf);
 }
 
-/* Open an execve image (binary or interpreter). For a shm redirect, force
- * O_NOFOLLOW so a symlink leaf cannot point the exec at a host file; a real
- * binary in /dev/shm still opens. See dev_shm_resolve_path().
- */
-static int exec_open_image(const char *host_path, bool shm_nofollow)
-{
-    int oflags = O_RDONLY | O_CLOEXEC;
-    if (shm_nofollow)
-        oflags |= O_NOFOLLOW;
-    return open(host_path, oflags);
-}
-
 static int exec_resolve_guest_host_path(const char *guest_path,
                                         char *host_path,
                                         size_t host_path_sz,
@@ -286,7 +274,7 @@ static int exec_resolve_guest_host_path(const char *guest_path,
  * would fail to launch.
  *
  * A shm redirect is probed without following the leaf, because that is the rule
- * exec_open_image then opens under. access(2) follows, so a symlink in the shm
+ * elf_open_image then opens under. access(2) follows, so a symlink in the shm
  * backing directory would answer "usable" for a path the O_NOFOLLOW open
  * refuses with ELOOP, and the fallback that would have found the loader is
  * skipped. Elsewhere following is right: an interpreter is routinely a symlink,
@@ -720,7 +708,7 @@ static int64_t exec_preload_interp(const guest_t *g,
     }
     log_debug("execve: pre-validating interpreter: %s", interp->resolved);
 
-    interp->fd = exec_open_image(interp->resolved, shm);
+    interp->fd = elf_open_image(interp->resolved, shm);
     if (interp->fd < 0) {
         log_error("execve: failed to open interpreter: %s", interp->resolved);
         return linux_errno();
@@ -1355,13 +1343,14 @@ static void exec_enter_new_image(hv_vcpu_t vcpu,
 /* Enter a Rosetta-hosted x86_64 image after guest_reset(). Runs entirely past
  * the point of no return: every failure is fatal, so there is no error return
  * and the boundary stays visible in sys_execve. owned_rosetta_temp is a
- * materialized temp the caller already disowned; on failure it is unlinked here
- * because rosettad never reached its ownership-commit point.
+ * materialized temp the caller already disowned. Unlink it here on failure.
  */
 static void exec_enter_rosetta_image(hv_vcpu_t vcpu,
                                      guest_t *g,
                                      bool verbose,
                                      const char *path_host,
+                                     int *image_fd,
+                                     const elf_info_t *target,
                                      const char *owned_rosetta_temp,
                                      const char *path,
                                      const char *name,
@@ -1386,14 +1375,11 @@ static void exec_enter_rosetta_image(hv_vcpu_t vcpu,
     }
     uint64_t r_entry = 0, r_sp = 0, r_ttbr0 = 0;
     if (guest_bootstrap_rosetta_post_reset(
-            g, path_host, owned_rosetta_temp != NULL, path, name, started_as,
-            comm, argc, (const char **) argv, envp, shim_size, false, &r_entry,
-            &r_sp, &r_ttbr0) < 0) {
-        /* Post-PNR fatal failure. The temp flag was cleared up front so
-         * exec_cleanup_inputs would be a no-op, and rosettad never reached its
-         * ownership-commit point on this failure path. Best-effort unlink so
-         * the materialized temp does not orphan in /tmp on a path the kernel
-         * parallels with SIGKILL.
+            g, image_fd, target, path_host, owned_rosetta_temp != NULL, path,
+            name, started_as, comm, argc, (const char **) argv, envp, shim_size,
+            false, &r_entry, &r_sp, &r_ttbr0) < 0) {
+        /* The temp flag was cleared before the handoff. A failure can occur
+         * before rosetta_finalize takes ownership or during stack setup.
          */
         if (owned_rosetta_temp)
             unlink(owned_rosetta_temp);
@@ -1667,7 +1653,7 @@ static int64_t exec_validate_image(guest_t *g,
             return -LINUX_ENOEXEC;
         }
 
-        /* rosetta_finalize pre-opens the x86_64 binary at a guest fd >= 3 past
+        /* rosetta_finalize installs the x86_64 binary at a guest fd >= 3 past
          * the point of no return, where an EMFILE would be fatal. The guest fd
          * ceiling is far below the host limit, so a guest can fill its table
          * without the pre-PNR elf_load host open failing first. Reject here
@@ -1677,6 +1663,10 @@ static int64_t exec_validate_image(guest_t *g,
             log_error("execve: no free guest fd for the Rosetta binary: %s",
                       path);
             return -LINUX_EMFILE;
+        }
+        if (!guest_rosetta_image_placement(elf_info, g->mmap_limit, NULL)) {
+            log_error("execve: no room for the Rosetta layout: %s", path);
+            return -LINUX_ENOEXEC;
         }
         target_is_rosetta = true;
     }
@@ -2074,7 +2064,7 @@ static int64_t exec_follow_shebangs(exec_ctx_t *c, bool *is_script)
 
         /* Close old fd and open the new interpreter */
         exec_drop_image_fd(c);
-        c->exec_fd = exec_open_image(c->path_host, c->path_host_shm);
+        c->exec_fd = elf_open_image(c->path_host, c->path_host_shm);
         if (c->exec_fd < 0) {
             err = linux_errno();
             return err;
@@ -2233,7 +2223,7 @@ int64_t sys_execve(hv_vcpu_t vcpu,
      * TOCTOU.
      */
     if (!reexec_stored)
-        c.exec_fd = exec_open_image(c.path_host, c.path_host_shm);
+        c.exec_fd = elf_open_image(c.path_host, c.path_host_shm);
     if (c.exec_fd < 0) {
         err = linux_errno();
         goto fail;
@@ -2300,9 +2290,9 @@ int64_t sys_execve(hv_vcpu_t vcpu,
                                               sizeof(c.name)) < 0)
         path_image_spelled_name(c.path, c.name, sizeof(c.name));
 
-    /* The translator opens its target by path, which a stored image does not
-     * have. A native image turns into an x86_64 one only when the guest writes
-     * over the file it runs from, a write Linux refuses with ETXTBSY.
+    /* Rosetta needs ownership of the descriptor. A native image turns into an
+     * x86_64 one only when the guest writes over the file it runs from, a write
+     * Linux refuses with ETXTBSY.
      */
     if (same_image && target_is_rosetta) {
         err = -LINUX_ENOEXEC;
@@ -2311,7 +2301,7 @@ int64_t sys_execve(hv_vcpu_t vcpu,
 
     char staged_bss[PATH_MAX] = "";
     if (target_is_rosetta &&
-        rosetta_stage_bss(&elf_info, c.path_host, c.exec_fd, staged_bss) < 0) {
+        rosetta_stage_bss(&elf_info, &c.exec_fd, staged_bss) < 0) {
         log_warn("execve: staging %s for Rosetta failed: %s", c.path_host,
                  strerror(errno));
         err = -LINUX_ENOMEM;
@@ -2396,9 +2386,10 @@ int64_t sys_execve(hv_vcpu_t vcpu,
             c.interp_host_temp = false;
         }
 
-        exec_enter_rosetta_image(
-            vcpu, g, verbose, c.path_host, owned_rosetta_temp, c.path, c.name,
-            c.started_as, c.comm, c.argc, c.argv, c.envp, shim_size);
+        exec_enter_rosetta_image(vcpu, g, verbose, c.path_host, &c.exec_fd,
+                                 &elf_info, owned_rosetta_temp, c.path, c.name,
+                                 c.started_as, c.comm, c.argc, c.argv, c.envp,
+                                 shim_size);
         free(temp_str);
         exec_drop_image_fd(&c);
         if (interp.fd >= 0)

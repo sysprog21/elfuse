@@ -1830,11 +1830,12 @@ run_suite()
 #   test-rosetta-audit.sh          = 2
 #   test-rosetta-jit.sh            = 2
 #   test-rosetta-glibc.sh          = 7
-#   test-rosetta-bss.py            = 8
-# The full per-binary inventory and the per-host capture process live in
-# docs/testing.md "x86_64 Acceptance Inventory and Per-Host Baselines". Bump
-# these counts in the same commit that grows or trims any sub-suite's Results
-# line so the matrix gate stays in sync.
+#   test-rosetta-bss.py            = 8 (+4 placement, +1 fd reuse)
+# The five new checks fail the lane on error. Keep the shared floor until the
+# small-IPA hardware capture covers them. The full per-binary inventory and the
+# per-host capture process live in docs/testing.md "x86_64 Acceptance Inventory
+# and Per-Host Baselines". Bump these counts in the same commit that grows or
+# trims any sub-suite's Results line so the matrix gate stays in sync.
 #
 # Per-mode baseline gate. Encoded as "key|min_pass|max_fail" tuples in a
 # single indexed array so stock macOS bash 3.2 (which lacks 'declare -A') works

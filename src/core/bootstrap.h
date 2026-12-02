@@ -67,8 +67,14 @@ int guest_bootstrap_create_vcpu(guest_t *g,
  *     proc_set_rosetta_active(true) so rosetta_prepare and rosettad gates
  *     see the right runtime state
  *
- * elf_host_path is the macOS filesystem path used by rosetta_prepare to open
- * the binary (after sysroot/FUSE resolution). elf_guest_path is the unresolved
+ * target must describe the image parsed from *image_fd before any BSS staging.
+ * If staged, pass the replacement descriptor from rosetta_stage_bss.
+ * rosetta_finalize installs the descriptor as AT_EXECFD and sets *image_fd to
+ * -1. The caller retains it on failure before that transfer. A later failure
+ * building the stack leaves the descriptor in the guest fd table.
+ *
+ * elf_host_path supplies the inline VZ_CAPS candidate and the name for
+ * diagnostics and temporary-file cleanup. elf_guest_path is the unresolved
  * guest-visible path used by rosetta_finalize's /proc/self/cmdline rewrite.
  * elf_name is the file it resolves to, as a guest path, published through
  * proc_set_elf_path for /proc/self/exe. started_as is the path execve was
@@ -76,7 +82,7 @@ int guest_bootstrap_create_vcpu(guest_t *g,
  *
  * The helper runs rosetta_prepare, appends every region the page-table builder
  * needs, rebuilds page tables, registers guest_region_t entries for
- * /proc/self/maps, runs rosetta_finalize (pre-opens the binary at the lowest
+ * /proc/self/maps, runs rosetta_finalize (installs the binary at the lowest
  * free guest fd >= 3, published as AT_EXECFD; installs the kbuf user alias,
  * publishes the binfmt-misc argv via proc_set_cmdline), and builds the initial
  * Linux stack using the rosetta image as the AT_PHDR/AT_BASE ELF metadata. It
@@ -89,6 +95,8 @@ int guest_bootstrap_create_vcpu(guest_t *g,
  * and treats that as fatal.
  */
 int guest_bootstrap_rosetta_post_reset(guest_t *g,
+                                       int *image_fd,
+                                       const elf_info_t *target,
                                        const char *elf_host_path,
                                        bool elf_host_path_temp,
                                        const char *elf_guest_path,

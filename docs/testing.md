@@ -516,10 +516,15 @@ Eight sub-suites contribute to the 79-pass floor for the
 that floor. The runner also counts newer cases and the execfd, madvise,
 msync and mremap suites in its final result.
 
-- `tests/test-rosetta-cli.sh` (4): `rosetta-disabled-flag`,
+- `tests/test-rosetta-cli.sh` (4 baseline, 7 total): `rosetta-disabled-flag`,
   `rosetta-disabled-env`, `rosetta-gdb`, `rosetta-default` --
   command-line gating of the translator path (opt-out flag, env
-  override, `--gdb` rejection, install-hint surface).
+  override, `--gdb` rejection, install-hint surface). With the translator
+  installed, `disabled-tso` checks the default and `required-tso` checks
+  readback. Unavailable TSO skips the latter. With both Linux compilers
+  (`CROSS_COMPILE` prefix and `X86_64_CC`), `tso-exec` checks prctl on the
+  main thread, a worker and a fork child across architecture changes.
+  These three conditional cases are outside the shared floor.
 
 - `tests/test-rosetta-failure-modes.sh` (3): `no-rosetta-flag`,
   `no-rosetta-env`, `gdb-x86_64` -- command-line rejection paths.
@@ -601,7 +606,8 @@ msync and mremap suites in its final result.
   An interpreter can still fail at startup if it has a writable `PT_LOAD`
   with zero file bytes that starts partway through a guest page.
 
-The baseline requires at least 79 passes and zero failures.
+The baseline requires the translator and x86-64 fixtures, at least 79
+passes and zero failures.
 
 ### Per-Host Baseline Capture
 
@@ -615,7 +621,7 @@ different paths under different IPA widths:
 
 - `apple-m3-plus` uses 40-bit native IPA and exercises slab bisection
   on M5. An Apple M5 with the x86-64 fixtures and an AArch64 cross-compiler
-  passed all 87 cases. This class uses the same 79-pass floor.
+  passed all 87 cases. This class uses the same 79-pass floor pending an M3 capture.
 
 - `apple-unknown`: fallback for SoC brand strings the detector does
   not recognise. Inherits the M1/M2 numbers and triggers a one-line

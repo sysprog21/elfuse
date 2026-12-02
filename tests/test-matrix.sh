@@ -1566,7 +1566,7 @@ run_suite()
 # reviewers see the new headline numbers explicitly.
 #
 # elfuse-x86_64 baseline (79) counts the following eight Rosetta sub-suites:
-#   test-rosetta-cli.sh            = 4
+#   test-rosetta-cli.sh            = 4 (+3 conditional TSO probes)
 #   test-rosetta-failure-modes.sh  = 3
 #   test-rosetta-statics.sh        = 20
 #   test-rosetta-alpine.sh         = 33
@@ -1591,14 +1591,13 @@ run_suite()
 # SoC class. The two M-series classes diverge inside sys_mmap_fixed_high_va on
 # IPA width (apple-m1-m2 is 36-bit, the overflow-segment path; apple-m3-plus is
 # 40-bit, the bisected-slab path on M5). The eight baseline suites contribute 79
-# required passes on both classes. Additional cases run as their fixtures
-# permit. The apple-unknown row covers SoC names the detector has yet to
-# recognize.
+# required passes with the translator and x86-64 fixtures on both classes.
+# Additional cases run as their fixtures permit. The apple-unknown row covers
+# SoC names the detector has yet to recognize.
 #
 # These are floors, not observed totals: a run with every fixture present passes
-# far more (271 on the machine that last raised this row), and the gap is the
-# suites that skip without their fixtures. Raise a row only for a test that runs
-# without fixtures, by the amount it adds.
+# more, and the gap is the suites that skip without their fixtures. Raise a row
+# only for a test that runs without fixtures, by the amount it adds.
 #
 # elfuse-aarch64 went 243 to 247 for test-shim-futex-fast, test-futex-wake-op,
 # test-futex-wake-nowaiter and test-futex-requeue-account, then 247 to 250 for

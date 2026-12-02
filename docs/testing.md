@@ -512,10 +512,14 @@ those into a single `Results:` line and compares against a per-host
 baseline. The exact labels each sub-suite emits, and the contract
 they verify, are:
 
-- `tests/test-rosetta-cli.sh` (4): `rosetta-disabled-flag`,
+- `tests/test-rosetta-cli.sh` (5): `rosetta-disabled-flag`,
   `rosetta-disabled-env`, `rosetta-gdb`, `rosetta-default` --
   command-line gating of the translator path (opt-out flag, env
-  override, `--gdb` rejection, install-hint surface).
+  override, `--gdb` rejection, install-hint surface). The fifth result is
+  `required-tso (guest reports TSO)` or
+  `required-tso (unavailable mode rejected before guest entry)`.
+  A host without the translator reports
+  `required-tso (Rosetta Linux translator unavailable)` as a skip.
 
 - `tests/test-rosetta-failure-modes.sh` (3): `no-rosetta-flag`,
   `no-rosetta-env`, `gdb-x86_64` -- command-line rejection paths.
@@ -584,7 +588,7 @@ they verify, are:
   per-thread `TPIDR_EL0` setup on additional threads surfaces as
   isolation failure rather than as a silent crash.
 
-Total: 71 expected passes, 0 expected failures.
+The seven suites contribute a floor of 72 passes with the translator installed.
 
 ### Per-Host Baseline Capture
 
@@ -594,15 +598,13 @@ different paths under different IPA widths:
 
 - `apple-m1-m2`: 36-bit native IPA, exercises the overflow-segment
   path. Captured on this codebase against Apple M1 hardware
-  (MacBookAir10,1). The seven sub-suites land at 71/0/0.
+  (MacBookAir10,1). The original seven-suite baseline was 71 passes.
 
 - `apple-m3-plus`: 40-bit native IPA, exercises the bisected-slab
-  path (and the M5 slab-bisection variant). Currently held equal to
-  `apple-m1-m2` pending operator capture on real M3+ hardware. When
-  that capture lands, only the
-  `"elfuse-x86_64:apple-m3-plus|<min_pass>|<max_fail>"` row in the
-  `EXPECTED_BASELINES` array in `tests/test-matrix.sh` moves; the
-  M1/M2 row stays intact.
+  path (and the M5 slab-bisection variant). An Apple M5 passed 80 checks
+  with all local Rosetta fixtures. The 72-pass floor counts the required
+  cases. Raise the corresponding host row when another required case joins
+  the inventory. Optional fixtures can increase an individual run's total.
 
 - `apple-unknown`: fallback for SoC brand strings the detector does
   not recognise. Inherits the M1/M2 numbers and triggers a one-line

@@ -72,28 +72,13 @@
 
 #include "syscall/time.h"
 
+#include "core/memory-model.h"
 #include "core/shim-globals.h"
 
 #include "debug/syscall-hist.h"
 
 /* Generated from src/syscall/dispatch.tbl into $(BUILD_DIR). */
 #include "dispatch.h"
-
-/* HV_SYS_REG_ACTLR_EL1 was added in the macOS 15 (Sequoia) SDK. Older SDKs
- * (e.g., the Nix-pinned apple-sdk-14.4) lack the enumerator. The encoding is
- * stable: op0=3, op1=0, CRn=1, CRm=0, op2=1 -> 0xc081. Hypervisor.framework
- * exposes ACTLR_EL1 only on hardware/OS combinations where the bit is
- * meaningful (Apple Silicon TSO toggle); older platforms simply leave actlr at
- * 0, which falls through to PR_SET_MEM_MODEL_DEFAULT.
- *
- * The guard checks the SDK version rather than the macro presence: on macOS 15+
- * the symbol is an enumerator (not a #define), so a plain #ifndef would always
- * fire and shadow the SDK name with a macro of the same spelling.
- */
-#if __MAC_OS_X_VERSION_MAX_ALLOWED < 150000
-#define HV_SYS_REG_ACTLR_EL1 ((hv_sys_reg_t) 0xc081)
-#endif
-
 
 void syscall_init(void)
 {
@@ -1444,18 +1429,25 @@ static int64_t sc_prctl(guest_t *g,
             return 0;
         return -LINUX_EINVAL;
     case LINUX_PR_SET_MEM_MODEL:
-        return -LINUX_EINVAL;
-    case LINUX_PR_GET_MEM_MODEL:
+        if (!g->is_rosetta || !guest_cpu_requires_tso() || !current_thread ||
+            x1 != LINUX_PR_SET_MEM_MODEL_TSO || x2 || x3 || x4)
+            return -LINUX_EINVAL;
+        if (!guest_cpu_set_tso(current_thread->vcpu, true)) {
+            log_error("required TSO could not be verified for the interpreter");
+            return sc_exit_group(g, 125, 0, 0, 0, 0, 0, verbose);
+        }
+        return 0;
+    case LINUX_PR_GET_MEM_MODEL: {
         if (x1 || x2 || x3 || x4)
             return -LINUX_EINVAL;
-        if (current_thread) {
-            uint64_t actlr = 0;
-            hv_vcpu_get_sys_reg(current_thread->vcpu, HV_SYS_REG_ACTLR_EL1,
-                                &actlr);
-            return (actlr & (1ULL << 1)) ? LINUX_PR_SET_MEM_MODEL_TSO
-                                         : LINUX_PR_SET_MEM_MODEL_DEFAULT;
+        if (current_thread && guest_cpu_tso_enabled(current_thread->vcpu))
+            return LINUX_PR_SET_MEM_MODEL_TSO;
+        if (g->is_rosetta && guest_cpu_requires_tso()) {
+            log_error("required TSO is no longer active for the interpreter");
+            return sc_exit_group(g, 125, 0, 0, 0, 0, 0, verbose);
         }
         return LINUX_PR_SET_MEM_MODEL_DEFAULT;
+    }
     default:
         return -LINUX_ENOSYS;
     }

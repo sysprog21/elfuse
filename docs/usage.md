@@ -198,6 +198,14 @@ The first x86_64 launch may pause briefly while the AOT cache under
 `$HOME/.cache/elfuse-rosettad/` warms up; subsequent launches reuse
 the SHA-256-keyed translations.
 
+### Memory ordering
+
+Set `ELFUSE_REQUIRE_TSO=1` to require total store ordering for each vCPU
+running a translated x86-64 image. elfuse checks the hardware setting before
+guest entry, including after fork and exec. If the requested mode is
+unavailable, the guest exits with status 125. An exec into AArch64 restores
+the default memory model.
+
 ## Dynamic Linking And Sysroots
 
 Dynamic Linux guests need a sysroot that contains the expected interpreter and

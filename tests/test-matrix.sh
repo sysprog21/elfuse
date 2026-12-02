@@ -1558,9 +1558,9 @@ run_suite()
 # advances, bump these counts in the same commit that changes behaviour so
 # reviewers see the new headline numbers explicitly.
 #
-# elfuse-x86_64 baseline (71) is the sum of the seven Rosetta sub-suites in
+# elfuse-x86_64 baseline (72) is the sum of the seven Rosetta sub-suites in
 # run_rosetta_x86_64_suites:
-#   test-rosetta-cli.sh            = 4
+#   test-rosetta-cli.sh            = 5
 #   test-rosetta-failure-modes.sh  = 3
 #   test-rosetta-statics.sh        = 20
 #   test-rosetta-alpine.sh         = 33
@@ -1583,11 +1583,8 @@ run_suite()
 # Order: aarch64 baselines first, then x86_64 baselines keyed by detected host
 # SoC class. The two M-series classes diverge inside sys_mmap_fixed_high_va on
 # IPA width (apple-m1-m2 is 36-bit, the overflow-segment path; apple-m3-plus is
-# 40-bit, the bisected-slab path on M5). The seven Rosetta sub-suites currently
-# emit fixed pass counts regardless of IPA width, so both rows start at 71; an
-# operator with M3+ hardware updates the apple-m3-plus row in place when their
-# observed counts diverge. apple-unknown is the fallback row for SoC strings the
-# detector does not recognize yet.
+# 40-bit, the bisected-slab path on M5). Both have a 72-pass floor. Additional
+# fixtures and toolchains can contribute more. apple-unknown is the fallback.
 #
 # These are floors, not observed totals: a run with every fixture present passes
 # far more (271 on the machine that last raised this row), and the gap is the
@@ -1634,9 +1631,9 @@ run_suite()
 EXPECTED_BASELINES=(
     "elfuse-aarch64|275|0"
     "qemu-aarch64|250|0"
-    "elfuse-x86_64:apple-m1-m2|71|0"
-    "elfuse-x86_64:apple-m3-plus|71|0"
-    "elfuse-x86_64:apple-unknown|71|0"
+    "elfuse-x86_64:apple-m1-m2|72|0"
+    "elfuse-x86_64:apple-m3-plus|72|0"
+    "elfuse-x86_64:apple-unknown|72|0"
 )
 
 # Look up the (min_pass, max_fail) baseline for a mode key. Writes the values
@@ -1744,27 +1741,9 @@ verify_expected_counts()
         return 0
     fi
 
-    # Uncaptured rows: apple-m3-plus inherits the M1/M2 numbers pending operator
-    # capture on real M3+ hardware; apple-unknown means the SoC brand string did
-    # not match a known class at all. In both cases surface that the baseline is
-    # not authoritative for this host so a genuine M3+ divergence is not
-    # silently absorbed.
-    if [ "$mode" = "elfuse-x86_64" ]; then
-        case "$host_class" in
-            apple-m3-plus)
-                printf "  Note: elfuse-x86_64 baseline for %s is held equal to\n" \
-                    "$host_class"
-                printf "  apple-m1-m2 pending capture on real M3+ hardware. If\n"
-                printf "  your numbers diverge, update only the\n"
-                printf "  EXPECTED_*[elfuse-x86_64:apple-m3-plus] rows.\n"
-                ;;
-            apple-unknown)
-                printf "  Note: host SoC did not match a known M-series class;\n"
-                printf "  falling back to the elfuse-x86_64:apple-unknown row.\n"
-                printf "  Add the new SoC to detect_x86_64_host_class so future\n"
-                printf "  runs gate against the right baseline.\n"
-                ;;
-        esac
+    if [ "$mode" = "elfuse-x86_64" ] && [ "$host_class" = "apple-unknown" ]; then
+        printf "  Note: using the fallback baseline for an unrecognized SoC.\n"
+        printf "  Add the SoC to detect_x86_64_host_class when recording its baseline.\n"
     fi
 
     local err=0

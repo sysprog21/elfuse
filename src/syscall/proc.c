@@ -37,6 +37,7 @@
 #include "hvutil.h"
 #include "utils.h"
 
+#include "core/afp.h"
 #include "core/shim-globals.h"
 #include "core/vdso.h"
 
@@ -3798,11 +3799,11 @@ static void vcpu_handle_mrs_trap(hv_vcpu_t vcpu,
         have_vz_override = true;
     }
 
-    /* ID_AA64MMFR1_EL1 (3,0,0,7,1): VZ returns 0. Raw hardware (e.g.,
-     * 0x11212000) exposes HPDS, PAN, LO, XNX etc. that VZ does not virtualize.
+    /* ID_AA64MMFR1_EL1 (3,0,0,7,1): expose the same user-space AFP capability
+     * as AT_HWCAP2. The remaining fields keep their VZ values.
      */
     if (op0 == 3 && op1 == 0 && crn == 0 && crm == 7 && op2 == 1) {
-        value = 0x0000000000000000ULL;
+        value = guest_cpu_has_afp() ? (1ULL << 44) : 0;
         have_vz_override = true;
     }
     /* ID_AA64MMFR2_EL1 (3,0,0,7,2): VZ returns 0. */

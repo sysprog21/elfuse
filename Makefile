@@ -24,6 +24,7 @@ SRCS := \
     core/stack.c \
     core/vdso.c \
     core/shim-globals.c \
+    core/memory-model.c \
     core/bootstrap.c \
     core/guest-env.c \
     core/launch.c \

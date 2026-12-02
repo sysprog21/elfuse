@@ -33,6 +33,7 @@
 #include <sys/resource.h> /* struct rusage, for wait4 rusage population */
 #include <libproc.h>
 
+#include "core/memory-model.h"
 #include "debug/log.h"
 #include "hvutil.h"
 #include "utils.h"
@@ -5152,6 +5153,8 @@ int vcpu_run_loop_with_hooks(hv_vcpu_t vcpu,
                              int *wait_status_out,
                              const vcpu_run_hooks_t *hooks)
 {
+    const bool require_tso = guest_cpu_requires_tso();
+    bool tso_active = false;
     int exit_code = 0;
     (void) signal_take_termination_wait_status();
     bool running = true;
@@ -5245,6 +5248,21 @@ int vcpu_run_loop_with_hooks(hv_vcpu_t vcpu,
                       (unsigned long long) iter, (unsigned long long) pc);
         }
         iter++;
+
+        /* Each thread owns its vCPU. An exec may switch architectures inside
+         * this loop, and a fork or clone starts another loop.
+         */
+        if (require_tso && g->is_rosetta != tso_active) {
+            if (!guest_cpu_set_tso(vcpu, g->is_rosetta)) {
+                log_error("vcpu %llu: cannot select the required memory model",
+                          (unsigned long long) vcpu);
+                exit_code = 125;
+                proc_request_exit_group(exit_code);
+                thread_wake_all_blocked();
+                break;
+            }
+            tso_active = g->is_rosetta;
+        }
 
         /* Main: publish progress to the watchdog. Odd while inside the guest,
          * even outside; see g_vcpu_progress.

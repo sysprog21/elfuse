@@ -13,6 +13,36 @@
 : "${TEST_LABEL_WIDTH:=14}"
 : "${TEST_TIMEOUT:=10}"
 
+# test_timeouts: the path of every timeout program that the harness can take, in
+# the order it prefers them, one on each line. type -P passes over a function
+# named timeout, such as the one defined below.
+test_timeouts()
+{
+    if [ -n "${TIMEOUT_BIN:-}" ]; then
+        type -aP "$TIMEOUT_BIN" || true
+    else
+        type -aP timeout gtimeout /opt/homebrew/opt/coreutils/bin/gtimeout \
+            /usr/local/opt/coreutils/bin/gtimeout || true
+    fi
+}
+
+# test_find_gnu_timeout: the first of them that is the timeout of GNU coreutils,
+# for a caller that relies on more than the time limit. Fails when there is
+# none.
+test_find_gnu_timeout()
+{
+    local file
+    while IFS= read -r file; do
+        case "$("$file" --version 2> /dev/null < /dev/null || true)" in
+            *"GNU coreutils"*)
+                printf '%s\n' "$file"
+                return 0
+                ;;
+        esac
+    done < <(test_timeouts)
+    return 1
+}
+
 # Resolve a working 'timeout' binary. macOS doesn't ship one, so fall back to
 # GNU coreutils' gtimeout. Wrap as a function so callers keep using the bare
 # name 'timeout'. Resolution order: TIMEOUT_BIN env override, 'timeout' on PATH,
@@ -25,27 +55,17 @@ if [ -n "${TIMEOUT_BIN:-}" ]; then
     }
 elif ! command -v timeout > /dev/null 2>&1; then
     _timeout_bin=
-    if command -v gtimeout > /dev/null 2>&1; then
-        _timeout_bin=gtimeout
-    else
-        for _candidate in /opt/homebrew/opt/coreutils/bin/gtimeout \
-            /usr/local/opt/coreutils/bin/gtimeout; do
-            if [ -x "$_candidate" ]; then
-                _timeout_bin="$_candidate"
-                break
-            fi
-        done
-    fi
+    IFS= read -r _timeout_bin < <(test_timeouts) || true
     if [ -n "$_timeout_bin" ]; then
         # shellcheck disable=SC2317  # Invoked indirectly via 'timeout' callers.
-        eval "timeout() { \"$_timeout_bin\" \"\$@\"; }"
+        eval "timeout() { $(printf '%q' "$_timeout_bin") \"\$@\"; }"
     else
         echo "test-runner: no 'timeout' or 'gtimeout' in PATH." >&2
         echo "  Install GNU coreutils (brew install coreutils), put gtimeout" >&2
         echo "  on PATH, or set TIMEOUT_BIN=/path/to/timeout." >&2
         exit 127
     fi
-    unset _timeout_bin _candidate
+    unset _timeout_bin
 fi
 
 # epoch_us is provided by bash-compat.sh: it picks the lowest-cost microsecond

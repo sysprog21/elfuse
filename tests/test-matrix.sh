@@ -1175,7 +1175,11 @@ run_unit_tests()
 
     printf "\nGuard page / mmap edge cases\n"
     test_check "$runner" "test-guard-page" "PASS" "$bindir/test-guard-page"
-    test_rc "$runner" "test-mmap-hint" 0 "$bindir/test-mmap-hint"
+    ELFUSE_SPARSE_ZERO=0 test_rc "$runner" "test-mmap-hint" 0 "$bindir/test-mmap-hint"
+    if [ "$runner" = "run_elfuse" ]; then
+        run_summary_suite "test-mmap-sparse" \
+            python3 "$REPO_ROOT/tests/test-mmap-sparse.py" "$ELFUSE" "$bindir/test-mmap-hint" || true
+    fi
 
     test_rc "$runner" "test-mmap-sigbus-efault" 0 "$bindir/test-mmap-sigbus-efault"
     test_check "$runner" "test-brk-stack" "0 failed" "$bindir/test-brk-stack"
@@ -1913,6 +1917,10 @@ run_suite()
 # elfuse-aarch64 went up by eight for test-render-node: the default model, its
 # slow cases in two runs, its four other modes and no server. All are in
 # QEMU_SKIP. No fixture. 293, observed here at 368.
+#
+# Older prebuilt guests lack both sparse mmap checks, and residency also
+# requires hole punching in /tmp and a file-backed slab. Keep 293 until a clean
+# run of the revised suite establishes the count with current guests.
 EXPECTED_BASELINES=(
     "elfuse-aarch64|293|0"
     "qemu-aarch64|260|0"

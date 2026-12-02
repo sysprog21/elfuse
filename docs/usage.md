@@ -522,6 +522,43 @@ That has a few direct implications:
   [internals.md](internals.md), section "USB Device Passthrough", for the
   per-ioctl gaps.
 
+## Sparse anonymous mappings
+
+Set `ELFUSE_SPARSE_ZERO=1` to reduce resident memory when `mmap` clears
+a private anonymous mapping of at least 1 MiB in the primary slab.
+Only the value `1` enables this option. On a shared file-backed slab
+in `/tmp` or a cloned snapshot, elfuse punches holes in whole host
+pages inside the range and clears partial pages in memory. A fixed
+replacement removes any file overlays first.
+
+The option is off by default. Each punch holds the mmap lock and can
+delay other threads calling `mmap`, `munmap`, `mprotect` or `brk`. On
+an M5, 18 remaps of 32 MiB took 317 ms with punching and 20 ms with
+ordinary clearing.
+
+Use `--verbose` to see whether the initial slab is file-backed or
+anonymous. An anonymous slab or a private fork mapping uses ordinary clearing.
+If fork hands a child the live slab file because cloning failed, the
+parent also clears in memory, even after execve. This preserves pages
+the child has yet to copy.
+
+A failed punch clears the range in memory. If the filesystem rejects
+punching with `ENOTTY`, `ENOTSUP` or `EOPNOTSUPP`, both `mmap` and
+`execve` stop trying on that slab. Use `--verbose` to see the error.
+Other errors cause one warning per process and allow later attempts.
+
+An accessible `MAP_FIXED` replacement qualifies even with
+`MAP_NORESERVE`. Other operations can still make pages resident:
+
+- Fresh `PROT_NONE` reservations defer clearing. A `MAP_FIXED`
+  replacement with `PROT_NONE` clears previously accessible regions
+  in memory, including when a runtime decommits heap pages.
+- A fresh, nonfixed `MAP_NORESERVE` mapping defers allocation. First
+  touch clears missing pages in memory, one 2 MiB block at a time.
+- `munmap` and `MADV_DONTNEED` clear private anonymous memory in place.
+  Growing a mapping with `mremap` clears the new tail in memory whether
+  the mapping moves or stays in place.
+
 ## Diagnostic Environment Variables
 
 Off by default, and useful when a guest misbehaves rather than in normal use:

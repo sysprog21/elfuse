@@ -4008,6 +4008,32 @@ static void mmap_mark_shared_file_region(guest_t *g,
         mark_region_backing_ro(g, result_off, result_off + length);
 }
 
+/* Both callers hold mmap_lock, so the first one can cache the opt-in. MAP_FIXED
+ * has removed overlays and a fresh gap has no live mapping. Rounding the hole
+ * inward keeps neighboring overlays outside it.
+ */
+static void mmap_zero_slab(guest_t *g, uint64_t off, uint64_t length, int flags)
+{
+    static int enabled = -1;
+    const int private_anon = LINUX_MAP_PRIVATE | LINUX_MAP_ANONYMOUS;
+
+    assert(mmap_lock_held());
+    if (enabled < 0) {
+        const char *opt = getenv("ELFUSE_SPARSE_ZERO");
+        enabled = opt && strcmp(opt, "1") == 0;
+    }
+    bool punch = enabled && length >= (1ULL << 20) &&
+                 (flags & (LINUX_MAP_SHARED | private_anon)) == private_anon;
+    uint64_t punched = guest_slab_zero(g, off, length, punch);
+    /* test-fork-live-fd-exec checks the sender's trace after the fork. */
+    if (punched)
+        log_debug("mmap: pid %d punched 0x%llx bytes", (int) getpid(),
+                  (unsigned long long) punched);
+    else if (punch)
+        log_debug("mmap: pid %d cleared 0x%llx bytes in place", (int) getpid(),
+                  (unsigned long long) length);
+}
+
 /* Commit a MAP_FIXED mapping over [result_off, result_off + length) after
  * mmap_fixed_prepare: drop the overlays and region records it replaces, bring
  * the page tables and permissions in line, and fill the memory (zero for
@@ -4081,7 +4107,7 @@ static int64_t mmap_fixed_commit(guest_t *g,
          * first).
          */
         if (flags & LINUX_MAP_ANONYMOUS) {
-            memset((uint8_t *) g->host_base + result_off, 0, length);
+            mmap_zero_slab(g, result_off, length, flags);
         } else if (fd >= 0 && (flags & LINUX_MAP_SHARED) &&
                    (result_off % host_page_size_cached() == 0) &&
                    ((uint64_t) offset % host_page_size_cached() == 0)) {
@@ -4165,6 +4191,7 @@ static int mmap_extend_fresh(guest_t *g,
                              uint64_t result_off,
                              uint64_t length,
                              int prot,
+                             int flags,
                              const mmap_fresh_t *fresh)
 {
     /* Extend page tables for this specific allocation range only.
@@ -4219,7 +4246,7 @@ static int mmap_extend_fresh(guest_t *g,
     }
 
     /* Zero the mapped region */
-    memset((uint8_t *) g->host_base + result_off, 0, length);
+    mmap_zero_slab(g, result_off, length, flags);
     return 0;
 }
 
@@ -4567,7 +4594,7 @@ static int64_t mmap_tagged(guest_t *g,
         guest_invalidate_ptes(g, result_off, result_off + length);
 
     if (!is_prot_none && !is_fixed && !is_noreserve &&
-        mmap_extend_fresh(g, result_off, length, prot, &fresh) < 0) {
+        mmap_extend_fresh(g, result_off, length, prot, flags, &fresh) < 0) {
         mmap_fresh_dispose(&fresh);
         return -LINUX_ENOMEM;
     }

@@ -220,6 +220,13 @@ $(BUILD_DIR)/test-chown-overlay-host: \
 	@echo "  LD      $@"
 	$(Q)$(CC) $(CFLAGS) -o $@ $^
 
+# Include guest.c to intercept fcntl and mem.c for the mmap policy. Drop the
+# unused paths and their dependencies.
+$(BUILD_DIR)/test-mmap-sparse-host: $(BUILD_DIR)/test-mmap-sparse-host.o \
+		$(BUILD_DIR)/debug/log.o | $(BUILD_DIR)
+	@echo "  LD      $@"
+	$(Q)$(CC) $(CFLAGS) -Wl,-dead_strip -o $@ $^ $(HVF_LDFLAGS)
+
 ## Build the vCPU run-loop hook API compile test (native macOS binary).
 $(BUILD_DIR)/test-vcpu-run-hooks-host: \
 		$(BUILD_DIR)/test-vcpu-run-hooks-host.o | $(BUILD_DIR)

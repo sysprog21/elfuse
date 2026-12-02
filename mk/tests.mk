@@ -7,7 +7,7 @@
 # src/elfuse-limits.h.
 ELFUSE_HOST_NOFILE_MIN ?= $(shell bash "$(CURDIR)/tests/test-config.sh" --host-nofile)
 
-.PHONY: test-hello test-all check check-syscall-coverage check-eintr-contract check-lock-order check-atomics check-bench-report check-ascii check-usbdev-departed check-svc-tails check-skill-refs check-proof-targets test-gdbstub test-coreutils test-busybox test-shim-futex-stats test-vcpu-watchdog \
+.PHONY: test-hello test-all check check-syscall-coverage check-eintr-contract check-lock-order check-atomics check-bench-report check-ascii check-usbdev-departed check-svc-tails check-skill-refs check-proof-targets test-gdbstub test-coreutils test-busybox test-shim-futex-stats test-mmap-sparse test-vcpu-watchdog \
         test-static-bins \
         test-dynamic test-dynamic-coreutils test-glibc-dynamic \
         test-glibc-coreutils test-perf \
@@ -328,7 +328,7 @@ $(call run-lane,test-dir-fd-budget-union,a union directory fd costs one host des
 $(call run-lane,test-dir-backing-drain-error,a lost union listing is reported not truncated)
 $(call run-lane,test-dir-union-fd-reuse,a union walk answers for the directory it pinned)
 $(call run-lane,test-fstatfs-fd-identity,fstatfs answers for the descriptor it pinned)
-$(call run-lane,test-fork-live-fd-exec,a grandchild on the live slab file survives an execve)
+$(call run-lane,test-fork-live-fd-exec,a grandchild on the live slab file survives mmap and execve)
 $(call run-lane,test-fork-live-fd-ack,a grandchild on the live slab file misses later writes)
 $(call run-lane,test-exec-punch,execve in a fork child punches its inherited slab)
 $(call run-lane,test-slab-punch-fault,a failed slab punch falls back to memset)
@@ -373,6 +373,7 @@ check: $(ELFUSE_BIN) $(TEST_DEPS) check-syscall-coverage check-eintr-contract ch
 	$(call run-lane,test-seek-no-holes,data and hole seeks on a volume without hole support)
 	$(call run-lane,test-usage-synopsis,usage synopsis renderings)
 	$(call run-lane,test-shebang-host,shebang parser unit test)
+	$(call run-lane,test-mmap-sparse,anonymous mmap reuse and residency)
 	$(call run-lane,test-shim-futex-stats,futex EL1 fast path is live)
 	$(call run-lane,test-gva-contracts,proved/gva.h call-site contract checks)
 	$(call run-lane,test-proctitle-host,proctitle argv-tail regression)
@@ -1721,6 +1722,12 @@ $(BUILD_DIR)/busybox: | $(BUILD_DIR)
 	chmod 0755 "$@"; \
 	rm -rf "$$tmpdir"
 
+test-mmap-sparse: $(ELFUSE_BIN) $(TEST_DIR)/test-mmap-hint \
+		$(BUILD_DIR)/test-mmap-sparse-host
+	@$(BUILD_DIR)/test-mmap-sparse-host --default
+	@$(BUILD_DIR)/test-mmap-sparse-host
+	@$(call RUN_OPTIONAL_SKIP77,python3 tests/test-mmap-sparse.py $(ELFUSE_BIN) $(TEST_DIR)/test-mmap-hint,test-mmap-sparse)
+
 ## Verify the futex EL1 fast path actually served the calls, via shim counters
 test-shim-futex-stats: $(ELFUSE_BIN) $(TEST_DIR)/test-shim-futex-fast \
 		$(TEST_DIR)/test-futex-wake-nowaiter
@@ -2351,7 +2358,7 @@ test-fstatfs-fd-identity: $(ELFUSE_BIN) $(TEST_DIR)/test-fstatfs-fd-identity
 	ELFUSE_FD_IDENTITY_WINDOW_US=120000 ELFUSE_USB_FIXTURE=1 \
 		$(ELFUSE_BIN) --sysroot "$$sysroot" \
 		$(TEST_DIR)/test-fstatfs-fd-identity /etc/hostname /sys/kernel
-## A grandchild on its parent's live slab file survives the parent's execve
+## A grandchild on its parent's live slab file survives mmap and execve
 # ELFUSE_FORK_CLONE_FAULT fails the second fork's clone. The grep fails the lane
 # when the hook did not fire, because then no slab file needs protecting. The
 # hook needs the first fork to get a clone, so the lane skips when /tmp is not
@@ -2359,15 +2366,16 @@ test-fstatfs-fd-identity: $(ELFUSE_BIN) $(TEST_DIR)/test-fstatfs-fd-identity
 # maps, and a truncate in that state panicked the host. The lane fails when the
 # grandchild maps the file MAP_SHARED instead. It also fails when no process
 # logged that it set slab_no_punch before sending its live slab file, or when
-# that process logged a punch afterwards.
+# that process tried a punch afterwards. Older prebuilt guests only exec.
 test-fork-live-fd-exec: $(ELFUSE_BIN) $(TEST_DIR)/test-fork-live-fd-exec
 	@if ! bash tests/tmp-on-apfs.sh; then \
 		printf "$(YELLOW)SKIP$(RESET) %s (/tmp is not on APFS)\n" test-fork-live-fd-exec; \
 		exit 0; fi; \
 	$(SYSROOT_SCRATCH); \
-	ELFUSE_FORK_CLONE_FAULT=nested $(ELFUSE_BIN) --verbose \
-		$(TEST_DIR)/test-fork-live-fd-exec 2> "$$tmpdir/trace" || { \
-		rc=$$?; tail -n 100 "$$tmpdir/trace" >&2; exit $$rc; }; \
+	ELFUSE_FORK_CLONE_FAULT=nested ELFUSE_SPARSE_ZERO=1 $(ELFUSE_BIN) --verbose \
+		$(TEST_DIR)/test-fork-live-fd-exec > "$$tmpdir/out" 2> "$$tmpdir/trace" || { \
+		rc=$$?; cat "$$tmpdir/out"; tail -n 100 "$$tmpdir/trace" >&2; exit $$rc; }; \
+	cat "$$tmpdir/out"; \
 	grep -q "failing a nested clone for a test" "$$tmpdir/trace" || { \
 		echo "the nested fork was not reached with a clone"; \
 		exit 1; }; \
@@ -2376,10 +2384,22 @@ test-fork-live-fd-exec: $(ELFUSE_BIN) $(TEST_DIR)/test-fork-live-fd-exec
 	[ -n "$$p" ] || { \
 		echo "no fork turned punching off before sending its live slab fd"; \
 		exit 1; }; \
-	awk -v p="$$p" 'index($$0, "clone: pid " p " sends its live slab fd") { s = 1 } \
-		s && index($$0, "guest_reset: pid " p " punched") { bad = 1 } \
-		END { exit bad }' "$$tmpdir/trace" || { \
-		echo "pid $$p punched after sending its live slab fd"; exit 1; }
+	legacy=0; \
+	if [ -n "$(GUEST_TEST_BINARIES)" ] && \
+		grep -q "^  grandchild keeps its memory *OK$$" "$$tmpdir/out"; then \
+		echo "SKIP live slab remap (prebuilt guest only tests execve)"; \
+		legacy=1; fi; \
+	awk -v p="$$p" -v legacy="$$legacy" ' \
+		index($$0, "clone: pid " p " sends its live slab fd") { sent = 1 } \
+		!sent { next } \
+		index($$0, "mmap: pid " p " cleared 0x200000 bytes in place") { cleared = 1 } \
+		index($$0, "mmap: pid " p " punched") || \
+		index($$0, "guest_reset: pid " p " punched") || \
+		index($$0, "guest_slab_zero: pid " p " F_PUNCHHOLE") { \
+			print "pid " p " tried to punch after sending its live slab fd"; exit 1 } \
+		END { if (!legacy && !cleared) { \
+			print "pid " p " did not clear the live 2 MiB remap in place"; exit 1 } }' \
+		"$$tmpdir/trace"
 ## A grandchild on its parent's live slab file misses that parent's later writes
 # ELFUSE_FORK_CLONE_FAULT makes the second fork send the live slab file,
 # ELFUSE_FORK_MAP_DELAY_US holds the grandchild 300 ms before it maps the file,
@@ -2455,41 +2475,40 @@ test-exec-punch: $(ELFUSE_BIN) $(TEST_DIR)/test-exec-fresh-memory
 		echo "a punch fell back to memset"; exit 1; fi
 ## A failed slab punch falls back to memset
 # ELFUSE_SLAB_PUNCH_FAULT fails every punch, and test-exec-fresh-memory checks
-# that the memset fallback still clears the old image. With enotty or eopnotsupp
-# each process logs one failure and then stops punching; with einval it fails
-# every range and warns once. Warnings are counted over the whole trace: two
-# processes write it, and a warning's level and its text can land on different
-# lines. Each value needs at least two processes that reached the fallback, one
-# for each of the test's execs, which fails the lane without the knob. A fork
-# child inherits a slab only from a clone, so the lane skips when /tmp is not on
-# APFS.
+# that the memset fallback still clears the old image. The parent punches its
+# 128 MiB mmap once. Each of the two execs punches several ranges. With enotty
+# or eopnotsupp each process logs one failure and then stops punching. With
+# einval both execs retry and all three processes warn once. Count warnings
+# over the whole trace since a warning's level and text can land on different
+# lines. A fork child inherits a slab only from a clone, so the lane skips when
+# /tmp is not on APFS.
 test-slab-punch-fault: $(ELFUSE_BIN) $(TEST_DIR)/test-exec-fresh-memory
 	@if ! bash tests/tmp-on-apfs.sh; then \
 		printf "$(YELLOW)SKIP$(RESET) %s (/tmp is not on APFS)\n" test-slab-punch-fault; \
 		exit 0; fi; \
 	$(SYSROOT_SCRATCH); \
 	for f in enotty eopnotsupp einval; do \
-		ELFUSE_SLAB_PUNCH_FAULT=$$f $(ELFUSE_BIN) --verbose \
+		ELFUSE_SPARSE_ZERO=1 ELFUSE_SLAB_PUNCH_FAULT=$$f $(ELFUSE_BIN) --verbose \
 			$(TEST_DIR)/test-exec-fresh-memory 2> "$$tmpdir/$$f" || { \
 			rc=$$?; tail -n 100 "$$tmpdir/$$f" >&2; exit $$rc; }; \
 		set -- $$(awk '/WARN +src\/core\/guest\.c:/ { w++ } \
-			/guest_reset: pid [0-9]+ F_PUNCHHOLE .* failed/ { \
+			/guest_slab_zero: pid [0-9]+ F_PUNCHHOLE .* failed/ { \
 			for (i = 1; i < NF; i++) if ($$i == "pid") n[$$(i + 1)]++ } \
 			END { np = 0; many = 0; \
 			for (p in n) { np++; if (n[p] > 1) many++ } \
 			print np, many, w + 0 }' "$$tmpdir/$$f"); \
-		[ "$$1" -ge 2 ] || { \
-			echo "$$f: $$1 of 2 execs reached the fallback"; exit 1; }; \
+		[ "$$1" -ge 3 ] || { \
+			echo "$$f: $$1 of 3 processes reached the fallback"; exit 1; }; \
 		if [ "$$f" != einval ]; then \
 			[ "$$2" -eq 0 ] && [ "$$3" -eq 0 ] || { \
 				echo "$$f: $$2 processes tried again, $$3 warnings"; \
 				exit 1; }; \
 		else \
-			[ "$$2" -eq "$$1" ] && [ "$$3" -eq "$$1" ] || { \
-				echo "einval: $$2 of $$1 processes tried again, $$3 warnings"; \
+			[ "$$2" -ge 2 ] && [ "$$3" -eq "$$1" ] || { \
+				echo "einval: $$2 processes tried again, $$3 of $$1 warnings"; \
 				exit 1; }; \
 		fi; \
-		if grep "guest_reset: pid [0-9]* punched" "$$tmpdir/$$f"; then \
+		if grep -E "(mmap|guest_reset): pid [0-9]+ punched" "$$tmpdir/$$f"; then \
 			echo "$$f: a punch succeeded under the fault"; exit 1; fi; \
 	done
 ## An untimed wait on a shared futex word survives sleeps on it that fail

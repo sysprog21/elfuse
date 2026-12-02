@@ -1332,6 +1332,14 @@ int guest_invalidate_ptes(guest_t *g, uint64_t start, uint64_t end);
  */
 int guest_update_perms(guest_t *g, uint64_t start, uint64_t end, int perms);
 
+/* Zero [gpa, gpa + len) in the primary slab. The caller must exclude live
+ * overlays and concurrent changes to the slab. If punch is set, try to release
+ * whole host pages.
+ *
+ * Return the number of bytes released.
+ */
+uint64_t guest_slab_zero(guest_t *g, uint64_t gpa, uint64_t len, bool punch);
+
 /* Reset guest memory for execve. Zeros the ELF, brk, stack and mmap regions,
  * the page table pool, the shim and the Rosetta kbuf, and resets brk and mmap
  * allocation state. The kbuf, and everything else when the slab is an inherited

@@ -606,9 +606,8 @@ int guest_init(guest_t *g, uint64_t size, uint32_t ipa_bits)
             continue;
         }
 
-        /* Try the file-backed CoW upgrade. If any step fails, fall back
-         * silently to MAP_ANON; fork will then use the IPC region-copy path
-         * instead of SCM_RIGHTS fd passing.
+        /* If the file-backed CoW upgrade fails, keep the MAP_ANON reservation.
+         * Fork then copies regions over IPC.
          */
         t0 = startup_trace_now_ns();
         int sfd = tmpfile_anon("slab");
@@ -636,6 +635,8 @@ int guest_init(guest_t *g, uint64_t size, uint32_t ipa_bits)
             mapped = true;
             log_info("guest: primary slab %u GiB (%u-bit) mapped",
                      (unsigned) (try_size >> 30), bits);
+            /* tests/test-mmap-sparse.py reads this field under --verbose. */
+            log_debug("slab_backing=%s", g->shm_fd >= 0 ? "file" : "anonymous");
             break;
         }
 
@@ -1854,11 +1855,11 @@ int guest_read_str_small(const guest_t *g, uint64_t gva, char *dst, size_t max)
     return guest_read_str(g, gva, dst, max);
 }
 
-/* guest_reset. */
+/* Clearing the primary slab. */
 
 /* ELFUSE_SLAB_PUNCH_FAULT=enotty|eopnotsupp|einval, a test-only knob read
- * once, fails every F_PUNCHHOLE in slab_zero with that errno, so both fallbacks
- * below run on APFS.
+ * once, fails every F_PUNCHHOLE in guest_slab_zero with that errno, so both
+ * fallbacks below run on APFS.
  *
  * Returns the errno, or 0 when unset. The test-slab-punch-fault lane drives it.
  */
@@ -1880,12 +1881,17 @@ static int slab_punch_fault(void)
 
 /* Zero [gpa, gpa + len) of the primary slab.
  *
- * @punch says that a hole is expected to be cheaper than memset. An inherited
- * slab is a clone file with none of its pages cached, so memset would read each
- * one in before rewriting it, and it would fault in every page of a range the
- * guest barely used. Pages this process wrote are the opposite case, cheap to
- * memset and slow to punch, but a fork child's own pages are not told apart
- * from the inherited ones.
+ * mmap can request a hole to keep sparse allocations out of memory. On execve,
+ * @punch favors a hole when it is cheaper than memset. An inherited slab is a
+ * clone file with none of its pages cached, so memset would read each one in
+ * before rewriting it, and it would fault in every page of a range the guest
+ * barely used. Pages this process wrote are the opposite case, cheap to memset
+ * and slow to punch, but a fork child's own pages are not told apart from the
+ * inherited ones.
+ *
+ * A retained shm_fd backs a MAP_SHARED slab. A fork child mapping its parent's
+ * live file MAP_PRIVATE has shm_fd == -1 since a hole cannot clear private
+ * dirty pages. The parent sets slab_no_punch before sending that fd.
  *
  * A hole in shm_fd reads as zeros through the host VA and stage 2 alike, since
  * both map the file's pages, and a gpa is its file offset. The hole is rounded
@@ -1895,7 +1901,7 @@ static int slab_punch_fault(void)
  *
  * Returns the number of bytes punched.
  */
-static uint64_t slab_zero(guest_t *g, uint64_t gpa, uint64_t len, bool punch)
+uint64_t guest_slab_zero(guest_t *g, uint64_t gpa, uint64_t len, bool punch)
 {
     uint8_t *host = (uint8_t *) g->host_base + gpa;
     uint64_t host_page = guest_host_page_size_cached();
@@ -1927,11 +1933,12 @@ static uint64_t slab_zero(guest_t *g, uint64_t gpa, uint64_t len, bool punch)
         bool warn =
             !cannot_punch && !atomic_exchange_explicit(&slab_punch_warned, true,
                                                        memory_order_relaxed);
-        log_impl(warn ? LOG_WARN : LOG_DEBUG, __FILE__, __LINE__,
-                 "guest_reset: pid %d F_PUNCHHOLE of 0x%llx bytes at 0x%llx "
-                 "failed (%s); zeroing in place",
-                 (int) getpid(), (unsigned long long) (hi - lo),
-                 (unsigned long long) lo, strerror(err));
+        log_impl(
+            warn ? LOG_WARN : LOG_DEBUG, __FILE__, __LINE__,
+            "guest_slab_zero: pid %d F_PUNCHHOLE of 0x%llx bytes at 0x%llx "
+            "failed (%s); zeroing in place",
+            (int) getpid(), (unsigned long long) (hi - lo),
+            (unsigned long long) lo, strerror(err));
         if (cannot_punch)
             g->slab_no_punch = true;
     }
@@ -1967,22 +1974,22 @@ void guest_reset(guest_t *g)
         uint64_t gpa = r->gpa_base;
         if (gpa > g->guest_size || len > g->guest_size - gpa)
             continue; /* backing lies outside the primary slab */
-        tracked += slab_zero(g, gpa, len, g->slab_inherited);
+        tracked += guest_slab_zero(g, gpa, len, g->slab_inherited);
     }
     uint64_t punched = tracked;
 
     /* Zero page table pool (not tracked in region array) */
     if (g->pt_pool_next > g->pt_pool_base)
-        punched +=
-            slab_zero(g, g->pt_pool_base, g->pt_pool_next - g->pt_pool_base,
-                      g->slab_inherited);
+        punched += guest_slab_zero(g, g->pt_pool_base,
+                                   g->pt_pool_next - g->pt_pool_base,
+                                   g->slab_inherited);
 
     /* Zero shim code + data (not tracked in region array by guest_reset
      * callers; shim regions are added AFTER reset by the exec path)
      */
-    punched += slab_zero(g, g->shim_base,
-                         g->shim_data_base + BLOCK_2MIB - g->shim_base,
-                         g->slab_inherited);
+    punched += guest_slab_zero(g, g->shim_base,
+                               g->shim_data_base + BLOCK_2MIB - g->shim_base,
+                               g->slab_inherited);
 
     /* Zero the Rosetta kbuf (not tracked either). The next x86_64 image reuses
      * it, and a native one can map the range. Rosetta touches little of it, so
@@ -1995,7 +2002,7 @@ void guest_reset(guest_t *g)
      */
     if (g->kbuf_base && g->kbuf_gpa <= g->guest_size &&
         KBUF_SIZE <= g->guest_size - g->kbuf_gpa)
-        punched += slab_zero(g, g->kbuf_gpa, KBUF_SIZE, true);
+        punched += guest_slab_zero(g, g->kbuf_gpa, KBUF_SIZE, true);
     g->slab_inherited = false; /* what lands next is the new image's own */
 
     /* A memset leaves the same zeroes, so only this line shows that a lane

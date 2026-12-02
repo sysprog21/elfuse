@@ -1,12 +1,12 @@
 /*
- * A grandchild's memory across its parent's execve
+ * A grandchild's memory across its parent's mmap and execve
  *
  * Copyright 2026 elfuse contributors
  * SPDX-License-Identifier: Apache-2.0
  *
- * A fork child forks a grandchild and then calls execve, which discards the
- * child's memory. The grandchild must keep its own copy, including pages that
- * it first reads after the execve.
+ * A fork child forks a grandchild, replaces part of a mapping, then calls
+ * execve. The grandchild must keep its own copy, including pages that it first
+ * reads after the execve.
  *
  * The lane sets ELFUSE_FORK_CLONE_FAULT=nested, so the grandchild maps the
  * child's live slab file and not a clone of it. A hole punched in that file
@@ -85,6 +85,18 @@ static int child(char *self, volatile uint64_t *map)
     }
     close(fds[0]);
 
+    /* Replace 2 MiB after sending the live fd. Leave both ends for execve to
+     * clear, so writes here cannot give the grandchild a copy of them.
+     */
+    volatile uint64_t *middle = map + WORDS / 4;
+    if (mmap((void *) middle, MAP_LEN / 2, PROT_READ | PROT_WRITE,
+             MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) != middle)
+        return CHILD_ERROR;
+    for (size_t i = 0; i < WORDS / 2; i++) {
+        if (middle[i] != 0)
+            return CHILD_ERROR;
+    }
+
     char fd_arg[16], pid_arg[16];
     snprintf(fd_arg, sizeof(fd_arg), "%d", fds[1]);
     snprintf(pid_arg, sizeof(pid_arg), "%d", (int) pid);
@@ -114,12 +126,12 @@ int main(int argc, char **argv)
     if (pid == 0)
         _exit(child(argv[0], map));
 
-    TEST("grandchild keeps its memory");
+    TEST("grandchild keeps its memory across mmap and execve");
     int rc = pid < 0 ? CHILD_ERROR : wait_status(pid);
     if (rc == KEPT) {
         PASS();
     } else if (rc == LOST_BYTES) {
-        FAIL("the child's execve changed the grandchild's mapping");
+        FAIL("the child's mmap or execve changed the grandchild's mapping");
     } else {
         char msg[64];
         snprintf(msg, sizeof(msg), "the grandchild ended with status %d", rc);

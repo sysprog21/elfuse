@@ -16,7 +16,7 @@ ELFUSE_HOST_NOFILE_MIN ?= $(shell bash "$(CURDIR)/tests/test-config.sh" --host-n
         test-rosetta-glibc test-rosetta-madvise test-rosetta-msync \
         test-rosetta-mremap test-rosetta-bss test-rosetta-all test-sharun bench-rosetta \
         test-matrix test-matrix-elfuse-aarch64 test-matrix-qemu-aarch64 \
-        test-full test-multi-vcpu test-rwx test-sysroot-rename \
+        test-vcpu-profile test-full test-multi-vcpu test-rwx test-sysroot-rename \
         test-case-collision test-case-collision-fallback test-getdents64-overlong \
         test-sysroot-tmp-remove test-sysroot-host-fallback test-sysroot-case-exact \
         test-sysroot-create-paths test-fork-ipc-protocol-host \
@@ -333,6 +333,7 @@ check: $(ELFUSE_BIN) $(TEST_DEPS) check-syscall-coverage check-eintr-contract ch
 	@bash tests/driver.sh -e $(ELFUSE_BIN) -d $(TEST_DIR) -v
 	$(CHECK_SHARED_LANES)
 	$(call run-lane,test-sysroot-name-race,concurrent creation of colliding names)
+	$(call run-lane,test-vcpu-profile,vCPU timing output and guest identities)
 	$(call run-lane,test-vcpu-watchdog,vCPU watchdog kills a wedged guest)
 	$(call run-lane,test-sysroot-pathmax,guest paths at the host path ceiling)
 	$(call run-lane,test-sysroot-corpus,frozen on-disk spelling corpus)
@@ -2305,6 +2306,19 @@ VCPU_WATCHDOG_DEPS := $(ELFUSE_BIN)
 ifndef GUEST_TEST_BINARIES
   VCPU_WATCHDOG_DEPS += $(TEST_DIR)/spin-forever $(TEST_DIR)/test-sleep-long
 endif
+
+# Older prebuilt bundles predate the profiling guest.
+VCPU_PROFILE_DEPS := $(ELFUSE_BIN)
+ifndef GUEST_TEST_BINARIES
+  VCPU_PROFILE_DEPS += $(TEST_DIR)/test-vcpu-profile
+endif
+
+test-vcpu-profile: $(VCPU_PROFILE_DEPS)
+	@if [ -n "$(GUEST_TEST_BINARIES)" ] && [ ! -f "$(TEST_DIR)/test-vcpu-profile" ]; then \
+		echo "SKIP test-vcpu-profile (guest missing from prebuilt bundle)"; \
+	else \
+		python3 tests/test-vcpu-profile.py "$(ELFUSE_BIN)" "$(TEST_DIR)/test-vcpu-profile"; \
+	fi
 
 ## Verify the vCPU watchdog still kills a wedged guest and spares a blocked one
 test-vcpu-watchdog: $(VCPU_WATCHDOG_DEPS)

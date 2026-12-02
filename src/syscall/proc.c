@@ -37,6 +37,7 @@
 #include "hvutil.h"
 #include "utils.h"
 
+#include "core/afp.h"
 #include "core/shim-globals.h"
 #include "core/vdso.h"
 
@@ -3790,9 +3791,9 @@ static void vcpu_handle_mrs_trap(hv_vcpu_t vcpu,
      * hardware values, which include features the hypervisor does not actually
      * virtualize.
      *
-     * Values captured from a Lima VZ VM on Apple Silicon via inline MRS from
-     * EL0 (kernel trap-and-emulate). These are checked first, before the HVF
-     * call.
+     * Except for AFP, values captured from a Lima VZ VM on Apple Silicon via
+     * inline MRS from EL0 (kernel trap-and-emulate). These are checked first,
+     * before the HVF call.
      */
     bool have_vz_override = false;
 
@@ -3802,11 +3803,11 @@ static void vcpu_handle_mrs_trap(hv_vcpu_t vcpu,
         have_vz_override = true;
     }
 
-    /* ID_AA64MMFR1_EL1 (3,0,0,7,1): VZ returns 0. Raw hardware (e.g.,
-     * 0x11212000) exposes HPDS, PAN, LO, XNX etc. that VZ does not virtualize.
+    /* ID_AA64MMFR1_EL1 (3,0,0,7,1): expose the same user-space AFP capability
+     * as AT_HWCAP2. Linux hides every other MMFR1 field from EL0.
      */
     if (op0 == 3 && op1 == 0 && crn == 0 && crm == 7 && op2 == 1) {
-        value = 0x0000000000000000ULL;
+        value = guest_cpu_has_afp() ? (1ULL << ID_AA64MMFR1_AFP_SHIFT) : 0;
         have_vz_override = true;
     }
     /* ID_AA64MMFR2_EL1 (3,0,0,7,2): VZ returns 0. */

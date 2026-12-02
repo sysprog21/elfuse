@@ -1261,7 +1261,10 @@ test-sysroot-procfs-exec: $(ELFUSE_BIN) $(BUILD_DIR)/test-procfs-exec
 	trap 'rm -rf "$$tmpdir"' EXIT; \
 	mkdir -p "$$tmpdir/bin"; \
 	cp $(BUILD_DIR)/test-procfs-exec "$$tmpdir/bin/test-procfs-exec"; \
-	$(ELFUSE_BIN) --sysroot "$$tmpdir" "$$tmpdir/bin/test-procfs-exec"
+	afp=; \
+	if [ "$$(sysctl -n hw.optional.arm.FEAT_AFP 2>/dev/null)" = 1 ]; then afp=--require-afp; fi; \
+	$(ELFUSE_BIN) --sysroot "$$tmpdir" "$$tmpdir/bin/test-procfs-exec" $$afp && \
+	ELFUSE_DISABLE_AFP=1 $(ELFUSE_BIN) --sysroot "$$tmpdir" "$$tmpdir/bin/test-procfs-exec" --hide-afp
 
 ## Magic link (/proc/self/fd/<n>, /dev/fd/<n>) resolution. Runs in a throwaway
 ## sysroot so the fixtures it creates at the guest root land in the tmpdir.

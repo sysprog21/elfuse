@@ -22,6 +22,7 @@ SRCS := \
     core/guest.c \
     core/elf.c \
     core/stack.c \
+    core/afp.c \
     core/vdso.c \
     core/shim-globals.c \
     core/bootstrap.c \

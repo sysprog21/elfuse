@@ -96,13 +96,49 @@ WAIT_CHILD = (
     b"\x31\xff\x85\xc0\x40\x0f\x9e\xc7"  # EDI = (result <= 0)
     b"\x0b\x3c\x24\x40\x0f\x95\xc7"  # any nonzero wait status fails
 ) + EXIT
-FORK_EXEC = (
+FORK_AND_WAIT = (
     b"\xb8\x39\x00\x00\x00\x0f\x05\x85\xc0\x74"  # fork; child skips wait
     + bytes([len(WAIT_CHILD)])
     + WAIT_CHILD
-    + EXEC
+)
+FORK_EXEC = FORK_AND_WAIT + EXEC + EXIT
+
+
+# Keep close, fd reuse and readlink in the same process. Executing a
+# readlink applet would install a fresh AT_EXECFD before the lookup.
+READLINK_REUSED_FD = (
+    b"\xbf\x03\x00\x00\x00\x89\xf8\x0f\x05"  # close(3)
+    b"\x48\x8b\x7c\x24\x10\x31\xf6\x31\xd2"  # argv[1], O_RDONLY, 0
+    b"\xb8\x02\x00\x00\x00\x0f\x05"  # open
+    b"\x83\xf8\x03\x74\x0c"  # require fd 3
+    b"\xbf\x01\x00\x00\x00"
+    + EXIT
+    + b"\x48\x8b\x7c\x24\x18"  # argv[2]
+    + b"\xba\x00\x10\x00\x00\x48\x29\xd4\x48\x89\xe6"  # 4 KiB buffer
+    + b"\xb8\x59\x00\x00\x00\x0f\x05"  # readlink
+    + b"\x89\xc2\x31\xff\xff\xc7\x89\xf8\x0f\x05\x31\xff"  # write to stdout
     + EXIT
 )
+
+
+def fork_mmap_exec(floor):
+    # Before exec replaces the restored layout, map a private writable page,
+    # check its address against the expected RW floor and dirty it.
+    return (
+        FORK_AND_WAIT
+        + b"\x31\xff\xbe\x00\x10\x00\x00"  # NULL, 4096
+        + b"\xba\x03\x00\x00\x00\x41\xba\x22\x00\x00\x00"  # RW, PRIVATE|ANON
+        + b"\x49\xc7\xc0\xff\xff\xff\xff\x45\x31\xc9"  # fd -1, offset 0
+        + b"\xb8\x09\x00\x00\x00\x0f\x05"  # mmap
+        + b"\x48\xb9"
+        + struct.pack("<Q", floor)
+        + b"\x48\x39\xc8\x7d\x0c"  # signed comparison rejects errors too
+        + b"\xbf\x01\x00\x00\x00"
+        + EXIT
+        + b"\xc6\x00\x57"  # movb $0x57, (%rax)
+        + EXEC
+        + EXIT
+    )
 
 
 def run(elfuse, work, staging):
@@ -168,6 +204,43 @@ def run(elfuse, work, staging):
     fork_driver = write_image("fork-driver", image(FORK_EXEC, 0x55))
     invoke(fork_driver, target)
     report("fork and child execve")
+
+    with tempfile.TemporaryDirectory(prefix="r.", dir="/tmp") as short_dir:
+        short = write_image(
+            Path(short_dir) / "busybox", image(READLINK_REUSED_FD)
+        )
+        result = subprocess.run(
+            [elfuse, short, "/dev/null", "/proc/self/exe"],
+            env=env,
+            capture_output=True,
+            timeout=30,
+        )
+        if result.returncode or result.stdout != os.fsencode(short.resolve()):
+            raise RuntimeError(f"readlink after fd reuse: {result!r}")
+    report("readlink after reusing AT_EXECFD in the same process")
+
+    for gib, floor in ((1, 8), (9, 16)):
+        # A single aligned page reserves the span without a large file.
+        large = write_image(
+            f"fixed-{gib}",
+            image(fork_mmap_exec(floor << 30), 4096, address=gib << 30),
+        )
+        invoke(
+            large, target, environment=dict(env, ELFUSE_FORK_REGION_COPY="1")
+        )
+        invoke(driver, large, target)
+        report(f"{gib} GiB reservation with child mmap and exec")
+
+    oversized = write_image(
+        "oversized", image(EXIT, 4096, address=(1 << 45) - 4096)
+    )
+    invoke(
+        driver,
+        oversized,
+        expected=8,
+        diagnostic=b"no room for the Rosetta layout",
+    )
+    report("oversized image returns ENOEXEC before replacing the caller")
 
     system_tmp = Path(
         subprocess.check_output(

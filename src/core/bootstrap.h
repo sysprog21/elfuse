@@ -76,7 +76,7 @@ int guest_bootstrap_create_vcpu(guest_t *g,
  *
  * The helper runs rosetta_prepare, appends every region the page-table builder
  * needs, rebuilds page tables, registers guest_region_t entries for
- * /proc/self/maps, runs rosetta_finalize (pre-opens the binary at the lowest
+ * /proc/self/maps, runs rosetta_finalize (installs the binary at the lowest
  * free guest fd >= 3, published as AT_EXECFD; installs the kbuf user alias,
  * publishes the binfmt-misc argv via proc_set_cmdline), and builds the initial
  * Linux stack using the rosetta image as the AT_PHDR/AT_BASE ELF metadata. It
@@ -89,6 +89,8 @@ int guest_bootstrap_create_vcpu(guest_t *g,
  * and treats that as fatal.
  */
 int guest_bootstrap_rosetta_post_reset(guest_t *g,
+                                       int *image_fd,
+                                       const elf_info_t *target,
                                        const char *elf_host_path,
                                        bool elf_host_path_temp,
                                        const char *elf_guest_path,

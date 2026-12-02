@@ -26,6 +26,8 @@
 #include <stddef.h>
 #include <sys/types.h>
 
+#include "core/elf.h"
+
 /* The guest slab and the shim_data block are plain byte-addressed mappings
  * whose layout the guest ABI fixes, so the words the host and the guest both
  * touch (page-table descriptors, the shim_data identity and urandom slots, the
@@ -540,6 +542,8 @@ typedef struct {
      * in the same process) cannot cross-pollute each other's allocator state.
      */
     uint64_t mmap_rw_gap_hint, mmap_rx_gap_hint;
+    /* Runtime arena floors. The heap premap ends at the RX floor. */
+    uint64_t mmap_rx_base, mmap_rw_base;
 
     uint64_t ttbr0; /* TTBR0 value (IPA of L0 page table) */
     uint64_t ttbr1; /* TTBR1 value (IPA of L0 kernel page table; 0 if unused) */
@@ -879,9 +883,10 @@ static inline bool guest_layout_is_high(const guest_t *g)
     return g->layout_high;
 }
 
-/* guest_image_placement ends the low layout's stack at STACK_TOP_DEFAULT, or
- * higher but at MMAP_RX_BASE at most, so only the high layout reaches
- * MMAP_BASE, so stack_top == MMAP_BASE identifies the high layout.
+/* For native images guest_image_placement ends the low layout's stack at
+ * STACK_TOP_DEFAULT, or higher but at MMAP_RX_BASE at most, so only the high
+ * layout reaches MMAP_BASE, so stack_top == MMAP_BASE identifies the high
+ * layout.
  */
 _Static_assert(STACK_TOP_DEFAULT <= MMAP_RX_BASE && MMAP_RX_BASE < MMAP_BASE,
                "the low layout's stack has to end below MMAP_BASE");
@@ -911,11 +916,27 @@ bool guest_image_placement(uint64_t load_min,
  */
 bool guest_place_image(guest_t *g, uint64_t load_min, uint64_t load_max);
 
-/* End of the heap range mapped RW at load: up to MMAP_RX_BASE, or for the high
+/* End of the heap range mapped RW at load: up to the RX floor, or for the high
  * layout BRK_MIN_WINDOW past the first 2MiB boundary at or above brk_base.
  * sys_brk maps what a grow reaches beyond it.
  */
 uint64_t guest_heap_premap_end(const guest_t *g);
+
+/* Check the Rosetta layout against the guest arena limit. An optional output
+ * guest receives the layout only after the entire placement fits.
+ */
+bool guest_rosetta_image_placement(const elf_info_t *target,
+                                   uint64_t limit,
+                                   guest_t *out);
+
+/* The high-VA allocator can take backing beyond mmap_limit, up to the Rosetta
+ * kernel buffer or the infra reserve below interp_base.
+ */
+static inline uint64_t guest_high_va_backing_limit(uint64_t interp_base,
+                                                   uint64_t kbuf_gpa)
+{
+    return kbuf_gpa ? kbuf_gpa : interp_base - INFRA_RESERVE;
+}
 
 /* The runtime infrastructure reserve, [interp_base - INFRA_RESERVE,
  * interp_base): page table pool, shim text and shim data.
@@ -1357,12 +1378,26 @@ typedef struct {
  */
 #define MAX_USED_REGIONS 16
 
+/* A relocated Rosetta image can have sparse segments below the heap. Reserve
+ * one slot per tracked mapping. The fixed slots also cover splits at the RX and
+ * RW boundaries since each can cut at most one mapping.
+ */
+static inline bool guest_needs_sparse_copy(const guest_t *g)
+{
+    return g->is_rosetta && g->brk_base != BRK_BASE_DEFAULT;
+}
+
+static inline int guest_used_regions_capacity(const guest_t *g)
+{
+    return MAX_USED_REGIONS + (guest_needs_sparse_copy(g) ? g->nregions : 0);
+}
+
 /* Enumerate used memory regions for fork state transfer. Writes up to max
  * entries into out[] and drops the rest, so a return value of max may mean a
  * region is missing.
  *
- * Returns the count written. shim_size is the shim binary size (needed to
- * determine shim region).
+ * Returns the count written or -1 for an incomplete Rosetta snapshot. shim_size
+ * is the shim binary size (needed to determine shim region).
  */
 int guest_get_used_regions(const guest_t *g,
                            unsigned int shim_size,

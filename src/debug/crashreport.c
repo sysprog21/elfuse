@@ -447,11 +447,11 @@ void crash_report(hv_vcpu_t vcpu,
                 (unsigned long long) g->brk_base,
                 (unsigned long long) g->brk_current);
         fprintf(stderr, "mmap RW     = 0x%llx .. 0x%llx (next 0x%llx)\n",
-                (unsigned long long) MMAP_BASE,
+                (unsigned long long) g->mmap_rw_base,
                 (unsigned long long) g->mmap_end,
                 (unsigned long long) g->mmap_next);
         fprintf(stderr, "mmap RX     = 0x%llx .. 0x%llx (next 0x%llx)\n",
-                (unsigned long long) MMAP_RX_BASE,
+                (unsigned long long) g->mmap_rx_base,
                 (unsigned long long) g->mmap_rx_end,
                 (unsigned long long) g->mmap_rx_next);
         fprintf(stderr, "interp_base = 0x%llx  mmap_limit = 0x%llx\n",

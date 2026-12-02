@@ -844,8 +844,8 @@ static uint64_t find_free_gap(guest_t *g,
                               uint64_t align)
 {
     /* RX and RW mappings advance independently, so keep separate hints. */
-    uint64_t *hint =
-        (min_addr < MMAP_BASE) ? &g->mmap_rx_gap_hint : &g->mmap_rw_gap_hint;
+    uint64_t *hint = (min_addr < g->mmap_rw_base) ? &g->mmap_rx_gap_hint
+                                                  : &g->mmap_rw_gap_hint;
 
     /* Advance the hint to the next host-page boundary so the following
      * sequential allocation lands on an address that the kernel accepts for
@@ -877,26 +877,27 @@ static uint64_t find_free_gap(guest_t *g,
 }
 
 /* Find a gap for an executable-only mapping. Under the high layout the heap
- * lies inside [MMAP_RX_BASE, mmap_limit), and a mapping placed right above the
- * break stops brk where Linux still grows it. Try below the break first (below
- * the image, or a hole between its segments), then the space above the stack,
- * and the gap above the heap only after both. The stack ends at MMAP_BASE
- * there, so the second probe searches the RW arena and moves its gap hint; it
- * starts on a 2 MiB block, so the mapping shares at most its last block with RW
- * mappings, and guest_update_perms splits that block into pages.
+ * lies inside [g->mmap_rx_base, mmap_limit), and a mapping placed right above
+ * the break stops brk where Linux still grows it. Try below the break first
+ * (below the image, or a hole between its segments), then the space above the
+ * stack, and the gap above the heap only after both. The stack ends at
+ * g->mmap_rw_base there, so the second probe searches the RW arena and moves
+ * its gap hint; it starts on a 2 MiB block, so the mapping shares at most its
+ * last block with RW mappings, and guest_update_perms splits that block into
+ * pages.
  */
 static uint64_t find_free_rx_gap(guest_t *g, uint64_t length, uint64_t align)
 {
     if (guest_layout_is_high(g)) {
         uint64_t off =
-            find_free_gap(g, length, MMAP_RX_BASE, g->brk_base, align);
+            find_free_gap(g, length, g->mmap_rx_base, g->brk_base, align);
         if (off == UINT64_MAX)
             off = find_free_gap(g, length, g->stack_top, g->mmap_limit,
                                 BLOCK_2MIB);
         if (off != UINT64_MAX)
             return off;
     }
-    return find_free_gap(g, length, MMAP_RX_BASE, g->mmap_limit, align);
+    return find_free_gap(g, length, g->mmap_rx_base, g->mmap_limit, align);
 }
 
 /* Whether a mapping with @prot belongs in the mmap RX area: executable and not
@@ -906,14 +907,6 @@ static uint64_t find_free_rx_gap(guest_t *g, uint64_t length, uint64_t align)
 static bool prot_is_exec_only(int prot)
 {
     return (prot & LINUX_PROT_EXEC) && !(prot & LINUX_PROT_WRITE);
-}
-
-/* The end of the window sys_mmap_high_va takes backing from: the Rosetta kernel
- * buffer when there is one, else the infra reserve below interp_base.
- */
-static uint64_t high_va_backing_limit(const guest_t *g)
-{
-    return g->kbuf_gpa ? g->kbuf_gpa : g->interp_base - INFRA_RESERVE;
 }
 
 /* The first 2 MiB block at or above @gpa where @span bytes of backing miss
@@ -958,16 +951,16 @@ static void span_widen(guest_span_t *span, uint64_t start, uint64_t end)
 }
 
 /* Raise the high-water mark the fork IPC copy reads for a mapping placed at
- * [start, end): at or above MMAP_BASE, mmap_next up to mmap_limit and
+ * [start, end): at or above g->mmap_rw_base, mmap_next up to mmap_limit and
  * mmap_above_limit past it, mmap_rx_next for an exec-only (@rx) mapping in the
  * mmap RX area, and otherwise the span on the mapping's side of the image,
  * without the part of a mapping starting in that area below mmap_rx_next. A
- * fixed exec-only mapping below MMAP_RX_BASE goes to a span, as [MMAP_RX_BASE,
- * mmap_rx_next) never reaches it.
+ * fixed exec-only mapping below g->mmap_rx_base goes to a span, as
+ * [g->mmap_rx_base, mmap_rx_next) never reaches it.
  */
 static void mmap_raise_mark(guest_t *g, uint64_t start, uint64_t end, bool rx)
 {
-    if (start >= MMAP_BASE) {
+    if (start >= g->mmap_rw_base) {
         /* mmap_next is also the cursor sys_mmap_high_va takes backing from, so
          * a fixed mapping raises it to mmap_limit at most; what it places above
          * goes to mmap_above_limit, up to where that backing window ends: the
@@ -978,14 +971,14 @@ static void mmap_raise_mark(guest_t *g, uint64_t start, uint64_t end, bool rx)
             if (mark > g->mmap_next)
                 g->mmap_next = mark;
         }
-        uint64_t top = high_va_backing_limit(g);
+        uint64_t top = guest_high_va_backing_limit(g->interp_base, g->kbuf_gpa);
         uint64_t lo = start > g->mmap_limit ? start : g->mmap_limit;
         uint64_t hi = end < top ? end : top;
         if (lo < hi)
             span_widen(&g->mmap_above_limit, lo, hi);
         return;
     }
-    if (rx && start >= MMAP_RX_BASE) {
+    if (rx && start >= g->mmap_rx_base) {
         if (end > g->mmap_rx_next)
             g->mmap_rx_next = end;
         return;
@@ -996,7 +989,7 @@ static void mmap_raise_mark(guest_t *g, uint64_t start, uint64_t end, bool rx)
      * widened over it would also pull in all between it and the image. Only the
      * part past mmap_rx_next goes to a span.
      */
-    if (start >= MMAP_RX_BASE && start < g->mmap_rx_next)
+    if (start >= g->mmap_rx_base && start < g->mmap_rx_next)
         start = g->mmap_rx_next;
     if (start >= end)
         return;
@@ -1498,7 +1491,8 @@ static int64_t sys_mmap_high_va(guest_t *g,
         backing_gpa_start =
             ALIGN_UP((g->mmap_end > g->mmap_next) ? g->mmap_end : g->mmap_next,
                      BLOCK_2MIB);
-        backing_limit = high_va_backing_limit(g);
+        backing_limit =
+            guest_high_va_backing_limit(g->interp_base, g->kbuf_gpa);
         backing_gpa_start = high_va_backing_start(g, backing_gpa_start,
                                                   backing_span, backing_limit);
         if (backing_gpa_start >= backing_limit ||
@@ -3568,7 +3562,7 @@ static uint64_t mmap_pick_gap(guest_t *g,
         /* PROT_EXEC without PROT_WRITE: allocate from the RX mmap region. Apple
          * HVF enforces W^X on 2MiB block page table entries, so executable
          * mappings must be in separate 2MiB blocks from writable ones. The RX
-         * region at MMAP_RX_BASE is pre-mapped with execute permission.
+         * region at g->mmap_rx_base is pre-mapped with execute permission.
          */
         result_off = find_free_rx_gap(g, length, align);
         if (result_off == UINT64_MAX && align != fallback_align)
@@ -3599,16 +3593,17 @@ static uint64_t mmap_pick_gap(guest_t *g,
                  * including low canonical addresses such as the traditional
                  * x86-64 ET_EXEC base at 0x400000. box64 uses this pattern when
                  * reserving address space for static ET_EXEC binaries; forcing
-                 * every hint below MMAP_BASE into the high RW arena breaks that
-                 * expectation and the guest later still dereferences the low
-                 * address.
+                 * every hint below g->mmap_rw_base into the high RW arena
+                 * breaks that expectation and the guest later still
+                 * dereferences the low address.
                  *
                  * Probe the hinted range first. Keep low-hint searches below
-                 * MMAP_BASE so an unresolved low hint does not silently spill
-                 * into the high arena on this fast path.
+                 * g->mmap_rw_base so an unresolved low hint does not silently
+                 * spill into the high arena on this fast path.
                  */
-                uint64_t hint_max =
-                    (hint_off < MMAP_BASE) ? MMAP_BASE : g->mmap_limit;
+                uint64_t hint_max = (hint_off < g->mmap_rw_base)
+                                        ? g->mmap_rw_base
+                                        : g->mmap_limit;
                 if (align != fallback_align) {
                     uint64_t exact_hint_max = hint_off + length;
                     result_off = find_free_gap_inner(
@@ -3624,10 +3619,10 @@ static uint64_t mmap_pick_gap(guest_t *g,
         }
         if (result_off == UINT64_MAX)
             result_off =
-                find_free_gap(g, length, MMAP_BASE, g->mmap_limit, align);
+                find_free_gap(g, length, g->mmap_rw_base, g->mmap_limit, align);
         if (result_off == UINT64_MAX && align != fallback_align)
-            result_off = find_free_gap(g, length, MMAP_BASE, g->mmap_limit,
-                                       fallback_align);
+            result_off = find_free_gap(g, length, g->mmap_rw_base,
+                                       g->mmap_limit, fallback_align);
         if (result_off == UINT64_MAX) {
             log_debug(
                 "mmap: RW address space exhausted "
@@ -4781,8 +4776,8 @@ static int64_t mremap_grow_move_prepare(guest_t *g,
     if (prot_is_exec_only(track->prot))
         new_off = find_free_rx_gap(g, new_size, mremap_align);
     else
-        new_off =
-            find_free_gap(g, new_size, MMAP_BASE, g->mmap_limit, mremap_align);
+        new_off = find_free_gap(g, new_size, g->mmap_rw_base, g->mmap_limit,
+                                mremap_align);
 
     if (new_off == UINT64_MAX) {
         mremap_track_dispose(track);

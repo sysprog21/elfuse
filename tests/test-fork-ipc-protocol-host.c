@@ -31,9 +31,10 @@
 #define PREVIOUS_ELFX_MAGIC 0x454C4658U
 #define PREVIOUS_ELFW_MAGIC 0x454C4657U
 #define PREVIOUS_ELGA_MAGIC 0x454C4741U
+#define PREVIOUS_ELGB_MAGIC 0x454C4742U
 
-_Static_assert(FORK_IPC_PROTOCOL_MAGIC == 0x454C4742U,
-               "fork IPC protocol magic must remain ELGB until the next "
+_Static_assert(FORK_IPC_PROTOCOL_MAGIC == 0x454C4743U,
+               "fork IPC protocol magic must remain ELGC until the next "
                "incompatible wire-format change");
 _Static_assert(IPC_MAGIC_HEADER == FORK_IPC_PROTOCOL_MAGIC,
                "header magic must be the protocol identity");
@@ -68,6 +69,8 @@ _Static_assert(FORK_IPC_PROTOCOL_MAGIC != PREVIOUS_ELFW_MAGIC,
                "the image descriptor requires rejecting ELFW peers");
 _Static_assert(FORK_IPC_PROTOCOL_MAGIC != PREVIOUS_ELGA_MAGIC,
                "the span above mmap_limit requires rejecting ELGA peers");
+_Static_assert(FORK_IPC_PROTOCOL_MAGIC != PREVIOUS_ELGB_MAGIC,
+               "per-image mmap bases require rejecting ELGB peers");
 _Static_assert(IPC_MAGIC_SENTINEL != FORK_IPC_PROTOCOL_MAGIC,
                "process-state sentinel must not alias the header protocol");
 
@@ -99,6 +102,51 @@ _Static_assert(sizeof(bool) == 1,
 
 int main(void)
 {
+    const uint64_t limit = 56ULL << 30, rx = 10ULL << 30, rw = 18ULL << 30;
+    ipc_header_t h = {.brk_base = 9ULL << 30,
+                      .stack_base = rx - STACK_SIZE,
+                      .stack_top = rx,
+                      .mmap_rx_base = rx,
+                      .mmap_rx_next = rx,
+                      .mmap_rx_end = rx + BLOCK_2MIB,
+                      .mmap_rw_base = rw,
+                      .mmap_next = rw,
+                      .mmap_end = rw + BLOCK_2MIB};
+    const uint64_t interp = 60ULL << 30, infra = interp - INFRA_RESERVE;
+#define CHECK_FIELD(field, value, valid)                                \
+    do {                                                                \
+        ipc_header_t probe = h;                                         \
+        probe.field = (value);                                          \
+        if (fork_ipc_arenas_valid(&probe, limit, interp) != (valid)) {  \
+            fprintf(stderr,                                             \
+                    "unexpected result for " #field " = " #value "\n"); \
+            return 1;                                                   \
+        }                                                               \
+    } while (0)
+#define CHECK_VALID(field, value) CHECK_FIELD(field, value, true)
+#define CHECK_INVALID(field, value) CHECK_FIELD(field, value, false)
+    CHECK_VALID(mmap_next, rw);
+    CHECK_VALID(mmap_next, limit + BLOCK_2MIB);
+    CHECK_VALID(mmap_end, infra);
+    CHECK_INVALID(mmap_end, infra + BLOCK_2MIB);
+    CHECK_INVALID(mmap_next, infra + 1);
+    h.kbuf_gpa = 58ULL << 30;
+    h.is_rosetta = true;
+    CHECK_VALID(mmap_next, h.kbuf_gpa);
+    CHECK_VALID(mmap_end, h.kbuf_gpa);
+    CHECK_INVALID(mmap_next, h.kbuf_gpa + 1);
+    CHECK_INVALID(mmap_end, h.kbuf_gpa + BLOCK_2MIB);
+    CHECK_INVALID(mmap_rx_base, rx + 1);
+    CHECK_INVALID(mmap_rw_base, rw + 1);
+    CHECK_INVALID(mmap_end, rw);
+    CHECK_INVALID(mmap_rx_end, rx);
+    CHECK_INVALID(mmap_rx_end, rx + BLOCK_2MIB + 1);
+    CHECK_INVALID(mmap_rx_next, rw + 1);
+    CHECK_INVALID(stack_top, rx + 1);
+#undef CHECK_FIELD
+#undef CHECK_VALID
+#undef CHECK_INVALID
+
     printf("test-fork-ipc-protocol-host: protocol magic 0x%08x\n",
            FORK_IPC_PROTOCOL_MAGIC);
     return 0;

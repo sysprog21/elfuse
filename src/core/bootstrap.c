@@ -9,6 +9,7 @@
 #include <Hypervisor/hv_vcpu.h>
 #include <libkern/OSCacheControl.h>
 #include <mach-o/dyld.h>
+#include <errno.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -635,10 +636,21 @@ int guest_bootstrap_prepare(guest_t *g,
     int rosetta_execfd = -1;
     if (want_rosetta) {
         t0 = startup_trace_now_ns();
-        if (rosetta_finalize(g, 0, elf_host_path, elf_host_path_temp,
+        char staged_bss[PATH_MAX];
+        if (rosetta_stage_bss(&boot->elf_info, elf_host_path, -1, staged_bss) <
+            0) {
+            log_error("rosetta: failed to prepare BSS in %s: %s", elf_host_path,
+                      strerror(errno));
+            return -1;
+        }
+        const bool staged = staged_bss[0] != '\0';
+        const char *target = staged ? staged_bss : elf_host_path;
+        if (rosetta_finalize(g, 0, target, staged || elf_host_path_temp,
                              elf_guest_path, guest_argc, guest_argv, &rr,
                              verbose, &rosetta_argc, &rosetta_argv, NULL,
                              &rosetta_execfd) < 0) {
+            if (staged)
+                unlink(staged_bss);
             log_error("rosetta_finalize failed");
             return -1;
         }

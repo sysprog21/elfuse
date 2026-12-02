@@ -14,7 +14,7 @@ ELFUSE_HOST_NOFILE_MIN ?= $(shell bash "$(CURDIR)/tests/test-config.sh" --host-n
         test-rosetta-cli test-rosetta-statics test-rosetta-failure-modes \
         test-rosetta-alpine test-rosetta-audit test-rosetta-jit \
         test-rosetta-glibc test-rosetta-madvise test-rosetta-msync \
-        test-rosetta-mremap test-rosetta-all test-sharun bench-rosetta \
+        test-rosetta-mremap test-rosetta-bss test-rosetta-all test-sharun bench-rosetta \
         test-matrix test-matrix-elfuse-aarch64 test-matrix-qemu-aarch64 \
         test-full test-multi-vcpu test-rwx test-sysroot-rename \
         test-case-collision test-case-collision-fallback test-getdents64-overlong \
@@ -1333,11 +1333,15 @@ test-rosetta-msync: $(ELFUSE_BIN)
 test-rosetta-mremap: $(ELFUSE_BIN)
 	$(call RUN_OPTIONAL_SKIP77,bash tests/test-rosetta-mremap.sh $(ELFUSE_BIN),test-rosetta-mremap)
 
+test-rosetta-bss: $(ELFUSE_BIN)
+	$(call RUN_OPTIONAL_SKIP77,python3 tests/test-rosetta-bss.py $(ELFUSE_BIN),test-rosetta-bss)
+
 ## Run every Rosetta-specific test target in sequence.
 test-rosetta-all: test-rosetta-cli test-rosetta-failure-modes \
                   test-rosetta-statics test-rosetta-alpine \
                   test-rosetta-audit test-rosetta-jit test-rosetta-glibc \
-                  test-rosetta-madvise test-rosetta-msync test-rosetta-mremap
+                  test-rosetta-madvise test-rosetta-msync test-rosetta-mremap \
+                  test-rosetta-bss
 
 ## Wall-clock bench harness for x86_64-via-Rosetta workloads. Prints
 ## best-of-N samples plus the aarch64 reference where available. Set

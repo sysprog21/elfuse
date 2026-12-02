@@ -27,6 +27,7 @@
 #pragma once
 
 #include <Hypervisor/Hypervisor.h>
+#include <limits.h>
 #include <stdbool.h>
 #include <stdint.h>
 
@@ -71,8 +72,8 @@
 
 /* Record the x86_64 binary path for both Rosetta consumers:
  * - VZ_CAPS exposes a 42-byte inline path field to rosetta itself. When the
- *   original host path is longer, publish a short runtime alias instead of a
- *   truncated string.
+ *   host path is longer or identifies an owned temporary file, publish a
+ *   guest fd alias.
  * - The host-side translate subprocess needs the full original path. Subsequent
  * calls overwrite the previous value (execve into a different x86_64 binary).
  */
@@ -211,3 +212,17 @@ int rosetta_finalize(guest_t *g,
                      const char ***out_argv,
                      uint64_t *out_vdso_addr,
                      int *out_execfd);
+
+/* Prepare the main executable when a writable BSS-only segment starts inside a
+ * guest page. Rosetta opens PT_INTERP and shared libraries itself. Pass the
+ * already open ELF fd (with a private file offset), or -1 to open source_path
+ * only if a copy is needed.
+ *
+ * Return -1 with errno on failure. On success a nonempty staged_path belongs to
+ * the caller until finalize takes ownership. An empty path means the original
+ * image can be used.
+ */
+int rosetta_stage_bss(const elf_info_t *info,
+                      const char *source_path,
+                      int source_fd,
+                      char staged_path[PATH_MAX]);

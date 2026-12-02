@@ -1269,11 +1269,15 @@ run_rosetta_x86_64_suites()
         printf "\nRosetta high-VA mremap\n"
         run_summary_suite "rosetta-mremap" \
             bash "${REPO_ROOT}/tests/test-rosetta-mremap.sh" "$ELFUSE" || rc=1
+
+        printf "\nRosetta unaligned BSS\n"
+        run_summary_suite "rosetta-bss" \
+            python3 "${REPO_ROOT}/tests/test-rosetta-bss.py" "$ELFUSE" || rc=1
     else
         local suite
         for suite in rosetta-statics rosetta-alpine rosetta-audit rosetta-jit \
             rosetta-execfd rosetta-glibc rosetta-madvise rosetta-msync \
-            rosetta-mremap; do
+            rosetta-mremap rosetta-bss; do
             skip_suite "$suite" "Rosetta translator not installed"
         done
     fi
@@ -1558,8 +1562,7 @@ run_suite()
 # advances, bump these counts in the same commit that changes behaviour so
 # reviewers see the new headline numbers explicitly.
 #
-# elfuse-x86_64 baseline (71) is the sum of the seven Rosetta sub-suites in
-# run_rosetta_x86_64_suites:
+# elfuse-x86_64 baseline (79) counts the following eight Rosetta sub-suites:
 #   test-rosetta-cli.sh            = 4
 #   test-rosetta-failure-modes.sh  = 3
 #   test-rosetta-statics.sh        = 20
@@ -1567,6 +1570,7 @@ run_suite()
 #   test-rosetta-audit.sh          = 2
 #   test-rosetta-jit.sh            = 2
 #   test-rosetta-glibc.sh          = 7
+#   test-rosetta-bss.py            = 8
 # The full per-binary inventory and the per-host capture process live in
 # docs/testing.md "x86_64 Acceptance Inventory and Per-Host Baselines". Bump
 # these counts in the same commit that grows or trims any sub-suite's Results
@@ -1583,11 +1587,10 @@ run_suite()
 # Order: aarch64 baselines first, then x86_64 baselines keyed by detected host
 # SoC class. The two M-series classes diverge inside sys_mmap_fixed_high_va on
 # IPA width (apple-m1-m2 is 36-bit, the overflow-segment path; apple-m3-plus is
-# 40-bit, the bisected-slab path on M5). The seven Rosetta sub-suites currently
-# emit fixed pass counts regardless of IPA width, so both rows start at 71; an
-# operator with M3+ hardware updates the apple-m3-plus row in place when their
-# observed counts diverge. apple-unknown is the fallback row for SoC strings the
-# detector does not recognize yet.
+# 40-bit, the bisected-slab path on M5). The eight baseline suites contribute 79
+# required passes on both classes. Additional cases run as their fixtures
+# permit. The apple-unknown row covers SoC names the detector has yet to
+# recognize.
 #
 # These are floors, not observed totals: a run with every fixture present passes
 # far more (271 on the machine that last raised this row), and the gap is the
@@ -1634,9 +1637,9 @@ run_suite()
 EXPECTED_BASELINES=(
     "elfuse-aarch64|275|0"
     "qemu-aarch64|250|0"
-    "elfuse-x86_64:apple-m1-m2|71|0"
-    "elfuse-x86_64:apple-m3-plus|71|0"
-    "elfuse-x86_64:apple-unknown|71|0"
+    "elfuse-x86_64:apple-m1-m2|79|0"
+    "elfuse-x86_64:apple-m3-plus|79|0"
+    "elfuse-x86_64:apple-unknown|79|0"
 )
 
 # Look up the (min_pass, max_fail) baseline for a mode key. Writes the values
@@ -1744,19 +1747,11 @@ verify_expected_counts()
         return 0
     fi
 
-    # Uncaptured rows: apple-m3-plus inherits the M1/M2 numbers pending operator
-    # capture on real M3+ hardware; apple-unknown means the SoC brand string did
-    # not match a known class at all. In both cases surface that the baseline is
-    # not authoritative for this host so a genuine M3+ divergence is not
-    # silently absorbed.
     if [ "$mode" = "elfuse-x86_64" ]; then
         case "$host_class" in
             apple-m3-plus)
-                printf "  Note: elfuse-x86_64 baseline for %s is held equal to\n" \
-                    "$host_class"
-                printf "  apple-m1-m2 pending capture on real M3+ hardware. If\n"
-                printf "  your numbers diverge, update only the\n"
-                printf "  EXPECTED_*[elfuse-x86_64:apple-m3-plus] rows.\n"
+                printf "  Note: apple-m3-plus shares the M1/M2 minimum.\n"
+                printf "  Additional checks depend on available fixtures and tools.\n"
                 ;;
             apple-unknown)
                 printf "  Note: host SoC did not match a known M-series class;\n"

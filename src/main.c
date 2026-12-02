@@ -369,6 +369,8 @@ static void print_help(void)
            "\n"
            "Environment:\n"
            "  ELFUSE_NO_ROSETTA=1     Same as --no-rosetta\n"
+           "  ELFUSE_REQUIRE_TSO=1    Require TSO for translated x86-64 "
+           "guests (only 1 enables it)\n"
            "  ELFUSE_FAKEROOT=1       Same as --fakeroot\n"
            "  ELFUSE_FAKEROOT_EXEC    Absolute path of the one executable "
            "whose exec enters fakeroot mode, letting a guest start "
@@ -727,6 +729,7 @@ int main(int argc, char **argv)
     if (opt.rosetta_enabled && env_is_one("ELFUSE_NO_ROSETTA"))
         opt.rosetta_enabled = false;
     proc_set_rosetta_enabled(opt.rosetta_enabled);
+    proc_set_tso_required(env_is_one("ELFUSE_REQUIRE_TSO"));
 
     if (!opt.fakeroot && env_is_one("ELFUSE_FAKEROOT"))
         opt.fakeroot = true;

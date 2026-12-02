@@ -1763,7 +1763,7 @@ run_suite()
 # reviewers see the new headline numbers explicitly.
 #
 # elfuse-x86_64 baseline (79) counts the following eight Rosetta sub-suites:
-#   test-rosetta-cli.sh            = 4
+#   test-rosetta-cli.sh            = 4 (+3 conditional TSO probes)
 #   test-rosetta-failure-modes.sh  = 3
 #   test-rosetta-statics.sh        = 20
 #   test-rosetta-alpine.sh         = 33

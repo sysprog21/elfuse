@@ -863,6 +863,11 @@ run_unit_tests()
 
     printf "Assembly tests\n"
     test_check "$runner" "test-hello" "hello" "$bindir/test-hello"
+    if ! elfuse_prebuilt_tests "$bindir" \
+        || [ -L "$bindir/test-exec-simd" ] \
+        || require_binary "test-exec-simd" "$bindir/test-exec-simd"; then
+        test_rc "$runner" "test-exec-simd" 0 "$bindir/test-exec-simd"
+    fi
 
     printf "\nC unit tests\n"
     test_check "$runner" "hello-musl" "Hello" "$bindir/hello-musl"
@@ -1088,7 +1093,25 @@ run_unit_tests()
     test_check "$runner" "test-sysfs-cpu" "0 failed" "$bindir/test-sysfs-cpu"
     test_check "$runner" "test-path-fold" "0 failed" "$bindir/test-path-fold"
     test_rc "$runner" "test-procfs" 0 "$bindir/test-procfs"
-    test_rc "$runner" "test-procfs-exec" 0 "$bindir/test-procfs-exec"
+    if [ "$runner" = run_elfuse ]; then
+        local afp probe="$REPO_ROOT/build/probe-afp"
+
+        # A direct run can lack the host probe. The guest still checks AFP
+        # across AT_HWCAP2, MMFR1 and /proc/cpuinfo.
+        if [ ! -e "$probe" ] && [ ! -L "$probe" ]; then
+            ELFUSE_DISABLE_AFP=0 test_rc "$runner" "test-procfs-exec" 0 \
+                "$bindir/test-procfs-exec"
+        elif afp=$("$probe") \
+            && [[ "$afp" = --require-afp || "$afp" = --hide-afp ]]; then
+            ELFUSE_DISABLE_AFP=0 test_rc "$runner" "test-procfs-exec" 0 \
+                "$bindir/test-procfs-exec" "$afp"
+        else
+            test_report fail "test-procfs-exec" " (build/probe-afp failed)"
+            fail=$((fail + 1))
+        fi
+    else
+        test_rc "$runner" "test-procfs-exec" 0 "$bindir/test-procfs-exec"
+    fi
     test_rc "$runner" "test-proc-limits" 0 "$bindir/test-proc-limits"
     test_rc "$runner" "test-proc-limits-fakeroot" 0 --fakeroot \
         "$bindir/test-proc-limits"
@@ -1913,9 +1936,12 @@ run_suite()
 # elfuse-aarch64 went up by eight for test-render-node: the default model, its
 # slow cases in two runs, its four other modes and no server. All are in
 # QEMU_SKIP. No fixture. 293, observed here at 368.
+#
+# Both went up by one for test-exec-simd, which checks FP and vector state at
+# exec entry. Older prebuilt bundles keep the previous floors.
 EXPECTED_BASELINES=(
-    "elfuse-aarch64|293|0"
-    "qemu-aarch64|260|0"
+    "elfuse-aarch64|294|0"
+    "qemu-aarch64|261|0"
     "elfuse-x86_64:apple-m1-m2|79|0"
     "elfuse-x86_64:apple-m3-plus|79|0"
     "elfuse-x86_64:apple-unknown|79|0"
@@ -2039,6 +2065,12 @@ verify_expected_counts()
                 printf "  runs gate against the right baseline.\n"
                 ;;
         esac
+    fi
+
+    if [ "$mode" != "elfuse-x86_64" ] && elfuse_prebuilt_tests "$GUEST_TEST_BINARIES" \
+        && [ ! -e "$GUEST_TEST_BINARIES/test-exec-simd" ] \
+        && [ ! -L "$GUEST_TEST_BINARIES/test-exec-simd" ]; then
+        exp_min=$((exp_min - 1))
     fi
 
     local err=0

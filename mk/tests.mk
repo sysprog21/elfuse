@@ -1452,12 +1452,14 @@ test-sysroot-create-paths: $(ELFUSE_BIN) $(BUILD_DIR)/test-sysroot-create-paths
 		exit 1; \
 	fi
 
-test-sysroot-procfs-exec: $(ELFUSE_BIN) $(BUILD_DIR)/test-procfs-exec
+test-sysroot-procfs-exec: $(ELFUSE_BIN) $(BUILD_DIR)/probe-afp $(TEST_DIR)/test-procfs-exec
 	@tmpdir=$$(mktemp -d); \
 	trap 'rm -rf "$$tmpdir"' EXIT; \
 	mkdir -p "$$tmpdir/bin"; \
-	cp $(BUILD_DIR)/test-procfs-exec "$$tmpdir/bin/test-procfs-exec"; \
-	$(ELFUSE_BIN) --sysroot "$$tmpdir" "$$tmpdir/bin/test-procfs-exec"
+	cp $(TEST_DIR)/test-procfs-exec "$$tmpdir/bin/test-procfs-exec"; \
+	afp=$$($(BUILD_DIR)/probe-afp) || exit 1; \
+	ELFUSE_DISABLE_AFP=0 $(ELFUSE_BIN) --sysroot "$$tmpdir" "$$tmpdir/bin/test-procfs-exec" "$$afp" && \
+	ELFUSE_DISABLE_AFP=yes $(ELFUSE_BIN) --sysroot "$$tmpdir" "$$tmpdir/bin/test-procfs-exec" --hide-afp
 
 ## Magic link (/proc/self/fd/<n>, /dev/fd/<n>) resolution. Runs in a throwaway
 ## sysroot so the fixtures it creates at the guest root land in the tmpdir.
@@ -1923,16 +1925,16 @@ bench-ci: $(BENCH_SUITE_DEPS)
 
 # Test matrix (elfuse aarch64 + qemu aarch64 + elfuse x86_64/Rosetta)
 ## Run full test matrix (all modes: elfuse-aarch64, qemu-aarch64, elfuse-x86_64)
-test-matrix: $(ELFUSE_BIN) $(TEST_DEPS)
-	@bash tests/test-matrix.sh all
+test-matrix: $(ELFUSE_BIN) $(BUILD_DIR)/probe-afp $(TEST_DEPS)
+	@$(MATRIX_TEST_ENV) bash tests/test-matrix.sh all
 
 ## Run test matrix: elfuse aarch64 mode
-test-matrix-elfuse-aarch64: $(ELFUSE_BIN) $(TEST_DEPS)
-	@bash tests/test-matrix.sh elfuse-aarch64
+test-matrix-elfuse-aarch64: $(ELFUSE_BIN) $(BUILD_DIR)/probe-afp $(TEST_DEPS)
+	@$(MATRIX_TEST_ENV) bash tests/test-matrix.sh elfuse-aarch64
 
 ## Run test matrix: qemu aarch64 mode
 test-matrix-qemu-aarch64: $(ELFUSE_BIN) $(TEST_DEPS)
-	@bash tests/test-matrix.sh qemu-aarch64
+	@$(MATRIX_TEST_ENV) bash tests/test-matrix.sh qemu-aarch64
 
 ## Run test matrix: elfuse x86_64-via-Rosetta mode
 test-matrix-elfuse-x86_64: $(ELFUSE_BIN) $(TEST_DEPS)

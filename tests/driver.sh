@@ -31,11 +31,12 @@ VERBOSE=0
 TAP=0
 
 # Three values: 0 (strict, default), 1 (skip missing), auto (legacy). In strict
-# mode any missing test binary is a FAIL. The legacy "auto" value flips to skip
-# when TESTDIR is not the canonical build/ or build/bin tree, which used to
-# silently turn a partial out-of-tree fixture set into a wall of green skips.
-# Callers that genuinely want permissive-skip-mode behavior should set
-# ALLOW_MISSING_BINARIES=1 explicitly.
+# mode a missing binary fails except for test-exec-simd in older prebuilt
+# bundles. The legacy "auto" value flips to skip when TESTDIR is not the
+# canonical build/ or build/bin tree, which used to silently turn a partial
+# out-of-tree fixture set into a wall of green skips. Callers that genuinely
+# want permissive-skip-mode behavior should set ALLOW_MISSING_BINARIES=1
+# explicitly.
 ALLOW_MISSING_BINARIES="${ALLOW_MISSING_BINARIES:-0}"
 
 usage()
@@ -387,7 +388,11 @@ for i in "${filtered_idx[@]}"; do
     done
 
     if [ ! -f "$binary" ]; then
-        if [ "$ALLOW_MISSING_BINARIES" -eq 1 ]; then
+        if [ "$ALLOW_MISSING_BINARIES" -eq 1 ] \
+            || {
+                [[ "$name" = test-exec-simd && ! -e "$binary" && ! -L "$binary" ]] \
+                    && elfuse_prebuilt_tests "$TESTDIR_ABS"
+            }; then
             if [ "$TAP" -eq 1 ]; then
                 echo "ok $test_num - $name # SKIP binary not found"
             else

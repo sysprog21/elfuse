@@ -109,6 +109,7 @@ test-thread-churn
 test-threaded-exec
 test-threaded-exec worker
 test-exec-handoff
+test-exec-simd
 test-simd-clone                # diff=skip
 
 [section] Stress tests

@@ -350,6 +350,10 @@ Off by default, and useful when a guest misbehaves rather than in normal use:
 - `ELFUSE_SHIM_STATS=1`: dump the EL1 shim counter table to stderr at exit, so
   a syscall that should be served inside the shim but takes the HVC #5 exit is
   attributed without a rebuild.
+- `ELFUSE_VM_PROFILE=1` prints one line to stderr when each vCPU loop ends.
+  It reports the process and vCPU IDs, completed hypervisor runs, and elapsed
+  nanoseconds inside the hypervisor and in the rest of the loop. Host time
+  includes thread scheduling and waits.
 - `ELFUSE_DISABLE_TLBI_RANGE=1`: refuse `FEAT_TLBIRANGE` and fall back to
   per-page and broadcast invalidation, which separates a stale-TLB bug from
   the range-encoding path.

@@ -14,7 +14,8 @@ ELFUSE_HOST_NOFILE_MIN ?= $(shell bash "$(CURDIR)/tests/test-config.sh" --host-n
         test-rosetta-cli test-rosetta-statics test-rosetta-failure-modes \
         test-rosetta-alpine test-rosetta-audit test-rosetta-jit \
         test-rosetta-glibc test-rosetta-madvise test-rosetta-msync \
-        test-rosetta-mremap test-rosetta-fixed-high test-rosetta-bss test-rosetta-kbuf-exec test-rosetta-all test-sharun bench-rosetta \
+        test-rosetta-mremap test-rosetta-fixed-high test-rosetta-bss test-rosetta-kbuf-exec test-rosetta-all test-sharun test-box64 \
+        bench-rosetta \
         test-matrix test-matrix-elfuse-aarch64 test-matrix-qemu-aarch64 \
         test-full test-multi-vcpu test-rwx test-sysroot-rename \
         test-case-collision test-case-collision-fallback test-getdents64-overlong \
@@ -23,7 +24,7 @@ ELFUSE_HOST_NOFILE_MIN ?= $(shell bash "$(CURDIR)/tests/test-config.sh" --host-n
         test-used-regions-host \
         test-vcpu-run-hooks-host test-identity-override-host \
         test-dynamic-array-host test-string-builder-host test-gdbstub-host \
-        test-config test-runner \
+        test-config test-runner test-box64-driver \
         test-mremap-tail-emfile \
         test-proctitle-host test-proctitle-low-stack test-rlimit-seed \
         test-sysroot-procfs-exec test-sysroot-fd-magiclink \
@@ -86,6 +87,10 @@ test-config:
 ## Verify output matching and exit status checks in the shared shell runner
 test-runner:
 	@bash tests/test-runner.sh
+
+## Verify what the box64 lane reports for a hang, a failed start and stderr
+test-box64-driver:
+	$(call RUN_OPTIONAL_SKIP77,bash tests/test-box64-driver.sh,test-box64-driver)
 
 ## Run the libc-based file-backed region removal EMFILE regression probe
 test-mremap-tail-emfile: $(ELFUSE_BIN) $(BUILD_DIR)/test-mremap-tail-emfile
@@ -350,7 +355,7 @@ check-sanitizer: $(ELFUSE_BIN) $(TEST_DEPS) $(CHECK_HOST_UNIT_BINS)
 	$(CHECK_SHARED_LANES)
 
 ## Run the unit test suite plus busybox applet validation
-check: $(ELFUSE_BIN) $(TEST_DEPS) check-syscall-coverage check-eintr-contract check-lock-order check-atomics check-bench-report check-ascii check-svc-tails check-skill-refs check-proof-targets check-usbdev-departed check-usb-fixture-bin test-config test-runner \
+check: $(ELFUSE_BIN) $(TEST_DEPS) check-syscall-coverage check-eintr-contract check-lock-order check-atomics check-bench-report check-ascii check-svc-tails check-skill-refs check-proof-targets check-usbdev-departed check-usb-fixture-bin test-config test-runner test-box64-driver \
 		$(CHECK_HOST_UNIT_BINS)
 	@bash tests/driver.sh -e $(ELFUSE_BIN) -d $(TEST_DIR) -v
 	$(CHECK_SHARED_LANES)
@@ -1631,6 +1636,13 @@ endif
 ## cross-built probe always, plus a bundle assembled from those two.
 test-sharun: $(ELFUSE_BIN) $(TEST_SHARUN_PROBE_DIR:%=%/probe)
 	$(call RUN_OPTIONAL_SKIP77,FIXTURES_DIR="$(FIXTURES_DIR)" CROSS_COMPILE="$(CROSS_COMPILE)" SHARUN_FIXTURE_DIR="$(SHARUN_FIXTURE_DIR)" MATRIX_ROSETTA_TRANSLATOR="$(MATRIX_ROSETTA_TRANSLATOR)" ELFUSE_NO_ROSETTA="$(ELFUSE_NO_ROSETTA)" TEST_TIMEOUT="$(TEST_TIMEOUT)" bash tests/test-sharun.sh $(ELFUSE_BIN) $(TEST_SHARUN_PROBE_DIR),test-sharun)
+
+# elfuse fetches no box64: the sysroot is the user's, named by
+# GUEST_BOX64_SYSROOT, and the lane fails without one. That is why make check
+# does not run it.
+## Run x86_64 bash, coreutils, perl and sqlite3 under box64 from GUEST_BOX64_SYSROOT
+test-box64: $(ELFUSE_BIN)
+	@bash tests/test-box64.sh $(ELFUSE_BIN)
 
 $(BUILD_DIR)/busybox: | $(BUILD_DIR)
 	@printf "$(BLUE)▸ Downloading$(RESET) busybox-static (arm64) from $(BUSYBOX_PACKAGE_PAGE)\n"

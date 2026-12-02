@@ -116,10 +116,12 @@ What they do:
     asks make for the target list, which is the point: a `VERIFY_<T>_SRC`
     block written below the `:=` that builds `VERIFY_TARGETS` parses fine
     and generates no rule
-  - the two harness self-tests, `test-config` (that `tests/test-config.sh`
-    keeps its CLI mode separate from its sourced mode) and `test-runner`
-    (the shared shell runner's output matching and exit-status checks), so
-    the harness is known good before any lane leans on it
+  - the three harness self-tests, `test-config` (that `tests/test-config.sh`
+    keeps its CLI mode separate from its sourced mode), `test-runner`
+    (the shared shell runner's output matching and exit-status checks) and
+    `test-box64-driver` (what `tests/test-box64.sh` reports when a script
+    hangs or fails, against a stub elfuse), so the harness is known good
+    before any lane leans on it
   - the unit suite from `tests/manifest.txt` -- deliberately narrow: the
     elfuse-internal implementation tests with no real Linux counterpart (the
     EL1 shim fast-path suite, `test-mremap-infra`, `test-mremap-fork-tracking`,
@@ -181,6 +183,39 @@ What they do:
 - `make test-fuse-alpine`: validate guest `/dev/fuse` + `mount("fuse")`
   against the Alpine musl sysroot fixture
 - `make test-gdbstub`: debugger integration checks against the built-in GDB stub
+- `make test-box64`: run the four scripts under `tests/box64` (bash, coreutils,
+  perl and sqlite3; 10, 11, 10 and 6 steps) with the x86_64 programs of a
+  sysroot under box64, with Rosetta off. Each step prints `PASS`, `FAIL` or, for
+  a failure that an open issue describes, `XFAIL` with the number of the issue.
+  `tests/box64/programs.sh` lists those failures, and any other `XFAIL` is a
+  failure, as is a listed step that passes. The lane exits 0 only when no step
+  fails and each script ran all of its steps and left no process running. The
+  end of the stderr of a script that failed follows its steps. A script gets
+  300 s, or the time in `BOX64_SCRIPT_TIMEOUT`, and is killed when it still runs
+  5 s, or the time in `BOX64_KILL_AFTER`, later. Each is a number of seconds, or
+  a number with `s`, `m`, `h` or `d`, and the lane refuses 0. A process that a
+  script leaves behind gets 10 s to end, or the tenths of a second in
+  `BOX64_EXIT_GRACE`. The limits need the `timeout` of GNU coreutils: the first
+  one that `timeout` or `gtimeout` finds, or the program that `TIMEOUT_BIN`
+  names. Without one the lane fails. `make check` runs `test-box64-driver`,
+  which checks the lane with a stub. It is skipped without that `timeout` or
+  without perl, or fails with `BOX64_DRIVER_REQUIRE=1`, which CI sets.
+  The scripts work in a directory under the sysroot's `/tmp`, which the lane
+  removes at the end, also when it had to kill a script or was interrupted. It
+  is also their `HOME`, so they read no rc file of the sysroot's `/root`, and
+  they do not get the host's environment.
+  box64 reads no rc file (`BOX64_NORCFILES=1`) and runs a library that it does
+  not always wrap as x86_64 code when the sysroot has the x86_64 copy
+  (`BOX64_PREFER_EMULATED=1`). Without that copy it uses the aarch64 one, and
+  the lane does not notice.
+  elfuse fetches no box64: `GUEST_BOX64_SYSROOT` names a sysroot holding an
+  aarch64 `/usr/bin/box64` with its aarch64 libraries and the x86_64 programs
+  that `tests/box64/programs.sh` lists with theirs (a Debian amd64 root with the
+  packages `sqlite3` and `xz-utils`, and an aarch64 box64 and its libraries
+  added). The steps are verified with box64 v0.4.4, built from the upstream tag;
+  the `alarm` step of `perl.sh` is an `XFAIL` until elfuse ends a `select` when
+  a guest `alarm` expires. The lane fails when the variable is unset or empty,
+  so `make check` does not run it
 - `make test-sharun`: run sharun and its probe under elfuse in six arms of
   increasing host requirements. The prebuilt launcher (`--version`) is a static
   aarch64 ELF and runs anywhere elfuse does; the x86_64 build of the same

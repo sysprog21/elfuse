@@ -716,6 +716,15 @@ int proc_exit_group_requested(void);
 
 /* vCPU run loop. */
 
+/* Capture stderr once before startup opens any files.
+ *
+ * Return false only if profiling was requested and the copy failed.
+ */
+bool vm_profile_init(void);
+
+/* Drain pending profiles after the final worker join in each host process. */
+void vm_profile_flush(void);
+
 /* Request that the current host thread's HVC #6 run loop returns after the
  * active handler completes. Safe for concurrent HVC #6 handlers because the
  * request is thread-local and consumed only by the current vcpu_run_loop().

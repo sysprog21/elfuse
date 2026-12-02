@@ -81,6 +81,7 @@ void launch_destroy_guest(guest_t *g)
         proc_request_exit_group(0);
     thread_wake_all_blocked();
     thread_join_workers();
+    vm_profile_flush();
 
     /* Destroy the main vCPU (owned by this thread) before tearing down the VM.
      * Worker vCPUs are never destroyed cross-thread here; if thread join timed

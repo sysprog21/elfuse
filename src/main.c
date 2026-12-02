@@ -637,6 +637,7 @@ static bool parse_options(int argc, char **argv, cli_opts_t *o)
  */
 int main(int argc, char **argv)
 {
+    bool profile_failed = !vm_profile_init();
     log_init();
 
     /* Resolve ELFUSE_STARTUP_TRACE before any guest syscall can fire so the
@@ -745,6 +746,43 @@ int main(int argc, char **argv)
 
     host_ignore_fatal_signals();
 
+    /* Before runtime_set_process_title clobbers the argv block env_overrides
+     * borrows from, and before --create-sysroot would provision a sparsebundle
+     * for a launch a malformed --env is about to refuse.
+     */
+    if (opt.fork_child_fd < 0 && (opt.n_env_overrides > 0 || opt.clear_env)) {
+        envp = guest_env_build(environ, opt.env_overrides, opt.n_env_overrides,
+                               opt.clear_env, &n_envp);
+        if (!envp)
+            goto cleanup;
+    } else if (opt.fork_child_fd < 0 && profile_failed) {
+        /* Preserve the raw vector before unsetenv. Without environment flags
+         * the guest inherits even entries guest_env_build would discard.
+         */
+        while (environ[n_envp])
+            n_envp++;
+        envp = calloc((size_t) n_envp + 1, sizeof(*envp));
+        if (!envp) {
+            log_error("out of memory");
+            goto cleanup;
+        }
+        for (int i = 0; i < n_envp; i++) {
+            envp[i] = strdup(environ[i]);
+            if (!envp[i]) {
+                log_error("out of memory");
+                goto cleanup;
+            }
+        }
+    }
+    free(opt.env_overrides);
+    opt.env_overrides = NULL;
+
+    /* A spawned helper could inherit an unrelated file at fd 2. Suppress
+     * profiling in its host environment before starting any threads.
+     */
+    if (profile_failed)
+        unsetenv("ELFUSE_VM_PROFILE");
+
     /* Block the vCPU-preemption signals and start the sigwait thread before any
      * vCPU thread exists, so both the normal path and the fork-child path below
      * inherit the block on every thread they spawn.
@@ -756,21 +794,6 @@ int main(int argc, char **argv)
     if (opt.fork_child_fd >= 0)
         return fork_child_main(opt.fork_child_fd, opt.vfork_notify_fd,
                                opt.verbose, opt.timeout_sec);
-
-    /* Before runtime_set_process_title clobbers the argv block env_overrides
-     * borrows from, and before --create-sysroot would provision a sparsebundle
-     * for a launch a malformed --env is about to refuse. With neither flag
-     * given envp stays NULL, which launch_args_t defines as the host environ,
-     * unchanged.
-     */
-    if (opt.n_env_overrides > 0 || opt.clear_env) {
-        envp = guest_env_build(environ, opt.env_overrides, opt.n_env_overrides,
-                               opt.clear_env, &n_envp);
-        if (!envp)
-            goto cleanup;
-    }
-    free(opt.env_overrides);
-    opt.env_overrides = NULL;
 
     if (opt.arg_start >= argc) {
         log_error(ELFUSE_USAGE);

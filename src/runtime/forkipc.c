@@ -149,12 +149,18 @@ static int fork_child_restore_layout(guest_t *g, const ipc_header_t *hdr)
                   (unsigned long long) hdr->ttbr0);
         return -1;
     }
+    if (!fork_ipc_arenas_valid(hdr, g->mmap_limit)) {
+        log_error("fork-child: invalid guest arena boundaries");
+        return -1;
+    }
     g->brk_base = hdr->brk_base;
     g->brk_current = hdr->brk_current;
     g->elf_load_min = hdr->elf_load_min;
     g->stack_base = hdr->stack_base;
     g->stack_top = hdr->stack_top;
     g->start_stack = hdr->start_stack;
+    g->mmap_rx_base = hdr->mmap_rx_base;
+    g->mmap_rw_base = hdr->mmap_rw_base;
     g->mmap_next = hdr->mmap_next;
     g->mmap_end = hdr->mmap_end;
     g->pt_pool_next = hdr->pt_pool_next;
@@ -1834,12 +1840,21 @@ static void fork_build_header(const guest_t *g,
         .stack_base = g->stack_base,
         .stack_top = g->stack_top,
         .start_stack = g->start_stack,
-        .mmap_next = g->mmap_next,
-        .mmap_end = g->mmap_end,
+        .mmap_rx_base = g->mmap_rx_base,
+        .mmap_rw_base = g->mmap_rw_base,
+
+        /* RX gap search can spill into the RW range. Partition the two
+         * high-water marks at the RW floor without dropping the spill.
+         */
+        .mmap_next =
+            g->mmap_next > g->mmap_rx_next ? g->mmap_next : g->mmap_rx_next,
+        .mmap_end = g->mmap_end > g->mmap_rx_end ? g->mmap_end : g->mmap_rx_end,
         .pt_pool_next = g->pt_pool_next,
         .ttbr0 = g->ttbr0,
-        .mmap_rx_next = g->mmap_rx_next,
-        .mmap_rx_end = g->mmap_rx_end,
+        .mmap_rx_next = g->mmap_rx_next < g->mmap_rw_base ? g->mmap_rx_next
+                                                          : g->mmap_rw_base,
+        .mmap_rx_end =
+            g->mmap_rx_end < g->mmap_rw_base ? g->mmap_rx_end : g->mmap_rw_base,
         .uid = proc_get_uid(),
         .euid = proc_get_euid(),
         .suid = proc_get_suid(),

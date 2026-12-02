@@ -29,7 +29,9 @@ typedef struct {
     uint64_t entry_point;
 } guest_bootstrap_t;
 
+/* A Rosetta launch transfers *image_fd to the guest fd table upon setup. */
 int guest_bootstrap_prepare(guest_t *g,
+                            int *image_fd,
                             const char *elf_host_path,
                             bool elf_host_path_temp,
                             const char *elf_guest_path,
@@ -81,9 +83,11 @@ int guest_bootstrap_create_vcpu(guest_t *g,
  * and treats that as fatal.
  */
 int guest_bootstrap_rosetta_post_reset(guest_t *g,
+                                       int *image_fd,
                                        const char *elf_host_path,
                                        bool elf_host_path_temp,
                                        const char *elf_guest_path,
+                                       const elf_info_t *target,
                                        int guest_argc,
                                        const char **guest_argv,
                                        char **environ,

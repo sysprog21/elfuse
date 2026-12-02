@@ -96,13 +96,32 @@ WAIT_CHILD = (
     b"\x31\xff\x85\xc0\x40\x0f\x9e\xc7"  # EDI = (result <= 0)
     b"\x0b\x3c\x24\x40\x0f\x95\xc7"  # any nonzero wait status fails
 ) + EXIT
-FORK_EXEC = (
+FORK_AND_WAIT = (
     b"\xb8\x39\x00\x00\x00\x0f\x05\x85\xc0\x74"  # fork; child skips wait
     + bytes([len(WAIT_CHILD)])
     + WAIT_CHILD
-    + EXEC
-    + EXIT
 )
+FORK_EXEC = FORK_AND_WAIT + EXEC + EXIT
+
+
+def fork_mmap_exec(floor):
+    # Before exec replaces the restored layout, map a private writable page,
+    # check its address against the expected RW floor and dirty it.
+    return (
+        FORK_AND_WAIT
+        + b"\x31\xff\xbe\x00\x10\x00\x00"  # NULL, 4096
+        + b"\xba\x03\x00\x00\x00\x41\xba\x22\x00\x00\x00"  # RW, PRIVATE|ANON
+        + b"\x49\xc7\xc0\xff\xff\xff\xff\x45\x31\xc9"  # fd -1, offset 0
+        + b"\xb8\x09\x00\x00\x00\x0f\x05"  # mmap
+        + b"\x48\xb9"
+        + struct.pack("<Q", floor)
+        + b"\x48\x39\xc8\x7d\x0c"  # signed comparison rejects errors too
+        + b"\xbf\x01\x00\x00\x00"
+        + EXIT
+        + b"\xc6\x00\x57"  # movb $0x57, (%rax)
+        + EXEC
+        + EXIT
+    )
 
 
 def run(elfuse, work, staging):
@@ -168,6 +187,20 @@ def run(elfuse, work, staging):
     fork_driver = write_image("fork-driver", image(FORK_EXEC, 0x55))
     invoke(fork_driver, target)
     report("fork and child execve")
+
+    for gib, floor in ((1, 8), (9, 16)):
+        # A single aligned page reserves the span without a large file.
+        large = write_image(
+            f"fixed-{gib}",
+            image(fork_mmap_exec(floor << 30), 4096, address=gib << 30),
+        )
+        invoke(large, target)
+        invoke(driver, large, target)
+        report(f"{gib} GiB reservation with child mmap and exec")
+
+    oversized = write_image("oversized", image(EXIT, 4096, address=(1 << 45) - 4096))
+    invoke(driver, oversized, expected=8, diagnostic=b"no room for the Rosetta layout")
+    report("oversized image returns ENOEXEC before replacing the caller")
 
     system_tmp = Path(
         subprocess.check_output(

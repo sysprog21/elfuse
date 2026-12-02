@@ -839,8 +839,8 @@ static uint64_t find_free_gap(guest_t *g,
                               uint64_t align)
 {
     /* RX and RW mappings advance independently, so keep separate hints. */
-    uint64_t *hint =
-        (min_addr < MMAP_BASE) ? &g->mmap_rx_gap_hint : &g->mmap_rw_gap_hint;
+    uint64_t *hint = (min_addr < g->mmap_rw_base) ? &g->mmap_rx_gap_hint
+                                                  : &g->mmap_rw_gap_hint;
 
     /* Advance the hint to the next host-page boundary so the following
      * sequential allocation lands on an address that the kernel accepts for
@@ -3115,10 +3115,10 @@ int64_t sys_brk(guest_t *g, uint64_t addr)
     /* Linux refuses a break that would run into the next mapping (do_brk_flags,
      * via find_vma_intersection), leaving a page between the two. Nothing here
      * faults on the way to tell the grow to stop: the heap is premapped RW to
-     * MMAP_RX_BASE and the grow re-maps what it crosses, so an unbounded one
-     * extends page tables over whatever sits above the heap and memsets it to
-     * zero. Report the unchanged break, which glibc and musl read as "no more
-     * heap" before falling back to mmap.
+     * the current RX arena floor and the grow re-maps what it crosses, so an
+     * unbounded one extends page tables over whatever sits above the heap and
+     * memsets it to zero. Report the unchanged break, which glibc and musl read
+     * as "no more heap" before falling back to mmap.
      *
      * The comparison is >=, so the highest break granted is one byte below the
      * neighbor rather than the one page below that Linux leaves, and the
@@ -3367,13 +3367,13 @@ static uint64_t mmap_pick_gap(guest_t *g,
         /* PROT_EXEC without PROT_WRITE: allocate from the RX mmap region. Apple
          * HVF enforces W^X on 2MiB block page table entries, so executable
          * mappings must be in separate 2MiB blocks from writable ones. The RX
-         * region at MMAP_RX_BASE is pre-mapped with execute permission.
+         * region at the RX floor is pre-mapped with execute permission.
          */
         result_off =
-            find_free_gap(g, length, MMAP_RX_BASE, g->mmap_limit, align);
+            find_free_gap(g, length, g->mmap_rx_base, g->mmap_limit, align);
         if (result_off == UINT64_MAX && align != fallback_align)
-            result_off = find_free_gap(g, length, MMAP_RX_BASE, g->mmap_limit,
-                                       fallback_align);
+            result_off = find_free_gap(g, length, g->mmap_rx_base,
+                                       g->mmap_limit, fallback_align);
         if (result_off == UINT64_MAX) {
             log_debug(
                 "mmap: RX address space exhausted "
@@ -3411,8 +3411,9 @@ static uint64_t mmap_pick_gap(guest_t *g,
                  * MMAP_BASE so an unresolved low hint does not silently spill
                  * into the high arena on this fast path.
                  */
-                uint64_t hint_max =
-                    (hint_off < MMAP_BASE) ? MMAP_BASE : g->mmap_limit;
+                uint64_t hint_max = (hint_off < g->mmap_rw_base)
+                                        ? g->mmap_rw_base
+                                        : g->mmap_limit;
                 if (align != fallback_align) {
                     uint64_t exact_hint_max = hint_off + length;
                     result_off = find_free_gap_inner(
@@ -3428,10 +3429,10 @@ static uint64_t mmap_pick_gap(guest_t *g,
         }
         if (result_off == UINT64_MAX)
             result_off =
-                find_free_gap(g, length, MMAP_BASE, g->mmap_limit, align);
+                find_free_gap(g, length, g->mmap_rw_base, g->mmap_limit, align);
         if (result_off == UINT64_MAX && align != fallback_align)
-            result_off = find_free_gap(g, length, MMAP_BASE, g->mmap_limit,
-                                       fallback_align);
+            result_off = find_free_gap(g, length, g->mmap_rw_base,
+                                       g->mmap_limit, fallback_align);
         if (result_off == UINT64_MAX) {
             log_debug(
                 "mmap: RW address space exhausted "
@@ -4453,10 +4454,10 @@ static int64_t mremap_extend_in_place(guest_t *g,
 
     /* Update high-water marks */
     uint64_t hwm = old_off + new_size;
-    if (old_off >= MMAP_RX_BASE && old_off < MMAP_BASE) {
+    if (old_off >= g->mmap_rx_base && old_off < g->mmap_rw_base) {
         if (hwm > g->mmap_rx_next)
             g->mmap_rx_next = hwm;
-    } else if (old_off >= MMAP_BASE) {
+    } else if (old_off >= g->mmap_rw_base) {
         if (hwm > g->mmap_next)
             g->mmap_next = hwm;
     }
@@ -4599,11 +4600,11 @@ static int64_t mremap_grow_move_prepare(guest_t *g,
      */
     size_t mremap_align = host_page_size_cached();
     if (needs_exec && !(track->prot & LINUX_PROT_WRITE))
-        new_off = find_free_gap(g, new_size, MMAP_RX_BASE, g->mmap_limit,
+        new_off = find_free_gap(g, new_size, g->mmap_rx_base, g->mmap_limit,
                                 mremap_align);
     else
-        new_off =
-            find_free_gap(g, new_size, MMAP_BASE, g->mmap_limit, mremap_align);
+        new_off = find_free_gap(g, new_size, g->mmap_rw_base, g->mmap_limit,
+                                mremap_align);
 
     if (new_off == UINT64_MAX) {
         mremap_track_dispose(track);
@@ -5004,10 +5005,10 @@ int64_t sys_mremap(guest_t *g,
 
         /* Update high-water marks */
         uint64_t hwm = new_off + new_size;
-        if (new_off >= MMAP_RX_BASE && new_off < MMAP_BASE) {
+        if (new_off >= g->mmap_rx_base && new_off < g->mmap_rw_base) {
             if (hwm > g->mmap_rx_next)
                 g->mmap_rx_next = hwm;
-        } else if (new_off >= MMAP_BASE) {
+        } else if (new_off >= g->mmap_rw_base) {
             if (hwm > g->mmap_next)
                 g->mmap_next = hwm;
         }

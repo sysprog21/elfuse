@@ -530,13 +530,14 @@ msync and mremap suites in its final result.
   rootfs (see `glibc-hello` / `glibc-hello-via-ldso` and
   `env-execve`).
 
-- `tests/test-rosetta-statics.sh` (20): `echo`, `true`, `false`,
+- `tests/test-rosetta-statics.sh` (20 baseline, 22 total): `echo`, `true`, `false`,
   `printenv`, `expr-zero`, `expr-mul`, `basename`, `dirname`,
   `stat-self`, `factor`, `seq`, `sha256sum`, `md5sum`, `uname-m`, `arch`,
   `busybox-arch-subcommand`, `date-utc`, `id-u`, `nproc`,
   `env-execve` -- statically-linked Alpine busybox applets,
   exercising VZ ioctl gate, `/proc/self/exe` redirect, high-VA mmap,
-  and the kbuf alias.
+  and the kbuf alias. `env-execve-warm` repeats exec with a warm cache.
+  `short-path-close-execfd` closes descriptor 3 after startup.
 
 - `tests/test-rosetta-alpine.sh` (33): `cat-fruits-first-line`,
   `wc-l-fruits`, `wc-l-lines`, `wc-c-lines`, `ls-data`, `stat-data`,
@@ -588,11 +589,15 @@ msync and mremap suites in its final result.
   per-thread `TPIDR_EL0` setup on additional threads surfaces as
   isolation failure rather than as a silent crash.
 
-- `tests/test-rosetta-bss.py` (8) reports `BSS load across partial page`,
+- `tests/test-rosetta-bss.py` (8 baseline, 11 total) reports `BSS load across partial page`,
   `BSS load across multiple pages`, `read-only BSS`, `executable BSS`,
   `execve into an ELF with an unaligned BSS segment`, `fork and child execve`,
   `guest paths with a sysroot and short or unset TMPDIR`, and
-  `staging failure and aligned control`. Set `ELFUSE_TEST_BSS_STAGING_DIR`
+  `staging failure and aligned control`. Three additional cases exercise
+  1 and 9 GiB reservations through launch, fork, child mmap and exec,
+  plus ENOEXEC for an oversized image. These cases and the short-path
+  check gate failures immediately. The shared pass floor awaits a
+  capture on 36-bit hardware. Set `ELFUSE_TEST_BSS_STAGING_DIR`
   to a directory on another volume to exercise the data-copy fallback.
   The workaround applies to the main executable. Native Linux exposes the
   original segment in `AT_PHDR` and `dl_iterate_phdr`. Under Rosetta these

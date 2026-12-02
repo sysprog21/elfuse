@@ -20,6 +20,7 @@
 #pragma once
 
 #include <Hypervisor/Hypervisor.h>
+#include "core/elf.h"
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -495,6 +496,8 @@ typedef struct {
      * in the same process) cannot cross-pollute each other's allocator state.
      */
     uint64_t mmap_rw_gap_hint, mmap_rx_gap_hint;
+    /* Runtime arena floors. The heap premap ends at the RX floor. */
+    uint64_t mmap_rx_base, mmap_rw_base;
 
     uint64_t ttbr0; /* TTBR0 value (IPA of L0 page table) */
     uint64_t ttbr1; /* TTBR1 value (IPA of L0 kernel page table; 0 if unused) */
@@ -823,6 +826,13 @@ bool guest_image_placement(uint64_t load_max,
  * fields untouched when it does.
  */
 bool guest_place_image(guest_t *g, uint64_t load_max);
+
+/* Check the Rosetta layout against the guest arena limit. An optional output
+ * guest receives the layout only after the entire placement fits.
+ */
+bool guest_rosetta_image_placement(const elf_info_t *target,
+                                   uint64_t limit,
+                                   guest_t *out);
 
 /* The runtime infrastructure reserve, [interp_base - INFRA_RESERVE,
  * interp_base): page table pool, shim text and shim data.
@@ -1237,6 +1247,9 @@ int guest_update_perms(guest_t *g, uint64_t start, uint64_t end, int perms);
  */
 void guest_reset(guest_t *g);
 
+/* Fixed ranges plus at most one entry per tracked low mapping on Rosetta. */
+#define GUEST_FIXED_USED_REGIONS 16
+
 /* A used memory region for fork state transfer */
 typedef struct {
     uint64_t offset; /* Offset from host_base (0-based) */
@@ -1246,8 +1259,8 @@ typedef struct {
 /* Enumerate used memory regions for fork state transfer. Writes up to max
  * entries into out[].
  *
- * Returns the count written. shim_size is the shim binary size (needed to
- * determine shim region).
+ * Returns the count written or -1 for an incomplete Rosetta snapshot. shim_size
+ * is the shim binary size (needed to determine shim region).
  */
 int guest_get_used_regions(const guest_t *g,
                            unsigned int shim_size,

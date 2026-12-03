@@ -8,16 +8,47 @@ $(BUILD_DIR)/shim.o: src/core/shim.S | $(BUILD_DIR)
 
 $(BUILD_DIR)/shim.bin: $(BUILD_DIR)/shim.o
 	@echo "  OBJCOPY $@"
-	$(Q)$(OBJCOPY) -O binary $< $@
-	$(Q)magic=$$(od -An -N4 -tx1 $@ | tr -d '[:space:]'); \
-	case "$$magic" in \
-	cffaedfe|cefaedfe|feedface|feedfacf|cafebabe|bebafeca|cafebabf|bfbafeca) \
-	  echo "ERROR: $@ still has a Mach-O header (magic $$magic)."; \
-	  echo "       $(OBJCOPY) does not strip Mach-O containers in -O binary mode."; \
-	  echo "       Install GNU binutils (brew install binutils) and rebuild, or"; \
-	  echo "       set OBJCOPY=/opt/homebrew/opt/binutils/bin/objcopy."; \
-	  rm -f $@; exit 1;; \
-	esac
+# Some objcopy implementations preserve the Mach-O container with -O binary.
+# Extract the instructions and check for other file-backed shim data.
+	$(Q)set -e; \
+	tmp="$@.$$$$.tmp"; \
+	trap 'rm -f "$$tmp"' 0; \
+	trap 'exit 1' HUP INT TERM; \
+	has_macho_header() { \
+	    case "$$(od -An -N4 -tx1 "$$tmp" | tr -d '[:space:]')" in \
+	        cffaedfe|cefaedfe|feedface|feedfacf|cafebabe|bebafeca|cafebabf|bfbafeca) return 0 ;; \
+	        *) return 1 ;; \
+	    esac; \
+	}; \
+	$(OBJCOPY) -O binary "$<" "$$tmp"; \
+	if has_macho_header; then \
+	    if ! $(OBJCOPY) --dump-section="__TEXT,__text=$$tmp" "$<" /dev/null || has_macho_header; then \
+	        echo "ERROR: $(OBJCOPY) cannot extract raw code from a Mach-O object." >&2; \
+	        echo "       Install GNU binutils (brew install binutils) or set" >&2; \
+	        echo "       OBJCOPY=/opt/homebrew/opt/binutils/bin/objcopy." >&2; exit 1; \
+	    fi; \
+	    headers=$$(LC_ALL=C xcrun otool -lv "$<"); \
+	    if ! text_size=$$(printf '%s\n' "$$headers" | awk ' \
+	        $$1 == "sectname" { name = $$2 } \
+	        $$1 == "segname" { segment = $$2 } \
+	        $$1 == "size" { size = $$2 } \
+	        $$1 == "type" { zerofill = ($$2 ~ /ZEROFILL$$/) } \
+	        $$1 == "attributes" && !zerofill && segment != "__DWARF" && $$0 !~ /[[:space:]]DEBUG([[:space:]]|$$)/ { \
+	            if (segment == "__TEXT" && name == "__text") text = size; \
+	            else if (size !~ /^0x0+$$/) extra = 1; \
+	        } \
+	        END { if (extra) exit 1; print text }'); then \
+	        echo "ERROR: dumping __TEXT,__text from $< omits other shim data." >&2; exit 1; \
+	    fi; \
+	    bytes=$$(wc -c < "$$tmp"); \
+	    if [ -z "$$text_size" ] || [ "$$bytes" -ne "$$((text_size))" ]; then \
+	        echo "ERROR: extracted $$bytes shim bytes, __TEXT,__text size is $$text_size in $<." >&2; exit 1; \
+	    fi; \
+	fi; \
+	if [ ! -s "$$tmp" ]; then \
+	    echo "ERROR: $(OBJCOPY) produced an empty shim." >&2; exit 1; \
+	fi; \
+	mv -f "$$tmp" "$@"
 
 $(BUILD_DIR)/shim_blob.h: $(BUILD_DIR)/shim.bin
 	@echo "  GEN     $@"

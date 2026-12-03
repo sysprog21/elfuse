@@ -1905,13 +1905,17 @@ static void proc_notify_reparent(pid_t host_pid,
         usleep(2500);
     }
 
+    /* A missing ack is late, not lost: the registry already holds the new ppid
+     * with reparent_pending set, and the child applies it at its next drain or
+     * proc_lifecycle_sync_self. Only a failed send is a fault.
+     */
     if (!lifecycle_reparent_complete(target_guest_pid, new_ppid)) {
         if (last_error)
             log_warn("reparent notification to guest pid %lld failed: %s",
                      (long long) target_guest_pid, strerror(last_error));
         else
-            log_warn("guest pid %lld did not acknowledge reparent to %lld",
-                     (long long) target_guest_pid, (long long) new_ppid);
+            log_debug("guest pid %lld did not acknowledge reparent to %lld",
+                      (long long) target_guest_pid, (long long) new_ppid);
     }
 }
 

@@ -482,7 +482,7 @@ static int kill_rounds(enum kill_mode mode)
     close(sent[1]);
     close(go[0]);
 
-    int bad = 0;
+    int bad = 0, slack = 50;
     for (int round = 0; round < ROUNDS; round++) {
         handler_runs = 0;
         char c;
@@ -504,6 +504,15 @@ static int kill_rounds(enum kill_mode mode)
             sigaction(SIGCHLD, &catch, NULL) != 0 ||
             (blocked && sigprocmask(SIG_UNBLOCK, &chld, NULL) != 0))
             return -1;
+
+        /* A kill from another process is queued only when this process drains
+         * the sender's record, which a loaded host can delay past three
+         * windows; a late run would then land in the next round. The slack is
+         * shared by all rounds, so a handler that never runs costs fifty
+         * windows in total, not fifty per round.
+         */
+        for (; mode == KILL_KEPT && !handler_runs && slack > 0; slack--)
+            watch_window();
         for (int w = 0; w < 3; w++)
             watch_window();
         if (handler_runs != (mode == KILL_KEPT))

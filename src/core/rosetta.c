@@ -20,6 +20,7 @@
 
 #include "core/rosetta.h"
 
+#include <copyfile.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <libkern/OSCacheControl.h>
@@ -27,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/clonefile.h>
 #include <sys/mman.h>
 #include <unistd.h>
 
@@ -50,13 +52,13 @@
 #include "syscall/proc.h" /* proc_set_cmdline */
 
 /* The VZ_CAPS payload only has room for a 42-byte inline path. Publish
- * /proc/self/fd/<bin_guest_fd> there when the real host path is longer so
- * rosetta sees a valid reopenable path without truncation, while the host-side
- * translator subprocess still retains the full original binary path. Both
- * buffers are read by the VZ_CAPS ioctl handler from any vCPU; writes happen
- * during rosetta_finalize on execve. A pthread_mutex covers both setter and
- * snapshot reader so a multi-vCPU guest doing concurrent execves cannot observe
- * a torn or stale string.
+ * /proc/self/fd/<bin_guest_fd> for host-owned temporary files and longer paths
+ * so rosetta sees a valid reopenable path without truncation, while the
+ * host-side translator subprocess still retains the full original binary path.
+ * Both buffers are read by the VZ_CAPS ioctl handler from any vCPU; writes
+ * happen during rosetta_finalize on execve. A pthread_mutex covers both setter
+ * and snapshot reader so a multi-vCPU guest doing concurrent execves cannot
+ * observe a torn or stale string.
  */
 static pthread_mutex_t rosettad_path_lock = PTHREAD_MUTEX_INITIALIZER;
 static char rosettad_binary_path[PATH_MAX];
@@ -106,11 +108,11 @@ void rosettad_set_binary_path(const char *path,
 
     const char *caps_path = path;
     char fd_path[sizeof("/proc/self/fd/") + 11];
-    if (n >= sizeof(rosettad_caps_binary_path)) {
+    if (take_ownership || n >= sizeof(rosettad_caps_binary_path)) {
         snprintf(fd_path, sizeof(fd_path), "/proc/self/fd/%d", bin_guest_fd);
         caps_path = fd_path;
-        log_debug("rosetta: using %s as caps binary path for long target %s",
-                  caps_path, path);
+        log_debug("rosetta: using %s as caps binary path for %s", caps_path,
+                  path);
     }
     size_t caps_n = strlen(caps_path);
     memcpy(rosettad_caps_binary_path, caps_path, caps_n);
@@ -374,6 +376,202 @@ int rosetta_prepare(guest_t *g,
     return 0;
 }
 
+/* Rosetta already supplies the leading zeros for read-only and executable
+ * segments. Its writable allocation path skips the partial page.
+ */
+static uint64_t bss_page_prefix(uint64_t vaddr,
+                                uint64_t filesz,
+                                uint64_t memsz,
+                                int flags)
+{
+    if (filesz != 0 || memsz == 0 || !(flags & PF_W))
+        return 0;
+    return vaddr & (GUEST_PAGE_SIZE - 1);
+}
+
+/* Rosetta rounds the anonymous part of a writable PT_LOAD up to the next page
+ * even when the segment has no file data to supply the first page. Describe the
+ * whole page as BSS, preserving the segment end and all code and data
+ * addresses. The guest can observe the adjusted headers in the staged image,
+ * including through AT_PHDR when the program header table is mapped and via
+ * AT_EXECFD.
+ */
+static int rosetta_align_bss_headers(int fd)
+{
+    struct stat st;
+    elf64_ehdr_t ehdr;
+    if (fstat(fd, &st) < 0)
+        return -1;
+    if (lseek(fd, 0, SEEK_SET) < 0 ||
+        read_all(fd, &ehdr, sizeof(ehdr), true) < 0)
+        return -1;
+    size_t table_size = (size_t) ehdr.e_phnum * ehdr.e_phentsize;
+    if (memcmp(ehdr.e_ident, "\177ELF", 4) != 0 ||
+        ehdr.e_ident[EI_CLASS] != ELFCLASS64 ||
+        ehdr.e_ident[EI_DATA] != ELFDATA2LSB || ehdr.e_machine != EM_X86_64 ||
+        ehdr.e_phentsize < sizeof(elf64_phdr_t) || table_size == 0 ||
+        table_size > ELF_PHDR_TABLE_MAX || ehdr.e_phoff < sizeof(ehdr) ||
+        ehdr.e_phoff > (uint64_t) st.st_size ||
+        table_size > (uint64_t) st.st_size - ehdr.e_phoff) {
+        errno = ENOEXEC;
+        return -1;
+    }
+
+    for (uint16_t i = 0; i < ehdr.e_phnum; i++) {
+        off_t pos = (off_t) (ehdr.e_phoff + (size_t) i * ehdr.e_phentsize);
+        elf64_phdr_t ph;
+        if (lseek(fd, pos, SEEK_SET) < 0 ||
+            read_all(fd, &ph, sizeof(ph), true) < 0)
+            return -1;
+        if (ph.p_type != PT_LOAD)
+            continue;
+        uint64_t prefix =
+            bss_page_prefix(ph.p_vaddr, ph.p_filesz, ph.p_memsz, ph.p_flags);
+        if (prefix == 0)
+            continue;
+        if (ph.p_memsz > UINT64_MAX - ph.p_vaddr) {
+            errno = ENOEXEC;
+            return -1;
+        }
+        ph.p_vaddr -= prefix;
+        ph.p_offset = ALIGN_DOWN(ph.p_offset, GUEST_PAGE_SIZE);
+        ph.p_memsz += prefix;
+        if (lseek(fd, pos, SEEK_SET) < 0 || write_all(fd, &ph, sizeof(ph)) < 0)
+            return -1;
+    }
+    return 0;
+}
+
+/* Only the bootstrap thread and the exec leader stage images. The running image
+ * stays available to rosettad until its replacement is published, so two names
+ * suffice. Register both names before staging: a fatal exec can exit between
+ * creating the next image and transferring it to rosettad.
+ */
+static char bss_directory[PATH_MAX - 2]; /* Leave room for "/0" or "/1". */
+static pid_t bss_directory_owner;
+
+static void rosetta_bss_cleanup(void)
+{
+    if (bss_directory_owner != getpid())
+        return;
+    int fd = open(bss_directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd >= 0) {
+        unlinkat(fd, "0", 0);
+        unlinkat(fd, "1", 0);
+        close(fd);
+    }
+    rmdir(bss_directory);
+    bss_directory_owner = 0;
+}
+
+static int rosetta_bss_init_directory(void)
+{
+    if (bss_directory_owner == getpid())
+        return 0;
+    const char *temp_dir = getenv("TMPDIR");
+    char user_temp[PATH_MAX];
+    if (!temp_dir || temp_dir[0] != '/') {
+        size_t len =
+            confstr(_CS_DARWIN_USER_TEMP_DIR, user_temp, sizeof(user_temp));
+        temp_dir = len && len <= sizeof(user_temp) && user_temp[0] == '/'
+                       ? user_temp
+                       : "/tmp";
+    }
+    int n = snprintf(bss_directory, sizeof(bss_directory),
+                     "%s%selfuse-rosetta-bss-XXXXXX", temp_dir,
+                     temp_dir[strlen(temp_dir) - 1] == '/' ? "" : "/");
+    if (n < 0 || (size_t) n >= sizeof(bss_directory)) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    if (!mkdtemp(bss_directory))
+        return -1;
+    if (atexit(rosetta_bss_cleanup) != 0) {
+        rmdir(bss_directory);
+        errno = ENOMEM;
+        return -1;
+    }
+    bss_directory_owner = getpid();
+    return 0;
+}
+
+/* Both creation paths require a fresh name inside the private directory. Clones
+ * inherit the source mode, including that of a read-only executable.
+ */
+static int rosetta_copy_bss(int source_fd, const char *path)
+{
+    int fd = -1;
+    int rc = -1;
+    int saved_errno;
+    if (fclonefileat(source_fd, AT_FDCWD, path, CLONE_NOOWNERCOPY) == 0) {
+        if (chmod(path, 0600) == 0)
+            fd = open(path, O_RDWR | O_CLOEXEC);
+    } else {
+        if (errno != EXDEV && errno != ENOTSUP)
+            return -1;
+        fd = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+        if (fd < 0)
+            return -1;
+        if (lseek(source_fd, 0, SEEK_SET) < 0 ||
+            fcopyfile(source_fd, fd, NULL, COPYFILE_DATA) < 0)
+            goto out;
+    }
+    if (fd >= 0)
+        rc = rosetta_align_bss_headers(fd);
+out:
+    saved_errno = errno;
+    if (fd >= 0 && close(fd) < 0 && rc == 0) {
+        rc = -1;
+        saved_errno = errno;
+    }
+    if (rc < 0) {
+        unlink(path);
+        errno = saved_errno;
+    }
+    return rc;
+}
+
+int rosetta_stage_bss(const elf_info_t *info,
+                      const char *source_path,
+                      int source_fd,
+                      char staged_path[PATH_MAX])
+{
+    staged_path[0] = '\0';
+    int i;
+    for (i = 0; i < info->num_segments; i++) {
+        const elf_segment_t *s = &info->segments[i];
+        if (bss_page_prefix(s->gpa, s->filesz, s->memsz, s->flags))
+            break;
+    }
+    if (i == info->num_segments)
+        return 0;
+    if (rosetta_bss_init_directory() < 0)
+        return -1;
+    bool close_source = source_fd < 0;
+    if (close_source) {
+        source_fd = open(source_path, O_RDONLY | O_CLOEXEC);
+        if (source_fd < 0)
+            return -1;
+    }
+
+    char path[PATH_MAX];
+    int rc;
+    for (int slot = 0; slot < 2; slot++) {
+        snprintf(path, sizeof(path), "%s/%c", bss_directory, '0' + slot);
+        rc = rosetta_copy_bss(source_fd, path);
+        if (rc == 0 || errno != EEXIST)
+            break;
+    }
+    int saved_errno = errno;
+    if (close_source)
+        close(source_fd);
+    if (rc == 0)
+        str_copy_trunc(staged_path, path, PATH_MAX);
+    else
+        errno = saved_errno;
+    return rc;
+}
+
 int rosetta_finalize(guest_t *g,
                      hv_vcpu_t vcpu,
                      const char *binary_host_path,
@@ -408,11 +606,11 @@ int rosetta_finalize(guest_t *g,
 
     /* Pre-open the x86_64 binary so it can be installed at a guest fd once the
      * full setup succeeds. Rosetta locates its target via the VZ_CAPS binary
-     * path (the full guest path, or /proc/self/fd/<execfd> when that path does
-     * not fit the 42-byte inline field) plus AT_EXECFD (binfmt_misc
-     * convention). This is the first fallible step, so every goto fail below
-     * sees bin_host_fd already set (open returns -1 on failure, which the fail
-     * label treats as nothing to close).
+     * path (the guest path, or /proc/self/fd/<execfd> for a host-only temporary
+     * image or a path too long for the inline field) plus AT_EXECFD
+     * (binfmt_misc convention). This is the first fallible step, so every goto
+     * fail below sees bin_host_fd already set (open returns -1 on failure,
+     * which the fail label treats as nothing to close).
      */
     int bin_host_fd = open(binary_host_path, O_RDONLY);
     if (bin_host_fd < 0) {

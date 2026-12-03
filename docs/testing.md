@@ -506,11 +506,10 @@ that translated guests fully match native Linux thread and signal semantics.
 
 ## x86_64 Acceptance Inventory and Per-Host Baselines
 
-The `elfuse-x86_64` matrix mode aggregates seven sub-suites. Each one
-emits a deterministic per-binary pass list; the matrix runner sums
-those into a single `Results:` line and compares against a per-host
-baseline. The exact labels each sub-suite emits, and the contract
-they verify, are:
+Eight sub-suites contribute to the 79-pass floor for the
+`elfuse-x86_64` matrix. The inventory below lists the cases counted in
+that floor. The runner also counts newer cases and the execfd, madvise,
+msync and mremap suites in its final result.
 
 - `tests/test-rosetta-cli.sh` (4): `rosetta-disabled-flag`,
   `rosetta-disabled-env`, `rosetta-gdb`, `rosetta-default` --
@@ -584,7 +583,20 @@ they verify, are:
   per-thread `TPIDR_EL0` setup on additional threads surfaces as
   isolation failure rather than as a silent crash.
 
-Total: 71 expected passes, 0 expected failures.
+- `tests/test-rosetta-bss.py` (8) reports `BSS load across partial page`,
+  `BSS load across multiple pages`, `read-only BSS`, `executable BSS`,
+  `execve into an ELF with an unaligned BSS segment`, `fork and child execve`,
+  `guest paths with a sysroot and short or unset TMPDIR`, and
+  `staging failure and aligned control`. Set `ELFUSE_TEST_BSS_STAGING_DIR`
+  to a directory on another volume to exercise the data-copy fallback.
+  The workaround applies to the main executable. Native Linux exposes the
+  original segment in `AT_PHDR` and `dl_iterate_phdr`. Under Rosetta these
+  interfaces expose the staged segment's aligned start and enlarged memory
+  size. Rosetta loads the interpreter named by `PT_INTERP` directly.
+  An interpreter can still fail at startup if it has a writable `PT_LOAD`
+  with zero file bytes that starts partway through a guest page.
+
+The baseline requires at least 79 passes and zero failures.
 
 ### Per-Host Baseline Capture
 
@@ -592,17 +604,13 @@ The matrix runner keys its `elfuse-x86_64` baseline by detected host
 SoC class. Two classes matter because `sys_mmap_fixed_high_va` takes
 different paths under different IPA widths:
 
-- `apple-m1-m2`: 36-bit native IPA, exercises the overflow-segment
-  path. Captured on this codebase against Apple M1 hardware
-  (MacBookAir10,1). The seven sub-suites land at 71/0/0.
+- `apple-m1-m2` uses 36-bit native IPA and exercises the overflow-segment
+  path. The original MacBookAir10,1 capture preceded the BSS suite. The
+  eight BSS cases bring this class's floor to 79.
 
-- `apple-m3-plus`: 40-bit native IPA, exercises the bisected-slab
-  path (and the M5 slab-bisection variant). Currently held equal to
-  `apple-m1-m2` pending operator capture on real M3+ hardware. When
-  that capture lands, only the
-  `"elfuse-x86_64:apple-m3-plus|<min_pass>|<max_fail>"` row in the
-  `EXPECTED_BASELINES` array in `tests/test-matrix.sh` moves; the
-  M1/M2 row stays intact.
+- `apple-m3-plus` uses 40-bit native IPA and exercises slab bisection
+  on M5. An Apple M5 with the x86-64 fixtures and an AArch64 cross-compiler
+  passed all 87 cases. This class uses the same 79-pass floor.
 
 - `apple-unknown`: fallback for SoC brand strings the detector does
   not recognise. Inherits the M1/M2 numbers and triggers a one-line
@@ -615,7 +623,7 @@ versa) without changing the detector, set
 `MATRIX_HOST_CLASS_OVERRIDE=apple-m3-plus` (or `apple-m1-m2`,
 `apple-unknown`) before invoking `tests/test-matrix.sh`.
 
-When the seven sub-suites grow or trim a test, the per-sub-suite
+When the eight baseline sub-suites grow or trim a required test, the per-sub-suite
 counts in the comment block above `EXPECTED_BASELINES` and the
 inventory list above must move in the same commit so the per-host
 baseline stays in sync with reality. Each `EXPECTED_BASELINES` entry

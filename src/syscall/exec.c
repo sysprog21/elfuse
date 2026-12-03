@@ -2228,6 +2228,15 @@ int64_t sys_execve(hv_vcpu_t vcpu,
     if (err < 0)
         goto fail;
 
+    char staged_bss[PATH_MAX] = "";
+    if (target_is_rosetta &&
+        rosetta_stage_bss(&elf_info, c.path_host, c.exec_fd, staged_bss) < 0) {
+        log_warn("execve: staging %s for Rosetta failed: %s", c.path_host,
+                 strerror(errno));
+        err = -LINUX_ENOMEM;
+        goto fail;
+    }
+
     /* Past pre-PNR validation. Fall through to point of no return. The fail
      * label below handles all pre-PNR error paths.
      */
@@ -2296,7 +2305,10 @@ int64_t sys_execve(hv_vcpu_t vcpu,
          * re-discriminating which buffer was selected.
          */
         const char *owned_rosetta_temp = NULL;
-        if (c.path_host == c.path_host_buf && c.path_host_temp) {
+        if (staged_bss[0]) {
+            c.path_host = staged_bss;
+            owned_rosetta_temp = staged_bss;
+        } else if (c.path_host == c.path_host_buf && c.path_host_temp) {
             owned_rosetta_temp = c.path_host_buf;
             c.path_host_temp = false;
         } else if (c.path_host == c.interp_host_buf && c.interp_host_temp) {

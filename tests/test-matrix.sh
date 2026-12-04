@@ -957,7 +957,19 @@ run_unit_tests()
 
     printf "\nGuard page / mmap edge cases\n"
     test_check "$runner" "test-guard-page" "PASS" "$bindir/test-guard-page"
-    test_rc "$runner" "test-mmap-hint" 0 "$bindir/test-mmap-hint"
+    ELFUSE_SPARSE_ZERO=0 test_rc "$runner" "test-mmap-hint" 0 "$bindir/test-mmap-hint"
+    if [ "$runner" = "run_elfuse" ]; then
+        ELFUSE_SPARSE_ZERO=1 test_rc "$runner" "test-mmap-hint-sparse" 0 "$bindir/test-mmap-hint"
+        # elfuse creates its primary backing file in /tmp.
+        local hole_size
+        hole_size=$(getconf MIN_HOLE_SIZE /tmp 2> /dev/null) || hole_size=0
+        if [[ "$hole_size" =~ ^[1-9][0-9]*$ ]]; then
+            ELFUSE_SPARSE_ZERO=1 test_check "$runner" "test-mmap-sparse-residency" \
+                "sparse mmap limits resident growth[[:space:]]+OK" "$bindir/test-mmap-hint" --sparse-rss
+        else
+            skip_suite "test-mmap-sparse-residency" "backing filesystem lacks sparse files"
+        fi
+    fi
 
     test_rc "$runner" "test-mmap-sigbus-efault" 0 "$bindir/test-mmap-sigbus-efault"
     test_check "$runner" "test-brk-stack" "0 failed" "$bindir/test-brk-stack"
@@ -1634,8 +1646,10 @@ run_suite()
 # Both went up by twenty for test-sigchld-after-wait, its fifteen late cases,
 # its three exiting cases and its fallback case, run one per call. No fixture,
 # not in either skip list. 275 and 250, observed here at 338 and 312.
+# Sparse-mode remapping adds one fixture-independent elfuse-aarch64 check. Its
+# resident-memory check also runs when /tmp supports sparse files.
 EXPECTED_BASELINES=(
-    "elfuse-aarch64|275|0"
+    "elfuse-aarch64|276|0"
     "qemu-aarch64|250|0"
     "elfuse-x86_64:apple-m1-m2|79|0"
     "elfuse-x86_64:apple-m3-plus|79|0"

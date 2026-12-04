@@ -43,7 +43,8 @@ int64_t sys_openat_path(guest_t *g,
                         int dirfd,
                         const char *path,
                         int linux_flags,
-                        int mode);
+                        int mode,
+                        unsigned int walk_flags);
 int64_t sys_close(int fd);
 int64_t sys_dup(int oldfd);
 int64_t sys_dup3(int oldfd, int newfd, int linux_flags);

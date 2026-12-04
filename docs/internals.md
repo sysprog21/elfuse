@@ -1708,41 +1708,93 @@ not exist is left to the intercepts, which answer `ENOENT`, though calls that
 skip the intercepts, such as `chmod`, still reach the backing for it. A `..`
 after any other name under `/dev/bus` belongs to the backing, so the path layer
 looks the name up there and applies the `..` only to a directory the guest may
-search, following the name first when it is a symbolic link, as Linux does. The
-guest's effective user and group IDs and the supplementary groups `getgroups`
-reports are judged against the mode bits and the owner and group its `stat`
-reports, which follow a `chown` the host refused, and root may search any
-directory. `/dev/bus/other/f/../../usb/099/../001/001` is `ENOTDIR` for a file
-`f`, and `/dev/bus/nosuch/../usb/001/001` is `ENOENT` for a name the backing
-does not have, which on a macOS host without a sysroot is every such name. The
-walk then goes on, so `/dev/bus/other/../usb/099/../001/001` is `ENOENT` at
-`099`, and `EACCES` at `other` when `other` is at mode `000` and the guest is
-not root. A relative name is folded only through `/dev/bus` and `/dev/bus/usb`,
-so `099/../001/001` from a `/dev/bus/usb` cwd and `other/f/../../../null` from a
-`/dev/bus` cwd go through the same steps.
+search, as Linux does. The guest's effective user and group IDs and the
+supplementary groups `getgroups` reports are judged against the mode bits and
+the owner and group its `stat` reports, which follow a `chown` the host refused,
+and root may search any directory. `/dev/bus/other/f/../../usb/099/../001/001`
+is `ENOTDIR` for a file `f`, and `/dev/bus/nosuch/../usb/001/001` is `ENOENT`
+for a name the backing does not have, which on a macOS host without a sysroot is
+every such name. The walk then goes on, so
+`/dev/bus/other/../usb/099/../001/001` is `ENOENT` at `099`, and `EACCES` at
+`other` when `other` is at mode `000` and the guest is not root. A relative name
+is folded only through `/dev/bus` and `/dev/bus/usb`, so `099/../001/001` from a
+`/dev/bus/usb` cwd and `other/f/../../../null` from a `/dev/bus` cwd go through
+the same steps.
+
+A symbolic link the backing holds under `/dev/bus` is followed by the path layer
+too, wherever the walk meets it, and the walk goes on from its target, so the
+link resolves in the guest namespace, where `/dev/bus/usb` is the layer's: with
+a sysroot link from `/dev/bus/link` to `usb`, `/dev/bus/link/001/001` and
+`/dev/bus/link/001/../001/001` are the usbfs node. A link that ends the name is
+followed when the backing would follow it, so `stat`, a trailing slash and an
+`open` with `O_CREAT` but neither `O_EXCL` nor `O_NOFOLLOW` reach `/dev/bus/usb`
+while `lstat`, `readlink` and `mkdir` see the link. The links the path layer
+follows go on to the sysroot resolver with the name they lead to, so they count
+toward one `MAXSYMLINKS` with the links it follows after them, and the name
+takes the rule [filenames.md](filenames.md) gives a name reached through a link
+rather than the one for a name the guest typed. So with a sysroot link from
+`/dev/bus/hf` to a host file, `open` reaches the file and `open` with `O_CREAT`
+is `ELOOP`, where Linux, which has no such file, answers `ENOENT`.
 
 A name that enters `/dev/bus` through a `..` from outside it is not checked this
 way: `/etc/../dev/bus/usb/099/001` reaches a `dev/bus/usb/099/001` the sysroot
-plants, where Linux answers `ENOENT`. Only the name right before a `..` has its
-link followed in the guest namespace: a link earlier in a `/dev/bus` name is
-followed in the sysroot alone, which does not hold the layer's `/dev/bus/usb`,
-so with a sysroot link from `/dev/bus/link` to `usb`,
-`/dev/bus/link/001/../001/001` and `/dev/bus/link/001/001` are `ENOENT` where
-Linux serves the node. Nor do the links followed for it count toward the
-`MAXSYMLINKS` the sysroot resolver applies once a target leaves `/dev/bus`, so a
-chain split between the two can follow more links than Linux allows before
-`ELOOP`. Only the search on the name before a `..` uses the guest's IDs; the
-host walks every other name with the host user's credentials, as for any sysroot
-path. With `mine` at mode `700` and owned by the host user, the default guest
-uid 1000 reaches `/dev/bus/mine/f`, where Linux answers `EACCES`, and gets
-`EACCES`, as on Linux, for `/dev/bus/mine/../usb/001/001`. Under `--fakeroot`,
-with `other` at mode `000` and a host user other than root,
+plants, where Linux answers `ENOENT`. Nor is a link outside `/dev/bus` whose
+target is under it: the sysroot resolver follows it alone, so with a sysroot
+link from `/lk/u` to `/dev/bus/usb`, `/lk/u/001/001` is `ENOENT` where Linux
+serves the node. Outside `/dev/bus`, a link that ends the name of an `open` with
+`O_CREAT` is left to the host, which follows it in its own namespace and counts
+it apart from the links followed before it: with a sysroot link from `/lk/ax` to
+`/lk/cfa`, the `open` is `ENOENT` where Linux creates `/lk/cfa`. An `openat2`
+with `RESOLVE_BENEATH` or `RESOLVE_IN_ROOT` checks the name by the host's
+resolution of it from the descriptor's host directory, which for `/dev/bus` is
+the one that holds the usbfs nodes and none of the sysroot's names, so from
+`/dev/bus` one of `unode`, linked to `usb/001/001`, or of `ulnk/001/001` is
+`ENOENT` where Linux reaches the node. The check does not follow a link that
+ends an `O_CREAT` name, and leaves that link to the host, which follows it in
+its own namespace: with `/dev/bus/clr` linked to `../../lk/cfr`, such an
+`openat2` of `clr` from `/dev/bus` creates `/lk/cfr` where Linux answers `EXDEV`
+under `RESOLVE_BENEATH` and `ENOENT` under `RESOLVE_IN_ROOT`, and with a sysroot
+link whose target is absolute, which the host reads as its own path, it creates
+or opens for writing that host file, outside the sysroot. Under
+`RESOLVE_NO_MAGICLINKS` the name a followed
+link leads to gets the check `openat2` gives a typed name, which drops each `..`
+with the name before it, without following links, and then matches a name under
+`/proc/self/fd`, the guest's own `/proc/<pid>/fd` or `/dev/fd`: with
+`/dev/bus/mx` linked to `/proc/self/fd/3`, `mf` to `/proc/self/fd` and `mz` to
+`/proc/self/fd/3/../..`, `mx` is `ELOOP` as on Linux, but `mx/..` and `mz` are
+`EBADF` where Linux answers `ELOOP`, and `mf/3` with `O_PATH` and `O_NOFOLLOW`
+is `ELOOP` where Linux opens the link. `/dev/stdout` is not among those names,
+so `ms`, linked to it, opens the descriptor, as the typed `/dev/stdout` does,
+where Linux, whose `/dev/stdout` links to `/proc/self/fd/1`, answers `ELOOP` to
+both. The path layer does not follow a link in a name relative to a descriptor
+for a directory the backing holds, such as `/` or `/dev/bus/other`: with
+`other/ul` linked to `../usb`, `fstatat` and `openat` of `ul/001/001` from that
+descriptor are `ENOENT` on the default, case-folding volume where Linux reaches
+the node, as are `fstatat` and `openat` of `dev/bus/ulnk/001/001` from `/`,
+though `ul/001/001` from a `/dev/bus/other` cwd reaches it. A `..` that pops
+`/dev/bus/usb` onto a name outside it, with no `..` after it, is left to the
+backing: on a sysroot without `dev/bus/usb` the backing cannot walk it, so
+`/dev/bus/usb/../other/f` is `ENOENT` where Linux reaches the backing's file,
+and on one with it the backing follows a link after the `..` within the sysroot,
+so with `link` to `usb`, `/dev/bus/usb/../link/001/001` is `ENOENT` on either
+where Linux serves the node.
+
+Only the search on the name before a `..` uses the guest's IDs; the host walks
+every other name with the host user's credentials, as for any sysroot path. With
+`mine` at mode `700` and owned by the host user, the default guest uid 1000
+reaches `/dev/bus/mine/f`, where Linux answers `EACCES`, and gets `EACCES`, as
+on Linux, for `/dev/bus/mine/../usb/001/001`. Under `--fakeroot`, with `other`
+at mode `000` and a host user other than root,
 `/dev/bus/other/f/../../usb/001/001` is `EACCES` for a file `f`, where Linux
 answers `ENOTDIR`. The search check and the lookup of the rewritten name are two
 steps, and the rewritten name drops the name checked, so the walk goes on when
 another thread or process renames or replaces that name between them, where
 Linux walks the name once and fails at a missing name or a file, or follows the
-new link.
+new link. Following a link is two steps as well, the lookup that finds it and
+the read of its target, so a link replaced between them by another kind of file
+fails the walk with `EINVAL`. Looking for a link before a `..` and applying the
+`..` are two steps too, and a directory replaced by a link between them fails
+the walk with `ENOTDIR` where Linux follows the link.
 
 ### Filesystem Identity Of A Descriptor
 

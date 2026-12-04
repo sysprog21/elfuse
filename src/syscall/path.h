@@ -22,6 +22,17 @@ typedef enum {
     PATH_TR_NOFOLLOW = 1u << 0,
     PATH_TR_CREATE = 1u << 1,
     PATH_TR_CREATE_PARENTS = 1u << 2,
+
+    /* A create that follows a link ending the name, as open(O_CREAT) does
+     * without O_EXCL or O_NOFOLLOW. Only the /dev/bus layer reads it; the
+     * sysroot resolvers leave such a link to the host.
+     */
+    PATH_TR_CREATE_FOLLOW = 1u << 3,
+
+    /* RESOLVE_NO_MAGICLINKS of openat2, for a /dev/bus link to a descriptor's
+     * magic link, which the check of the name the guest passed cannot see.
+     */
+    PATH_TR_NO_MAGICLINKS = 1u << 4,
 } path_translate_flags_t;
 
 /* AT_SYMLINK_NOFOLLOW, already extracted by the caller as a plain int/bool,
@@ -224,6 +235,16 @@ int path_translate_at(guest_fd_t dirfd,
 #define MAXSYMLINKS 40
 #endif
 
+/* The part of one walk a caller made before handing a name to a sysroot
+ * resolver: the links it followed, which count toward MAXSYMLINKS with the
+ * resolver's, and whether one had a relative target, after which the resolver
+ * refuses a host fallback as it does after a relative link of its own.
+ */
+typedef struct path_walk {
+    unsigned links;
+    bool relative;
+} path_walk_t;
+
 /* Splice a symlink target back into a path being resolved: @target followed by
  * whatever of the original path was left unconsumed. @prefix is prepended for a
  * relative target only, and names the directory holding the link; pass NULL
@@ -299,14 +320,17 @@ int sys_path_has_symlink(guest_fd_t dirfd, const char *path);
 
 const char *path_resolve_sysroot_path(const char *path,
                                       char *buf,
-                                      size_t bufsz);
+                                      size_t bufsz,
+                                      const path_walk_t *walked);
 const char *path_resolve_sysroot_nofollow_path(const char *path,
                                                char *buf,
-                                               size_t bufsz);
+                                               size_t bufsz,
+                                               const path_walk_t *walked);
 const char *path_resolve_sysroot_create_path(const char *path,
                                              char *buf,
                                              size_t bufsz,
-                                             bool create_parents);
+                                             bool create_parents,
+                                             const path_walk_t *walked);
 
 bool path_openat2_stays_beneath(const char *path, bool clamp_at_root);
 int path_openat2_normalize_in_root(const char *path, char *out, size_t outsz);

@@ -2105,6 +2105,15 @@ static int64_t sc_openat2(guest_t *g,
             }
         }
 
+        /* The check above does not follow a link that ends an O_CREAT name, so
+         * the open leaves that link to the host as well.
+         */
+        unsigned int walk_flags =
+            (resolve & (RESOLVE_BENEATH | RESOLVE_IN_ROOT))
+                ? PATH_TR_NONE
+                : PATH_TR_CREATE_FOLLOW;
+        if (resolve & RESOLVE_NO_MAGICLINKS)
+            walk_flags |= PATH_TR_NO_MAGICLINKS;
         int64_t opened;
         if (resolve & RESOLVE_IN_ROOT) {
             char rooted[LINUX_PATH_MAX];
@@ -2112,15 +2121,15 @@ static int64_t sc_openat2(guest_t *g,
                 0) {
                 return -LINUX_ENAMETOOLONG;
             }
-            opened =
-                sys_openat_path(g, (int) x0, rooted, (int) oflags, (int) mode);
+            opened = sys_openat_path(g, (int) x0, rooted, (int) oflags,
+                                     (int) mode, walk_flags);
         } else {
             /* Reuse the precheck-validated path[] rather than re-reading from
              * guest VA x1, so a sibling vCPU cannot swap the string between the
              * constraint checks above and the actual open.
              */
-            opened =
-                sys_openat_path(g, (int) x0, path, (int) oflags, (int) mode);
+            opened = sys_openat_path(g, (int) x0, path, (int) oflags,
+                                     (int) mode, walk_flags);
         }
         if (opened >= 0 && (resolve & RESOLVE_NO_XDEV) &&
             no_xdev_start_class >= 0) {

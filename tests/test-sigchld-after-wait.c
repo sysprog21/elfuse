@@ -957,6 +957,72 @@ static int wnohang_rounds(bool busy)
     return bad;
 }
 
+/* A child adopted by this subreaper exits and is reaped while its reparent
+ * record waits out the drain delay, and the reparent handshakes with six
+ * children of its own keep its host process alive past that delay. Once those
+ * children exit too, WNOHANG waits must reap all six and then report ECHILD.
+ * ROUNDS times.
+ *
+ * Returns the number of rounds without that result within 5 s of the release,
+ * or -1 on a setup failure.
+ */
+static int reaped_rounds(void)
+{
+    const int kids = 6;
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1) != 0 ||
+        signal(SIGCHLD, SIG_DFL) == SIG_ERR)
+        return -1;
+    int bad = 0;
+    for (int round = 0; round < ROUNDS; round++) {
+        int hold[2], gone[2];
+        if (pipe(hold) != 0 || pipe(gone) != 0)
+            return -1;
+        pid_t mid = fork();
+        if (mid == 0) {
+            if (fork() == 0) {
+                char c;
+                close(gone[1]);
+                for (int i = 0; i < kids; i++) {
+                    if (fork() == 0)
+                        hold_until_closed(hold);
+                }
+                while (read(gone[0], &c, 1) < 0 && errno == EINTR)
+                    ;
+                _exit(0);
+            }
+            _exit(0);
+        }
+        close(gone[0]);
+        close(gone[1]);
+        close(hold[0]);
+        if (mid < 0)
+            return -1;
+        for (int i = 0; i < 2; i++) {
+            int st;
+            if (waitpid(-1, &st, 0) <= 0 || !WIFEXITED(st))
+                return -1;
+        }
+        usleep(500 * 1000);
+        close(hold[1]);
+        struct timespec start;
+        clock_gettime(CLOCK_MONOTONIC, &start);
+        pid_t r;
+        int reaped = 0;
+        while ((r = waitpid(-1, NULL, WNOHANG)) >= 0 &&
+               ms_since(&start) < 5000) {
+            if (r == 0)
+                usleep(10 * 1000);
+            else
+                reaped++;
+        }
+        if (r >= 0 || errno != ECHILD || reaped != kids)
+            bad++;
+    }
+    if (prctl(PR_SET_CHILD_SUBREAPER, 0) != 0)
+        return -1;
+    return bad;
+}
+
 static void report(const char *name, int bad)
 {
     TEST(name);
@@ -1097,6 +1163,11 @@ int main(int argc, char **argv)
             report(w ? "SIGCHLD pending when waitid returns the child"
                      : "SIGCHLD pending when waitpid returns the child",
                    waited_rounds(w == 1));
+            ran = true;
+        }
+        if (argc <= 2 || strcmp(argv[2], "reaped") == 0) {
+            report("no adopted child left after the last one is reaped",
+                   reaped_rounds());
             ran = true;
         }
         if (!ran) {

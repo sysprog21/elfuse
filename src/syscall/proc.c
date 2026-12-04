@@ -156,6 +156,7 @@ static bool lifecycle_query_exit(int64_t guest_pid,
                                  struct rusage *rusage,
                                  bool *rusage_valid);
 static void lifecycle_consume(int64_t guest_pid);
+static void lifecycle_cancel(int64_t guest_pid);
 static void lifecycle_ack_reparent(int64_t guest_pid, int64_t ppid);
 static bool lifecycle_reparent_complete(int64_t guest_pid, int64_t ppid);
 static int proc_send_reparent(pid_t host_pid,
@@ -563,7 +564,7 @@ void proc_cancel_child(int64_t guest_pid_val)
         memset(entry, 0, sizeof(*entry));
     pthread_cond_broadcast(&pid_cond);
     pthread_mutex_unlock(&pid_lock);
-    lifecycle_consume(guest_pid_val);
+    lifecycle_cancel(guest_pid_val);
 }
 
 void proc_mark_child_exited(pid_t host_pid, int status)
@@ -926,13 +927,39 @@ static void lifecycle_unlock_close(int fd)
     close(fd);
 }
 
+/* Set by proc_process_exit, under the registry flock, as it saves this
+ * process's exit record. From then on the adopter owns this process's entries,
+ * and a write from a thread still running here could only undo the handoff: a
+ * publish would bring the reaped pid back as live, a consume would delete a
+ * child the adopter waits for, and a save cut short by the process exit would
+ * leave the registry empty. The flock orders every access, so relaxed is
+ * enough.
+ */
+static _Atomic bool lifecycle_exit_recorded;
+
+/* lifecycle_open_locked for a write on this process's behalf; -1 once its exit
+ * record is saved. lifecycle_publish_child and lifecycle_cancel keep the plain
+ * open: they finish or undo a fork that the exit has already handed to the
+ * adopter.
+ */
+static int lifecycle_open_for_update(char *path, size_t path_size)
+{
+    int fd = lifecycle_open_locked(path, path_size);
+    if (fd >= 0 &&
+        atomic_load_explicit(&lifecycle_exit_recorded, memory_order_relaxed)) {
+        lifecycle_unlock_close(fd);
+        return -1;
+    }
+    return fd;
+}
+
 static int lifecycle_reserve_child(int64_t guest_pid,
                                    int64_t ppid,
                                    int64_t pgid)
 {
     int result = -1;
     char path[PATH_MAX];
-    int fd = lifecycle_open_locked(path, sizeof(path));
+    int fd = lifecycle_open_for_update(path, sizeof(path));
     if (fd < 0)
         return -1;
     lifecycle_registry_t *registry = lifecycle_load_locked(fd);
@@ -990,7 +1017,7 @@ static int lifecycle_publish_child(pid_t host_pid,
 static void lifecycle_publish_self(void)
 {
     char path[PATH_MAX];
-    int fd = lifecycle_open_locked(path, sizeof(path));
+    int fd = lifecycle_open_for_update(path, sizeof(path));
     if (fd < 0)
         return;
     lifecycle_registry_t *registry = lifecycle_load_locked(fd);
@@ -1020,7 +1047,7 @@ static void lifecycle_publish_self(void)
 static void lifecycle_update_pgid(int64_t guest_pid, int64_t pgid)
 {
     char path[PATH_MAX];
-    int fd = lifecycle_open_locked(path, sizeof(path));
+    int fd = lifecycle_open_for_update(path, sizeof(path));
     if (fd < 0)
         return;
     lifecycle_registry_t *registry = lifecycle_load_locked(fd);
@@ -1077,12 +1104,8 @@ static int lifecycle_guest_terminal_status(int64_t guest_pid, int host_status)
     return host_status;
 }
 
-static void lifecycle_consume(int64_t guest_pid)
+static void lifecycle_remove_close(int fd, int64_t guest_pid)
 {
-    char path[PATH_MAX];
-    int fd = lifecycle_open_locked(path, sizeof(path));
-    if (fd < 0)
-        return;
     lifecycle_registry_t *registry = lifecycle_load_locked(fd);
     if (registry) {
         for (uint32_t i = 0; i < registry->count; i++) {
@@ -1098,10 +1121,30 @@ static void lifecycle_consume(int64_t guest_pid)
     lifecycle_unlock_close(fd);
 }
 
-static void lifecycle_ack_reparent(int64_t guest_pid, int64_t ppid)
+static void lifecycle_consume(int64_t guest_pid)
+{
+    char path[PATH_MAX];
+    int fd = lifecycle_open_for_update(path, sizeof(path));
+    if (fd >= 0)
+        lifecycle_remove_close(fd, guest_pid);
+}
+
+/* lifecycle_consume for a fork that failed after its reservation. The guest
+ * never sees that child, so its entry goes even after the exit record handed it
+ * to the adopter.
+ */
+static void lifecycle_cancel(int64_t guest_pid)
 {
     char path[PATH_MAX];
     int fd = lifecycle_open_locked(path, sizeof(path));
+    if (fd >= 0)
+        lifecycle_remove_close(fd, guest_pid);
+}
+
+static void lifecycle_ack_reparent(int64_t guest_pid, int64_t ppid)
+{
+    char path[PATH_MAX];
+    int fd = lifecycle_open_for_update(path, sizeof(path));
     if (fd < 0)
         return;
     lifecycle_registry_t *registry = lifecycle_load_locked(fd);
@@ -1818,6 +1861,7 @@ void proc_process_exit(int wait_status)
     if (decide_delay)
         usleep(decide_delay);
 
+    atomic_store_explicit(&lifecycle_exit_recorded, true, memory_order_relaxed);
     (void) lifecycle_save_locked(fd, registry);
     free(registry);
 
@@ -3572,6 +3616,22 @@ typedef struct {
  */
 static pthread_mutex_t sig_drain_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* Set under sig_drain_lock once this process starts tearing down its guest. */
+static bool sig_drain_closed;
+
+/* A drain after the unmap would apply its records to a guest that is gone: a
+ * reparent record writes the shim globals, and a SIGKILL record raises
+ * attention in the shim page. An auto-reap that a drain asked for runs after
+ * its unlock and may still finish; it touches the registry and host state, not
+ * the guest.
+ */
+void proc_close_signal_drain(void)
+{
+    pthread_mutex_lock(&sig_drain_lock);
+    sig_drain_closed = true;
+    pthread_mutex_unlock(&sig_drain_lock);
+}
+
 /* Parse a signal record ("namespace target_guest_pid signum") or a reparent
  * control record ("R namespace target_guest_pid new_ppid"). Both are accepted
  * only when namespace and target identity match this process.
@@ -3716,7 +3776,7 @@ static bool drain_signal_transport_locked(void)
 void proc_drain_signal_transport(bool may_block)
 {
     pthread_mutex_lock(&sig_drain_lock);
-    bool autoreap = drain_signal_transport_locked();
+    bool autoreap = !sig_drain_closed && drain_signal_transport_locked();
     pthread_mutex_unlock(&sig_drain_lock);
 
     /* After the unlock, because a blocking reap waits for each exited child's

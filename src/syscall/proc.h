@@ -550,9 +550,18 @@ bool proc_publish_sigchld_state(uint64_t word);
 /* Queue the signals in this process's signal transport and run the registry
  * work its records ask for. A drain on a guest syscall passes false for
  * @may_block, so its auto-reap skips a child whose host process has not exited
- * rather than wait for it. Takes sig_drain_lock; call with no lock held.
+ * rather than wait for it. Reads nothing from the transport once
+ * proc_close_signal_drain has run, though an auto-reap that an earlier drain
+ * started may still finish. Takes sig_drain_lock; call with no lock held.
  */
 void proc_drain_signal_transport(bool may_block);
+
+/* Make every later proc_drain_signal_transport return without reading the
+ * transport, after waiting for a drain that is reading it or applying its
+ * records. launch_destroy_guest calls this before it unmaps the guest. Takes
+ * sig_drain_lock; call with no lock held.
+ */
+void proc_close_signal_drain(void);
 
 /* Pull authoritative PPID state into a newly bootstrapped fork child. */
 void proc_lifecycle_sync_self(guest_t *g);

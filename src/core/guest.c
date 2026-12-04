@@ -797,6 +797,15 @@ void guest_destroy(guest_t *g)
     if (g->host_base) {
         munmap(g->host_base, g->guest_size);
         g->host_base = NULL;
+
+        /* ELFUSE_TEARDOWN_DELAY_US=N, a test-only knob, holds the teardown N
+         * microseconds after the unmap, so a test can send a signal to a
+         * process whose guest memory is gone.
+         */
+        const char *delay = getenv("ELFUSE_TEARDOWN_DELAY_US");
+        long long us = delay ? strtoll(delay, NULL, 10) : 0;
+        if (us > 0 && us < 1000000)
+            usleep((useconds_t) us);
     }
     for (int i = 0; i < g->nregions; i++) {
         if (g->regions[i].backing_fd >= 0) {

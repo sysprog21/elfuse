@@ -18,6 +18,7 @@
  *   O-04..05 reserved for separate parent-death/job-control follow-ups
  *   O-06     non-reaping PID 1 retains an adopted exit status
  *   O-07..08 blocking adoption wakeups, signal status, and adopted rusage
+ *   O-09     a fork still running in an exited process keeps it reaped
  */
 
 #include <errno.h>
@@ -1528,6 +1529,65 @@ static void test_adopted_signal_status_and_rusage(void)
     PASS();
 }
 
+static void *fork_until_killed(void *opaque)
+{
+    (void) opaque;
+    for (int i = 0; i < 64; i++)
+        if (fork() == 0)
+            _exit(0);
+    return NULL;
+}
+
+/* The middle child exits while its second thread forks, and the subreaper reaps
+ * it. Linux kills that thread with the exit, so the reaped middle child must
+ * stay gone, and every grandchild it forked is adopted and reaped.
+ */
+static void test_fork_in_flight_keeps_exit(void)
+{
+    TEST("O-09 fork in flight keeps exit");
+
+    enum { ROUNDS = 5 };
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) < 0) {
+        FAIL("O-09 setting subreaper failed");
+        return;
+    }
+    int revived = 0, left = 0, middle_bad = 0;
+    for (int round = 0; round < ROUNDS; round++) {
+        pid_t middle = fork();
+        if (middle == 0) {
+            pthread_t thread;
+            if (pthread_create(&thread, NULL, fork_until_killed, NULL) != 0)
+                _exit(2);
+            usleep(10 * 1000);
+            _exit(73);
+        }
+        if (middle < 0 || !child_exited_cleanly(middle, 73)) {
+            middle_bad++;
+            continue;
+        }
+        int64_t start = monotonic_milliseconds();
+        pid_t ret;
+        while ((ret = waitpid(-1, NULL, WNOHANG)) >= 0 &&
+               monotonic_milliseconds() - start < 2000)
+            if (ret == 0)
+                usleep(1000);
+        if (ret >= 0 || errno != ECHILD)
+            left++;
+        errno = 0;
+        if (waitpid(middle, NULL, WNOHANG) != -1 || errno != ECHILD)
+            revived++;
+    }
+    int clear_ok = prctl(PR_SET_CHILD_SUBREAPER, 0, 0, 0, 0) == 0;
+
+    if (middle_bad || revived || left || !clear_ok) {
+        printf("[O-09 rounds=%d middle_bad=%d revived=%d left=%d clear=%d] ",
+               ROUNDS, middle_bad, revived, left, clear_ok);
+        FAIL("an exited, reaped child came back as live");
+        return;
+    }
+    PASS();
+}
+
 int main(void)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
@@ -1553,6 +1613,7 @@ int main(void)
     test_pid1_retains_adopted_exit();
     test_blocked_subreaper_imports_zombie();
     test_adopted_signal_status_and_rusage();
+    test_fork_in_flight_keeps_exit();
 
     SUMMARY("test-process-lifecycle");
     return fails == 0 ? 0 : 1;

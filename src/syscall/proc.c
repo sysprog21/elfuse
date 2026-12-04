@@ -5198,6 +5198,11 @@ int vcpu_run_loop_with_hooks(hv_vcpu_t vcpu,
         setitimer(ITIMER_REAL, &every, NULL);
     }
 
+    const char *profile_env = getenv("ELFUSE_VM_PROFILE");
+    bool profile = profile_env && strcmp(profile_env, "1") == 0;
+    uint64_t start_ns = profile ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
+    uint64_t vm_ns = 0, runs = 0;
+
     while (running) {
         /* Check if another thread called exit_group */
         if (proc_exit_group_requested()) {
@@ -5263,7 +5268,12 @@ int vcpu_run_loop_with_hooks(hv_vcpu_t vcpu,
          */
         signal_forget_sigreturn_x8();
 
+        uint64_t entered = profile ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
         HV_CHECK_CTX(hv_vcpu_run(vcpu), vcpu, g);
+        if (profile) {
+            vm_ns += clock_gettime_nsec_np(CLOCK_MONOTONIC) - entered;
+            runs++;
+        }
         vcpu_exit_seq++;
 
         if (is_main)
@@ -5333,6 +5343,16 @@ int vcpu_run_loop_with_hooks(hv_vcpu_t vcpu,
             exit_code = 128;
             running = false;
         }
+    }
+
+    if (profile) {
+        uint64_t total_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC) - start_ns;
+        fprintf(stderr,
+                "elfuse: vcpu-profile pid=%d vcpu=%llu exits=%llu "
+                "vm_ns=%llu host_ns=%llu\n",
+                getpid(), (unsigned long long) vcpu, (unsigned long long) runs,
+                (unsigned long long) vm_ns,
+                (unsigned long long) (total_ns - vm_ns));
     }
 
     /* Clean up the timeout the run loop armed. Clearing it_interval as well as

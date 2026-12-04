@@ -17,6 +17,7 @@
 
 #include "proved/stack.h"
 #include "core/stack.h"
+#include "core/afp.h"
 #include "debug/log.h"
 #include "syscall/proc.h"
 #include "linux-limits.h"
@@ -58,6 +59,7 @@
 #define HWCAP2_FLAGM2 (1ULL << 7)
 #define HWCAP2_FRINT (1ULL << 8)
 #define HWCAP2_BF16 (1ULL << 14)
+#define HWCAP2_AFP (1ULL << 20)
 
 /* Build AT_HWCAP value matching VZ-sanitized ID register values.
  *
@@ -105,10 +107,11 @@ static uint64_t query_hwcap(void)
 /* Build AT_HWCAP2 value matching VZ-sanitized ID register values. */
 static uint64_t query_hwcap2(void)
 {
-    return HWCAP2_DCPODP | /* ISAR1.DPB = 2 */
-           HWCAP2_FLAGM2 | /* ISAR0.TS = 2 */
-           HWCAP2_FRINT |  /* ISAR1.FRINTTS = 1 */
-           HWCAP2_BF16;    /* ISAR1.BF16 = 1 */
+    return HWCAP2_DCPODP |                         /* ISAR1.DPB = 2 */
+           HWCAP2_FLAGM2 |                         /* ISAR0.TS = 2 */
+           HWCAP2_FRINT |                          /* ISAR1.FRINTTS = 1 */
+           HWCAP2_BF16 |                           /* ISAR1.BF16 = 1 */
+           (guest_cpu_has_afp() ? HWCAP2_AFP : 0); /* MMFR1.AFP = 1 */
 }
 
 /* Push a uint64_t onto the stack (growing downward).

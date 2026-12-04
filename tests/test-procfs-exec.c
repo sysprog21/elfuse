@@ -8,6 +8,9 @@
  *   1. /proc/self/auxv contains AT_EXECFN, AT_RANDOM, and AT_HWCAP
  *   2. /proc/self/auxv matches getauxval() after execve()
  *   3. /proc/self/environ reflects the replacement image after execve()
+ *
+ * On a known AFP-capable AArch64 guest, --require-afp also requires the
+ * advertised feature to be present after exec.
  */
 
 #include <stdbool.h>
@@ -54,7 +57,7 @@ static bool find_auxv_word(const uint64_t *buf,
     return false;
 }
 
-static void run_checks(void)
+static void run_checks(bool require_afp)
 {
     uint64_t auxv[128];
     ssize_t nbytes;
@@ -90,6 +93,25 @@ static void run_checks(void)
                     proc_hwcap == getauxval(AT_HWCAP),
                 "procfs auxv differs from live auxv");
 
+#ifdef __aarch64__
+    TEST("procfs exec: AFP agrees with AT_HWCAP2");
+    if (!(getauxval(AT_HWCAP) & (1UL << 11))) { /* HWCAP_CPUID */
+        FAIL("HWCAP_CPUID missing");
+    } else if (require_afp && !(getauxval(AT_HWCAP2) & (1UL << 20))) {
+        FAIL("expected AFP on this host");
+    } else {
+        uint64_t mmfr1;
+        __asm__ volatile("mrs %0, id_aa64mmfr1_el1" : "=r"(mmfr1));
+        EXPECT_TRUE(((mmfr1 >> 44) & 0xf) == ((getauxval(AT_HWCAP2) >> 20) & 1),
+                    "AFP feature views differ");
+    }
+#else
+    if (require_afp) {
+        TEST("procfs exec: AFP is present");
+        FAIL("AFP requires an AArch64 guest");
+    }
+#endif
+
     TEST("procfs exec: /proc/self/environ refreshed");
     {
         ssize_t n = raw_read_file_nul("/proc/self/environ", buf, sizeof(buf));
@@ -110,10 +132,18 @@ static void run_checks(void)
 
 int main(int argc, char **argv)
 {
-    if (argc > 1 && !strcmp(argv[1], "--check")) {
-        run_checks();
+    bool require_afp = argc > 1 && !strcmp(argv[argc - 1], "--require-afp");
+    if (require_afp)
+        argc--;
+    if (argc == 2 && !strcmp(argv[1], "--check")) {
+        run_checks(require_afp);
         SUMMARY("test-procfs-exec");
         return fails > 0 ? 1 : 0;
+    }
+
+    if (argc != 1) {
+        fprintf(stderr, "usage: %s [--check] [--require-afp]\n", argv[0]);
+        return 2;
     }
 
     char self[512];
@@ -124,7 +154,8 @@ int main(int argc, char **argv)
     }
     self[n] = '\0';
 
-    char *child_argv[] = {self, "--check", NULL};
+    char *child_argv[] = {self, "--check", require_afp ? "--require-afp" : NULL,
+                          NULL};
     char *child_envp[] = {"ELFUSE_PROCFS_AFTER=1", NULL};
 
     execve(self, child_argv, child_envp);

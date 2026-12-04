@@ -53,6 +53,12 @@ _Static_assert(sizeof(shim_bin) <= INFRA_SHIM_SLOT,
 
 void launch_destroy_guest(guest_t *g)
 {
+    /* Every teardown passes here before the unmap. Once
+     * signal_set_shim_globals_guest has run, a record applied after
+     * guest_destroy would write the unmapped shim page.
+     */
+    proc_close_signal_drain();
+
     /* Quiesce worker vCPUs before unmapping stage-2. thread_destroy_all_vcpus
      * only releases vCPU handles; it does not wait for the owning pthread to
      * leave hv_vcpu_run. A worker still inside the guest at unmap time takes a

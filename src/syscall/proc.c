@@ -3616,6 +3616,22 @@ typedef struct {
  */
 static pthread_mutex_t sig_drain_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* Set under sig_drain_lock once this process starts tearing down its guest. */
+static bool sig_drain_closed;
+
+/* A drain after the unmap would apply its records to a guest that is gone: a
+ * reparent record writes the shim globals, and a SIGKILL record raises
+ * attention in the shim page. An auto-reap that a drain asked for runs after
+ * its unlock and may still finish; it touches the registry and host state, not
+ * the guest.
+ */
+void proc_close_signal_drain(void)
+{
+    pthread_mutex_lock(&sig_drain_lock);
+    sig_drain_closed = true;
+    pthread_mutex_unlock(&sig_drain_lock);
+}
+
 /* Parse a signal record ("namespace target_guest_pid signum") or a reparent
  * control record ("R namespace target_guest_pid new_ppid"). Both are accepted
  * only when namespace and target identity match this process.
@@ -3760,7 +3776,7 @@ static bool drain_signal_transport_locked(void)
 void proc_drain_signal_transport(bool may_block)
 {
     pthread_mutex_lock(&sig_drain_lock);
-    bool autoreap = drain_signal_transport_locked();
+    bool autoreap = !sig_drain_closed && drain_signal_transport_locked();
     pthread_mutex_unlock(&sig_drain_lock);
 
     /* After the unlock, because a blocking reap waits for each exited child's

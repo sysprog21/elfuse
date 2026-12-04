@@ -805,6 +805,8 @@ run_unit_tests()
     ELFUSE_EXIT_SKIP_REGISTRY=1 \
         test_check "$runner" "test-sigchld-after-wait fallback" " - PASS" \
         "$bindir/test-sigchld-after-wait" fallback
+    ELFUSE_TEARDOWN_DELAY_US=300000 \
+        test_rc "$runner" "test-teardown-signal" 0 "$bindir/test-teardown-signal"
     test_check "$runner" "test-shim-sigreturn-x8" "0 failed" \
         "$bindir/test-shim-sigreturn-x8"
     test_check "$runner" "test-ptrace-interrupt" "OK: ptrace-stop reports EL0" \
@@ -1634,9 +1636,13 @@ run_suite()
 # Both went up by twenty-one for test-sigchld-after-wait, its sixteen late
 # cases, its three exiting cases and its fallback case, run one per call. No
 # fixture, not in either skip list. 276 and 251.
+#
+# Both went up by one for test-teardown-signal, a SIGKILL that reaches the first
+# process after it has exited. No fixture, not in either skip list. 277 and 252,
+# observed here at 340 and 314.
 EXPECTED_BASELINES=(
-    "elfuse-aarch64|276|0"
-    "qemu-aarch64|251|0"
+    "elfuse-aarch64|277|0"
+    "qemu-aarch64|252|0"
     "elfuse-x86_64:apple-m1-m2|79|0"
     "elfuse-x86_64:apple-m3-plus|79|0"
     "elfuse-x86_64:apple-unknown|79|0"

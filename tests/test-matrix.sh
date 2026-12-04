@@ -792,7 +792,7 @@ run_unit_tests()
     # timeout on elfuse.
     local late_case exit_case
     for late_case in none resethand thread vm adopted ign dfl unblock kill \
-        killdfl killchild waitpid waitid wnohang wnohangbusy; do
+        killdfl killchild waitpid waitid wnohang wnohangbusy reaped; do
         ELFUSE_SIGNAL_DRAIN_DELAY_US=250000 \
             test_check "$runner" "test-sigchld-after-wait late $late_case" \
             " - PASS" "$bindir/test-sigchld-after-wait" late "$late_case"
@@ -1631,12 +1631,12 @@ run_suite()
 # respelling of a path to the answer its canonical spelling gets. No fixture,
 # not in either skip list. 255 and 230, observed here at 297 and 275.
 #
-# Both went up by twenty for test-sigchld-after-wait, its fifteen late cases,
-# its three exiting cases and its fallback case, run one per call. No fixture,
-# not in either skip list. 275 and 250, observed here at 338 and 312.
+# Both went up by twenty-one for test-sigchld-after-wait, its sixteen late
+# cases, its three exiting cases and its fallback case, run one per call. No
+# fixture, not in either skip list. 276 and 251.
 EXPECTED_BASELINES=(
-    "elfuse-aarch64|275|0"
-    "qemu-aarch64|250|0"
+    "elfuse-aarch64|276|0"
+    "qemu-aarch64|251|0"
     "elfuse-x86_64:apple-m1-m2|79|0"
     "elfuse-x86_64:apple-m3-plus|79|0"
     "elfuse-x86_64:apple-unknown|79|0"

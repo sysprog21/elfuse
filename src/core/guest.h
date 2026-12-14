@@ -457,6 +457,18 @@ typedef struct {
 typedef struct {
     void *host_base; /* Host pointer to allocated guest memory */
     int shm_fd; /* File fd backing host_base for CoW fork (-1 if MAP_ANON) */
+    /* Never punch holes in shm_fd. Set in two cases: a fork child was handed
+     * the file itself, not a clone, so a hole would zero the pages the child
+     * has not copied; or a punch failed with ENOTTY, ENOTSUP or EOPNOTSUPP,
+     * from a file system that cannot punch. Stays set across execve.
+     */
+    bool slab_no_punch;
+
+    /* The slab is still the clone inherited from a CoW fork, so guest_reset
+     * punches its tracked memory. That is cheaper than memset for the inherited
+     * pages, but not for those this process wrote. Cleared by guest_reset.
+     */
+    bool slab_inherited;
 
     uint64_t guest_size; /* Total size (determined by IPA capacity) */
     uint64_t ipa_base;   /* IPA base for hv_vm_map (GUEST_IPA_BASE) */
@@ -1278,9 +1290,10 @@ int guest_invalidate_ptes(guest_t *g, uint64_t start, uint64_t end);
  */
 int guest_update_perms(guest_t *g, uint64_t start, uint64_t end, int perms);
 
-/* Reset guest memory for execve. Zeros ELF, brk, stack, mmap regions and resets
- * page table pool, brk, and mmap allocation state. Preserves the host_base
- * mapping and VM/vCPU handles.
+/* Reset guest memory for execve. Zeros the ELF, brk, stack and mmap regions,
+ * the page table pool and the shim, with holes in shm_fd when the slab is an
+ * inherited clone, and resets brk and mmap allocation state. Preserves the
+ * host_base mapping and VM/vCPU handles.
  */
 void guest_reset(guest_t *g);
 

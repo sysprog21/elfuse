@@ -622,6 +622,37 @@ test_rc()
     fi
 }
 
+# A test whose only verdict is a time limit. It exits 2 when the time is over
+# the limit and 1 when anything else went wrong, so host load can excuse the
+# first and never the second. An excused run counts as skipped, not passed: it
+# did not show that the limit holds.
+test_latency()
+{
+    local runner="$1" label="$2"
+    shift 2
+
+    maybe_qemu_skip "$runner" "$label" && return
+
+    local output rc
+    test_host_busy_mark
+    if output=$($runner "$@"); then rc=0; else rc=$?; fi
+
+    if [ "$rc" = "124" ]; then
+        report_timeout "$label"
+    elif [ "$rc" -eq 0 ]; then
+        test_report ok "$label"
+        pass=$((pass + 1))
+    elif [ "$rc" -eq 2 ] && test_host_busy_since_mark; then
+        test_report skip "$label" " (over the limit on a loaded host)"
+        test_excerpt "$output"
+        skip=$((skip + 1))
+    else
+        test_report fail "$label" " (exit $rc)"
+        test_excerpt "$output"
+        fail=$((fail + 1))
+    fi
+}
+
 test_pipe()
 {
     local runner="$1"
@@ -758,6 +789,20 @@ run_unit_tests()
     test_check "$runner" "test-fork-exec" "PASS" "$bindir/test-fork-exec" "$bindir/echo-test"
     test_check "$runner" "test-fork-wait-latency" "PASS" \
         "$bindir/test-fork-wait-latency"
+    test_check "$runner" "test-exec-fresh-memory" "PASS" \
+        "$bindir/test-exec-fresh-memory"
+
+    # When /tmp cannot clone, an execve in a fork child resets its memory by
+    # memset or a region copy, whose time grows with what the parent wrote, so a
+    # latency limit set for the clone path says nothing there.
+    if [ "$runner" = "run_elfuse" ] &&
+        ! bash "$REPO_ROOT/tests/tmp-on-apfs.sh"; then
+        test_report skip "test-exec-wait-latency" " (/tmp is not on APFS)"
+        skip=$((skip + 1))
+    else
+        test_latency "$runner" "test-exec-wait-latency" \
+            "$bindir/test-exec-wait-latency"
+    fi
     test_rc "$runner" "test-process-lifecycle" 0 \
         "$bindir/test-process-lifecycle"
     test_check "$runner" "test-cloexec" "PASS" "$bindir/test-cloexec"

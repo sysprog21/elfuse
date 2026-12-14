@@ -1809,12 +1809,13 @@ static unsigned int exec_reset_for_new_image(guest_t *g, bool target_is_rosetta)
         proc_set_rosetta_active(true);
     }
 
-    /* Before the memset, not after: guest_reset writes through each region's
-     * host VA, which for an overlaid region is the backing file's page cache.
-     * Dropping the overlays first sends those zeroes to the slab instead, and
-     * leaves the new image with anonymous backing at that VA rather than a host
-     * file. Fatal on failure for the same reason the whole region past the
-     * point of no return is: the alternative is zeroing a user's file.
+    /* Before the reset, not after: guest_reset either writes zeroes through
+     * each region's host VA, which for an overlaid region is the backing file's
+     * page cache, or punches the slab file, which an overlaid VA does not show.
+     * Dropping the overlays first makes both reach the slab, and leaves the new
+     * image with plain slab backing at that VA rather than a host file. Fatal
+     * on failure for the same reason the whole region past the point of no
+     * return is: the alternative is zeroing a user's file.
      */
     int overlay_err = mmap_exec_drop_overlays(g);
     if (overlay_err < 0) {

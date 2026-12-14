@@ -31,6 +31,7 @@
  */
 
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdatomic.h>
@@ -169,6 +170,11 @@ static pthread_mutex_t pt_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* Track whether the 80% warning has been emitted (avoid log spam) */
 static _Atomic bool pt_pool_warned = false;
+
+/* Whether a failed slab punch has warned in this process. Relaxed: it orders
+ * nothing, it only keeps the warning to one line.
+ */
+static _Atomic bool slab_punch_warned = false;
 
 static size_t guest_host_page_size_cached(void)
 {
@@ -700,10 +706,12 @@ int guest_init_from_shm(guest_t *g,
         return -1;
     }
 
-    if (retain_shared)
+    if (retain_shared) {
         g->shm_fd = shm_fd; /* Child owns the clone; guest_destroy closes it */
-    else
+        g->slab_inherited = true;
+    } else {
         close(shm_fd); /* MAP_PRIVATE mapping keeps the pages alive */
+    }
 
     /* Create HVF VM with the same IPA width as the parent */
     hv_return_t ret = HV_ERROR;
@@ -1816,6 +1824,87 @@ int guest_read_str_small(const guest_t *g, uint64_t gva, char *dst, size_t max)
 
 /* guest_reset. */
 
+/* ELFUSE_SLAB_PUNCH_FAULT=enotty|eopnotsupp|einval, a test-only knob read
+ * once, fails every F_PUNCHHOLE in slab_zero with that errno, so both fallbacks
+ * below run on APFS.
+ *
+ * Returns the errno, or 0 when unset. The test-slab-punch-fault lane drives it.
+ */
+static int slab_punch_fault(void)
+{
+    static _Atomic int cached = -1; /* -1 = unread */
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v < 0) {
+        const char *fault = getenv("ELFUSE_SLAB_PUNCH_FAULT");
+        v = !fault                         ? 0
+            : !strcmp(fault, "enotty")     ? ENOTTY
+            : !strcmp(fault, "eopnotsupp") ? EOPNOTSUPP
+            : !strcmp(fault, "einval")     ? EINVAL
+                                           : 0;
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
+    }
+    return v;
+}
+
+/* Zero [gpa, gpa + len) of the primary slab.
+ *
+ * An inherited slab is a clone file with none of its pages cached, so memset
+ * would read each one in before rewriting it. Pages this process wrote are the
+ * opposite case, cheap to memset and slow to punch, but a fork child's own
+ * pages are not told apart from the inherited ones.
+ *
+ * A hole in shm_fd reads as zeros through the host VA and stage 2 alike, since
+ * both map the file's pages, and a gpa is its file offset. The hole is rounded
+ * in to whole host pages, so it never cuts a page the mapping holds, and memset
+ * covers the bytes outside it. A host page is also whole blocks at the default
+ * APFS block size of 4 KiB, which F_PUNCHHOLE needs.
+ *
+ * Returns the number of bytes punched.
+ */
+static uint64_t slab_zero(guest_t *g, uint64_t gpa, uint64_t len)
+{
+    uint8_t *host = (uint8_t *) g->host_base + gpa;
+    uint64_t host_page = guest_host_page_size_cached();
+    uint64_t lo = ALIGN_UP(gpa, host_page);
+    uint64_t hi = ALIGN_DOWN(gpa + len, host_page);
+
+    if (g->slab_inherited && !g->slab_no_punch && hi > lo) {
+        struct fpunchhole hole = {
+            .fp_offset = (off_t) lo,
+            .fp_length = (off_t) (hi - lo),
+        };
+        int fault = slab_punch_fault();
+        if (!fault && fcntl(g->shm_fd, F_PUNCHHOLE, &hole) == 0) {
+            memset(host, 0, lo - gpa);
+            memset((uint8_t *) g->host_base + hi, 0, gpa + len - hi);
+            return hi - lo;
+        }
+
+        /* Only ENOTTY, ENOTSUP and EOPNOTSUPP (a separate value on macOS) mean
+         * the file system cannot punch at all (HFS+ and FAT answer ENOTTY), so
+         * only they stop later punches, and they would print this in every
+         * process on the guest's stderr. Any other error, such as EINVAL for a
+         * range that is not whole blocks, costs this one range a memset and
+         * warns once per process.
+         */
+        int err = fault ? fault : errno;
+        bool cannot_punch =
+            err == ENOTTY || err == ENOTSUP || err == EOPNOTSUPP;
+        bool warn =
+            !cannot_punch && !atomic_exchange_explicit(&slab_punch_warned, true,
+                                                       memory_order_relaxed);
+        log_impl(warn ? LOG_WARN : LOG_DEBUG, __FILE__, __LINE__,
+                 "guest_reset: pid %d F_PUNCHHOLE of 0x%llx bytes at 0x%llx "
+                 "failed (%s); zeroing in place",
+                 (int) getpid(), (unsigned long long) (hi - lo),
+                 (unsigned long long) lo, strerror(err));
+        if (cannot_punch)
+            g->slab_no_punch = true;
+    }
+    memset(host, 0, len);
+    return 0;
+}
+
 void guest_reset(guest_t *g)
 {
     /* Zero only actually-used memory regions. With a potentially 1TiB address
@@ -1835,6 +1924,7 @@ void guest_reset(guest_t *g)
      * alone would silently skip high-VA backing and leak bytes across a
      * rosetta-to-rosetta execve.
      */
+    uint64_t tracked = 0;
     for (int i = 0; i < g->nregions; i++) {
         guest_region_t *r = &g->regions[i];
         if (!r->touched || r->end <= r->start)
@@ -1843,19 +1933,33 @@ void guest_reset(guest_t *g)
         uint64_t gpa = r->gpa_base;
         if (gpa > g->guest_size || len > g->guest_size - gpa)
             continue; /* backing lies outside the primary slab */
-        memset((uint8_t *) g->host_base + gpa, 0, len);
+        tracked += slab_zero(g, gpa, len);
     }
+    uint64_t punched = tracked;
 
     /* Zero page table pool (not tracked in region array) */
     if (g->pt_pool_next > g->pt_pool_base)
-        memset((uint8_t *) g->host_base + g->pt_pool_base, 0,
-               g->pt_pool_next - g->pt_pool_base);
+        punched +=
+            slab_zero(g, g->pt_pool_base, g->pt_pool_next - g->pt_pool_base);
 
     /* Zero shim code + data (not tracked in region array by guest_reset
      * callers; shim regions are added AFTER reset by the exec path)
      */
-    memset((uint8_t *) g->host_base + g->shim_base, 0,
-           g->shim_data_base + BLOCK_2MIB - g->shim_base);
+    punched += slab_zero(g, g->shim_base,
+                         g->shim_data_base + BLOCK_2MIB - g->shim_base);
+    g->slab_inherited = false; /* what lands next is the new image's own */
+
+    /* A memset leaves the same zeroes, so only this line shows that a lane
+     * reached the punch. The tracked regions get their own count, since the
+     * page-table pool and the shim are punched in the same reset; the host pid
+     * tells the processes of a lane apart.
+     */
+    if (punched)
+        log_debug(
+            "guest_reset: pid %d punched 0x%llx bytes of the slab, 0x%llx in "
+            "tracked regions",
+            (int) getpid(), (unsigned long long) punched,
+            (unsigned long long) tracked);
 
     /* Release overflow segments. The page tables that referenced them are about
      * to be rebuilt by the exec path, so the GPA space is no longer needed. New

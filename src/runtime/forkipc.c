@@ -1746,6 +1746,25 @@ static int fork_sync_overlays_to_shm(const guest_t *g)
     return 0;
 }
 
+/* ELFUSE_FORK_CLONE_FAULT=nested, a test-only knob, fails the clone in a fork
+ * child that has not called execve yet. Such a native process sends its live fd
+ * (a Rosetta one falls back to region copy) and then has tracked memory that
+ * guest_reset would punch. Failing every clone does not give that state,
+ * because a fork child then has no slab file at all.
+ * tests/test-fork-live-fd-exec drives it.
+ */
+static bool fork_clone_fault_nested(const guest_t *g)
+{
+    static _Atomic int cached = -1; /* -1 = unread */
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v < 0) {
+        const char *fault = getenv("ELFUSE_FORK_CLONE_FAULT");
+        v = fault && strcmp(fault, "nested") == 0;
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
+    }
+    return v && g->slab_inherited;
+}
+
 /* Decide how the child gets guest memory when the guest is shm-backed: sync
  * overlay bytes into the shm file, then take an APFS clone snapshot of it.
  * *use_shm is cleared when Rosetta cannot be given a clone, so the region-copy
@@ -1763,10 +1782,10 @@ static int fork_sync_overlays_to_shm(const guest_t *g)
  *   1. fclonefileat of g->shm_fd to an independent APFS clone. The clone
  *      shares blocks with the parent until either side writes, so the parent's
  *      later writes never reach the child's backing.
- *   2. The live g->shm_fd. Any page the child has not yet COW'd reads the
- *      parent's current bytes, which is benign for typical guest state but
- *      corrupts Rosetta's translator-internal structures (TLS slabs, code
- *      caches, indirect-call tables) on mid-update reads. Issue #45.
+ *   2. The live g->shm_fd. The parent keeps writing to this file, but macOS
+ *      keeps the bytes the child's mapping started with, also in pages the
+ *      child has not touched. Not used for Rosetta, whose forks failed on this
+ *      path for a cause that is not known.
  *
  * Rosetta therefore requires path 1 and falls back to region copy if
  * fclonefileat fails; native guests accept path 2 so a non-APFS /tmp does not
@@ -1794,13 +1813,21 @@ static int fork_prepare_shm_snapshot(const guest_t *g,
         return -1;
 
     /* Attempt the APFS clone snapshot for every guest, not just Rosetta: the
-     * clone gives POSIX-style isolation at O(metadata) cost and avoids
-     * torn-snapshot reads in guests that snapshot their own state across fork
-     * (Redis BGSAVE, checkpointing runtimes). On failure the fallback differs:
-     * Rosetta drops use_shm so the region-copy path runs; native guests keep
-     * use_shm and send the live g->shm_fd.
+     * clone isolates the child at O(metadata) cost, and the child can clone it
+     * again for its own forks. On failure the fallback differs: Rosetta drops
+     * use_shm so the region-copy path runs; native guests keep use_shm and send
+     * the live g->shm_fd.
      */
-    *snapshot_shm_fd = fork_snapshot_shm_via_clonefile(g->shm_fd);
+    if (fork_clone_fault_nested(g)) {
+        /* The test's lane looks for this line: the one below is also what a
+         * first fork logs when /tmp cannot clone.
+         */
+        log_debug("clone: failing a nested clone for a test");
+        errno = ENOTSUP;
+        *snapshot_shm_fd = -1;
+    } else {
+        *snapshot_shm_fd = fork_snapshot_shm_via_clonefile(g->shm_fd);
+    }
     if (*snapshot_shm_fd < 0) {
         if (g->is_rosetta) {
             log_warn(
@@ -2225,6 +2252,17 @@ int64_t sys_clone(hv_vcpu_t vcpu,
         if (fork_ipc_send_fds(ipc_sock, &fd_to_send, 1) < 0) {
             log_error("clone: failed to send shm fd");
             goto fail_snapshot;
+        }
+
+        /* The child maps the live file MAP_PRIVATE. macOS keeps the bytes such
+         * a mapping started with when this process writes to the file, so
+         * memset is safe in guest_reset. A hole is not: it zeroes the pages the
+         * mapping has not copied.
+         */
+        if (fd_to_send == g->shm_fd) {
+            g->slab_no_punch = true;
+            log_debug("clone: pid %d sends its live slab fd, punching off",
+                      (int) getpid());
         }
     }
 

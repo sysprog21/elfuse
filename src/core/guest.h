@@ -274,6 +274,10 @@ typedef struct {
                         * later PROT_WRITE request against it with EACCES,
                         * matching a real kernel's VMA max_prot tracking.
                         */
+    bool touched;      /* Has been accessible, so its memory may hold bytes even
+                        * while prot is PROT_NONE. A reservation that never was can
+                        * be skipped when its memory is discarded.
+                        */
     bool inherited_at_fork; /* Region existed at the most recent fork
                              * snapshot. Used by synthetic smaps to report
                              * only VMAs that can participate in that fork's

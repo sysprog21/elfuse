@@ -114,6 +114,7 @@ typedef struct {
     uint64_t overlay_start;
     uint64_t overlay_end;
     bool backing_ro;
+    bool touched;
     bool inherited_at_fork;
     char name[sizeof(((guest_region_t *) 0)->name)];
     uint64_t shm_attach;
@@ -286,6 +287,29 @@ static void mark_overlay_metadata_range(guest_t *g,
     }
 }
 
+/* Zero what the guest could have written in [start, end) before its regions are
+ * dropped. The caller has removed the overlays there and invalidated the page
+ * table entries.
+ *
+ * The memset dirties every host page of a touched region, including pages the
+ * guest never wrote. Dropping a large, mostly unused mapping, as a runtime does
+ * to decommit its heap, can therefore raise host memory use where Linux frees
+ * the pages.
+ */
+static void zero_touched_regions(guest_t *g, uint64_t start, uint64_t end)
+{
+    for (int i = guest_region_first_end_above(g, start); i < g->nregions; i++) {
+        const guest_region_t *r = &g->regions[i];
+        if (r->start >= end)
+            break;
+        if (!r->touched)
+            continue;
+        uint64_t zstart = r->start > start ? r->start : start;
+        uint64_t zend = r->end < end ? r->end : end;
+        memset((uint8_t *) g->host_base + zstart, 0, zend - zstart);
+    }
+}
+
 /* Mark every region overlapping [start, end) as backed by a fd that lost write
  * access, so sys_mprotect rejects a later PROT_WRITE upgrade. mremap can split
  * an inherited VMA at the fork boundary, so callers must not require one exact
@@ -331,6 +355,7 @@ typedef struct {
     /* Snapshot-style MAP_SHARED source that may contain guest writes. */
     bool shared_non_overlay;
     bool overlay_active;
+    bool touched;
     uint64_t overlay_start;
     uint64_t overlay_end;
 } mremap_source_segment_t;
@@ -459,6 +484,7 @@ static int find_mremap_source(const guest_t *g,
             r->shared && (r->prot & LINUX_PROT_WRITE) && r->backing_fd >= 0 &&
             !region_has_live_overlay(r);
         segment->overlay_active = region_has_live_overlay(r);
+        segment->touched = r->touched;
         segment->overlay_start = r->overlay_start;
         segment->overlay_end = r->overlay_end;
 
@@ -712,6 +738,23 @@ static void undo_region_splits(guest_t *g, const region_split_undo_t undo[2])
 {
     undo_region_split(g, &undo[1]);
     undo_region_split(g, &undo[0]);
+}
+
+/* Mark [start, end), PROT_NONE memory just re-added to the table, as touched.
+ * Only this range is marked, because the reservation around it can be far
+ * larger than what was ever opened. When a split fails, the whole region is
+ * marked: no old bytes survive, but discarding the region then writes all of
+ * it, so a 64 GiB reservation takes 64 GiB of host memory.
+ */
+static void mark_region_touched(guest_t *g, uint64_t start, uint64_t end)
+{
+    region_split_undo_t undo[2];
+    (void) split_regions_at_bounds(g, start, end, undo);
+    for (int i = guest_region_first_end_above(g, start); i < g->nregions; i++) {
+        if (g->regions[i].start >= end)
+            break;
+        g->regions[i].touched = true;
+    }
 }
 
 static uint64_t find_free_gap_inner(const guest_t *g,
@@ -1917,6 +1960,7 @@ static int capture_region_snapshots(guest_t *g,
         snap->gpa_base = r->gpa_base;
         snap->vma_id = r->vma_id;
         snap->prot = r->prot;
+        snap->touched = r->touched;
         snap->flags = r->flags;
         snap->offset = r->offset;
         snap->backing_fd = -1;
@@ -2062,6 +2106,8 @@ static int restore_region_snapshots(guest_t *g, region_snapshot_t *snaps, int n)
         snap->backing_fd = -1;
         if (snap->backing_ro)
             mark_region_backing_ro(g, snap->start, snap->end);
+        if (snap->touched && snap->prot == LINUX_PROT_NONE)
+            mark_region_touched(g, snap->start, snap->end);
     }
 
     for (int i = 0; i < n; i++) {
@@ -2975,6 +3021,65 @@ static uint64_t brk_grow_limit(const guest_t *g, uint64_t from, int *adjoining)
     return limit;
 }
 
+/* Whether a live file overlay covers any of [start, end). */
+static bool range_has_live_overlay(const guest_t *g,
+                                   uint64_t start,
+                                   uint64_t end)
+{
+    for (int i = guest_region_first_end_above(g, start);
+         i < g->nregions && g->regions[i].start < end; i++) {
+        const guest_region_t *r = &g->regions[i];
+        if (region_has_live_overlay(r) && r->overlay_start < end &&
+            r->overlay_end > start)
+            return true;
+    }
+    return false;
+}
+
+/* Unmap and zero the heap pages a shrinking break releases, from @start, the
+ * first whole page above the new break, to the end of the page @old_brk is in.
+ * The page the new break is in stays, as on Linux. Without the unmapping the
+ * guest could write there again with no region left to say so, and without the
+ * zeroing a later PROT_NONE mapping shows the old bytes once it is opened.
+ *
+ * A file mapped into a heap hole can be in the range, so its overlay has to go
+ * before the zeroing. An overlay covers whole host pages. One that also holds
+ * guest pages outside the range stays, and so do the released bytes in it,
+ * because they are the file's.
+ *
+ * Returns 0 or a negative errno. A failure can leave entries cleared, so it
+ * marks the region table stale. Caller holds mmap_lock and removes the regions.
+ */
+static int brk_discard(guest_t *g, uint64_t start, uint64_t old_brk)
+{
+    size_t hps = host_page_size_cached();
+    uint64_t end = PAGE_ALIGN_UP(old_brk), lo = start, hi = end;
+
+    if (guest_invalidate_ptes(g, start, end) < 0) {
+        g->regions_tracker_stale = true;
+        return -LINUX_ENOMEM;
+    }
+
+    if (range_has_live_overlay(g, ALIGN_DOWN(start, hps), start))
+        lo = ALIGN_UP(start, hps);
+    if (range_has_live_overlay(g, end, ALIGN_UP(end, hps)))
+        hi = ALIGN_DOWN(end, hps);
+    if (lo >= hi)
+        return 0;
+
+    int err = cleanup_overlays_in_range(g, lo, hi);
+    if (err < 0) {
+        g->regions_tracker_stale = true;
+        return err;
+    }
+    zero_touched_regions(g, lo, hi);
+
+    /* The heap record ends at the break, not at the end of its page. */
+    if (old_brk < hi && !guest_region_find(g, old_brk))
+        memset((uint8_t *) g->host_base + old_brk, 0, hi - old_brk);
+    return 0;
+}
+
 int64_t sys_brk(guest_t *g, uint64_t addr)
 {
     /* brk addresses as seen by the guest are IPA-based */
@@ -3049,6 +3154,12 @@ int64_t sys_brk(guest_t *g, uint64_t addr)
     if (new_off < old_brk &&
         guest_region_remove_prepare(g, new_off, old_brk, &shrink_remove_fd) < 0)
         return (int64_t) ipa_brk;
+
+    if (new_pg < old_pg && brk_discard(g, new_pg, old_brk) < 0) {
+        if (shrink_remove_fd >= 0)
+            close(shrink_remove_fd);
+        return (int64_t) ipa_brk;
+    }
 
     /* Materialize any newly exposed heap pages. This must handle both:
      * 1. growth into brand-new 2 MiB blocks, and
@@ -3560,9 +3671,12 @@ static void mmap_mark_shared_file_region(guest_t *g,
  * mmap_fixed_prepare: drop the overlays and region records it replaces, bring
  * the page tables and permissions in line, and fill the memory (zero for
  * anonymous, a live overlay for aligned MAP_SHARED files, a pread snapshot
- * otherwise). A PROT_NONE mapping only invalidates the old entries. Records an
- * installed overlay in @overlay. Every failure undoes what it had changed and
- * releases @fresh, so the caller returns the errno as is.
+ * otherwise). A PROT_NONE mapping invalidates the old entries and zeroes what
+ * the guest could have written there. Records an installed overlay in @overlay.
+ * Every failure undoes what it had changed and releases @fresh, so the caller
+ * returns the errno as is. One exception: when the page table pool runs out
+ * partway through that invalidation, the entries already cleared stay cleared,
+ * as in munmap_guest_range.
  */
 static int64_t mmap_fixed_commit(guest_t *g,
                                  mmap_fresh_t *fresh,
@@ -3654,11 +3768,6 @@ static int64_t mmap_fixed_commit(guest_t *g,
         if (cleanup_err < 0)
             return mmap_fixed_undo_overlays(g, fresh, cleanup_err);
 
-        /* Remove any existing region coverage in the fixed range. */
-        guest_region_remove_reserved(g, result_off, result_off + length,
-                                     fresh->replaced_remove_fd);
-        fresh->replaced_remove_fd = -1;
-
         /* PROT_NONE with MAP_FIXED: invalidate existing page table entries so
          * the region becomes truly inaccessible. Without this, stale PTEs from
          * initial page table setup (e.g., ELF segment pre-mapping) remain
@@ -3666,7 +3775,21 @@ static int64_t mmap_fixed_commit(guest_t *g,
          * real Linux kernel's mmap(MAP_FIXED, PROT_NONE) removes existing VMAs
          * and their page table entries, making the range fault on access.
          */
-        guest_invalidate_ptes(g, result_off, result_off + length);
+        if (guest_invalidate_ptes(g, result_off, result_off + length) < 0) {
+            /* The region table still has the old protections for entries that
+             * are already cleared, so mprotect must not trust it.
+             */
+            g->regions_tracker_stale = true;
+            return mmap_fixed_undo_overlays(g, fresh, -LINUX_ENOMEM);
+        }
+
+        /* mprotect opens the new mapping later without zeroing it. */
+        zero_touched_regions(g, result_off, result_off + length);
+
+        /* Remove any existing region coverage in the fixed range. */
+        guest_region_remove_reserved(g, result_off, result_off + length,
+                                     fresh->replaced_remove_fd);
+        fresh->replaced_remove_fd = -1;
     }
     return 0;
 }
@@ -4322,6 +4445,11 @@ static int64_t mremap_extend_in_place(guest_t *g,
     mark_mremap_source_overlay_metadata(g, source);
     if (old_backing_ro)
         mark_region_backing_ro(g, old_off, old_off + new_size);
+    for (int i = 0; i < source->nsegments; i++) {
+        const mremap_source_segment_t *segment = &source->segments[i];
+        if (segment->touched && track.prot == LINUX_PROT_NONE)
+            mark_region_touched(g, segment->start, segment->end);
+    }
 
     /* Update high-water marks */
     uint64_t hwm = old_off + new_size;
@@ -5194,19 +5322,7 @@ static int munmap_guest_range(guest_t *g, uint64_t unmap_off, uint64_t end)
             close(remove_fd);
         return -LINUX_ENOMEM;
     }
-    for (int i = guest_region_first_end_above(g, unmap_off); i < g->nregions;
-         i++) {
-        guest_region_t *r = &g->regions[i];
-        if (r->start >= end)
-            break;
-        if (r->end <= unmap_off)
-            continue;
-        if (r->prot == LINUX_PROT_NONE)
-            continue;
-        uint64_t zstart = (r->start > unmap_off) ? r->start : unmap_off;
-        uint64_t zend = (r->end < end) ? r->end : end;
-        memset((uint8_t *) g->host_base + zstart, 0, zend - zstart);
-    }
+    zero_touched_regions(g, unmap_off, end);
     guest_region_remove_reserved(g, unmap_off, end, remove_fd);
     if (unmap_off < g->mmap_rw_gap_hint)
         g->mmap_rw_gap_hint = unmap_off;

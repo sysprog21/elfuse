@@ -1797,13 +1797,14 @@ void guest_reset(guest_t *g)
 {
     /* Zero only actually-used memory regions. With a potentially 1TiB address
      * space, memset of the entire range would fault in all demand-paged memory
-     * for no benefit. PROT_NONE regions (e.g., a managed runtime's heap
-     * reservation) were never written to, so they're already in the MAP_ANON
-     * zero-fill-on-demand state.
+     * for no benefit. A region that was never accessible (e.g., a managed
+     * runtime's heap reservation) was never written to, so it still reads as
+     * zeros.
      */
 
     /* Zero tracked regions (ELF segments, heap, stack, mmap allocations). Skip
-     * PROT_NONE regions because they were never touched.
+     * regions that were never accessible; one that mprotect made PROT_NONE
+     * still holds what was written before.
      *
      * Scrub by backing GPA, not by VA: identity-mapped regions have gpa_base ==
      * start, but high-VA regions (rosetta) carry their VA in start/end and the
@@ -1813,7 +1814,7 @@ void guest_reset(guest_t *g)
      */
     for (int i = 0; i < g->nregions; i++) {
         guest_region_t *r = &g->regions[i];
-        if (r->prot == 0 /* PROT_NONE */ || r->end <= r->start)
+        if (!r->touched || r->end <= r->start)
             continue;
         uint64_t len = r->end - r->start;
         uint64_t gpa = r->gpa_base;
@@ -2012,9 +2013,14 @@ static bool regions_mergeable_layout(const guest_region_t *a,
     return a->offset + (a->end - a->start) == b->offset;
 }
 
+/* touched is compared here and not in the layout check: an opened and an
+ * unopened reservation side by side are still one VMA to mremap, so the new one
+ * adopts its neighbor's vma_id, and the two merge once both have been opened.
+ */
 static bool regions_mergeable(const guest_region_t *a, const guest_region_t *b)
 {
-    return a->vma_id == b->vma_id && regions_mergeable_layout(a, b);
+    return a->vma_id == b->vma_id && a->touched == b->touched &&
+           regions_mergeable_layout(a, b);
 }
 
 /* First region whose start is >= start. regions[] is sorted by start. */
@@ -2257,6 +2263,7 @@ int guest_region_add_attach_gpa(guest_t *g,
     r->gpa_base = gpa_base;
     r->vma_id = vma_id;
     r->prot = prot;
+    r->touched = prot != LINUX_PROT_NONE;
     r->flags = flags;
     r->offset = offset;
     r->backing_fd = owned_backing_fd;
@@ -2539,13 +2546,17 @@ void guest_region_set_prot(guest_t *g, uint64_t start, uint64_t end, int prot)
                  * stale so the mprotect fast path falls back to unconditional
                  * PTE work and cannot be fooled by a tracker that lags actual
                  * PTE state. It stays set for the life of this image, not the
-                 * process; see the munmap-split site above.
+                 * process; see the munmap-split site above. The whole region
+                 * counts as touched, since part of it is now accessible.
+                 * Discarding it then writes all of it, so a 64 GiB reservation
+                 * takes 64 GiB of host memory.
                  */
                 log_error(
                     "guest: region table full, "
                     "mprotect split skipped at 0x%llx",
                     (unsigned long long) start);
                 g->regions_tracker_stale = true;
+                r->touched |= prot != LINUX_PROT_NONE;
                 continue;
             }
             memmove(&g->regions[i + 1], &g->regions[i],
@@ -2588,6 +2599,7 @@ void guest_region_set_prot(guest_t *g, uint64_t start, uint64_t end, int prot)
                     (unsigned long long) r->end, prot);
                 g->regions_tracker_stale = true;
                 r->prot = prot;
+                r->touched |= prot != LINUX_PROT_NONE;
                 if (first_modified < 0)
                     first_modified = i;
                 last_modified = i;
@@ -2599,6 +2611,7 @@ void guest_region_set_prot(guest_t *g, uint64_t start, uint64_t end, int prot)
             /* Left half: [r->start, end) with new prot */
             g->regions[i].end = end;
             g->regions[i].prot = prot;
+            g->regions[i].touched |= prot != LINUX_PROT_NONE;
             guest_region_clip_overlay(&g->regions[i]);
             /* Right half: [end, old_end) keeps original prot */
             g->regions[i + 1].offset += (end - g->regions[i + 1].start);
@@ -2622,6 +2635,7 @@ void guest_region_set_prot(guest_t *g, uint64_t start, uint64_t end, int prot)
 
         /* Region lies fully inside [start, end), so only prot changes. */
         r->prot = prot;
+        r->touched |= prot != LINUX_PROT_NONE;
         if (first_modified < 0)
             first_modified = i;
         last_modified = i;

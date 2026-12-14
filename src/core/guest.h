@@ -1291,9 +1291,11 @@ int guest_invalidate_ptes(guest_t *g, uint64_t start, uint64_t end);
 int guest_update_perms(guest_t *g, uint64_t start, uint64_t end, int perms);
 
 /* Reset guest memory for execve. Zeros the ELF, brk, stack and mmap regions,
- * the page table pool and the shim, with holes in shm_fd when the slab is an
- * inherited clone, and resets brk and mmap allocation state. Preserves the
- * host_base mapping and VM/vCPU handles.
+ * the page table pool, the shim and the Rosetta kbuf, and resets brk and mmap
+ * allocation state. The kbuf, and everything else when the slab is an inherited
+ * clone, is zeroed with holes when shm_fd is open and slab_no_punch is clear;
+ * all other cases use memset. Preserves the host_base mapping and VM/vCPU
+ * handles.
  */
 void guest_reset(guest_t *g);
 

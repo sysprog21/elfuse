@@ -1789,21 +1789,20 @@ static unsigned int exec_reset_for_new_image(guest_t *g, bool target_is_rosetta)
      */
     fork_notify_vfork_exec();
 
-    /* Only clear rosetta state when leaving rosetta. For rosetta-to-rosetta
-     * exec the placement (rosetta_guest_base, rosetta_va_base, kbuf_gpa, ttbr1)
-     * must survive guest_reset so guest_bootstrap_rosetta_post_reset hits
-     * rosetta_prepare's re-entry branch and reuses the existing GPA instead of
-     * picking a fresh one. Keep proc_rosetta_active in sync so /proc/self/exe
-     * readlink reports the right path.
+    /* For rosetta-to-rosetta exec the placement (rosetta_guest_base,
+     * rosetta_va_base, kbuf_gpa, ttbr1) must survive guest_reset so
+     * guest_bootstrap_rosetta_post_reset hits rosetta_prepare's re-entry branch
+     * and reuses the existing GPA instead of picking a fresh one. Leaving
+     * rosetta clears that state after the reset (guest_clear_rosetta_state
+     * below). Keep proc_rosetta_active in sync so /proc/self/exe readlink
+     * reports the right path.
      */
     if (g->is_rosetta && !target_is_rosetta) {
         rosettad_clear_binary_path();
-        guest_clear_rosetta_state(g);
         proc_set_rosetta_active(false);
     } else if (!g->is_rosetta && target_is_rosetta) {
-        /* aarch64 -> rosetta: enter rosetta mode fresh. guest_clear was already
-         * a no-op in this branch since the parent had no rosetta state to
-         * clear.
+        /* aarch64 -> rosetta: enter rosetta mode fresh, with no rosetta state
+         * to keep or clear.
          */
         g->is_rosetta = true;
         proc_set_rosetta_active(true);
@@ -1827,6 +1826,10 @@ static unsigned int exec_reset_for_new_image(guest_t *g, bool target_is_rosetta)
     }
 
     guest_reset(g);
+
+    /* After the reset, which finds the kbuf to zero through this state. */
+    if (g->is_rosetta && !target_is_rosetta)
+        guest_clear_rosetta_state(g);
 
     /* The replacement image must not inherit process-wide shutdown requests
      * from the old thread group.

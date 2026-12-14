@@ -1848,10 +1848,12 @@ static int slab_punch_fault(void)
 
 /* Zero [gpa, gpa + len) of the primary slab.
  *
- * An inherited slab is a clone file with none of its pages cached, so memset
- * would read each one in before rewriting it. Pages this process wrote are the
- * opposite case, cheap to memset and slow to punch, but a fork child's own
- * pages are not told apart from the inherited ones.
+ * @punch says that a hole is expected to be cheaper than memset. An inherited
+ * slab is a clone file with none of its pages cached, so memset would read each
+ * one in before rewriting it, and it would fault in every page of a range the
+ * guest barely used. Pages this process wrote are the opposite case, cheap to
+ * memset and slow to punch, but a fork child's own pages are not told apart
+ * from the inherited ones.
  *
  * A hole in shm_fd reads as zeros through the host VA and stage 2 alike, since
  * both map the file's pages, and a gpa is its file offset. The hole is rounded
@@ -1861,14 +1863,14 @@ static int slab_punch_fault(void)
  *
  * Returns the number of bytes punched.
  */
-static uint64_t slab_zero(guest_t *g, uint64_t gpa, uint64_t len)
+static uint64_t slab_zero(guest_t *g, uint64_t gpa, uint64_t len, bool punch)
 {
     uint8_t *host = (uint8_t *) g->host_base + gpa;
     uint64_t host_page = guest_host_page_size_cached();
     uint64_t lo = ALIGN_UP(gpa, host_page);
     uint64_t hi = ALIGN_DOWN(gpa + len, host_page);
 
-    if (g->slab_inherited && !g->slab_no_punch && hi > lo) {
+    if (punch && g->shm_fd >= 0 && !g->slab_no_punch && hi > lo) {
         struct fpunchhole hole = {
             .fp_offset = (off_t) lo,
             .fp_length = (off_t) (hi - lo),
@@ -1933,26 +1935,41 @@ void guest_reset(guest_t *g)
         uint64_t gpa = r->gpa_base;
         if (gpa > g->guest_size || len > g->guest_size - gpa)
             continue; /* backing lies outside the primary slab */
-        tracked += slab_zero(g, gpa, len);
+        tracked += slab_zero(g, gpa, len, g->slab_inherited);
     }
     uint64_t punched = tracked;
 
     /* Zero page table pool (not tracked in region array) */
     if (g->pt_pool_next > g->pt_pool_base)
         punched +=
-            slab_zero(g, g->pt_pool_base, g->pt_pool_next - g->pt_pool_base);
+            slab_zero(g, g->pt_pool_base, g->pt_pool_next - g->pt_pool_base,
+                      g->slab_inherited);
 
     /* Zero shim code + data (not tracked in region array by guest_reset
      * callers; shim regions are added AFTER reset by the exec path)
      */
     punched += slab_zero(g, g->shim_base,
-                         g->shim_data_base + BLOCK_2MIB - g->shim_base);
+                         g->shim_data_base + BLOCK_2MIB - g->shim_base,
+                         g->slab_inherited);
+
+    /* Zero the Rosetta kbuf (not tracked either). The next x86_64 image reuses
+     * it, and a native one can map the range. Rosetta touches little of it, so
+     * a hole is cheaper than memset, which faults the untouched pages in. A
+     * region-copy fork child punches it too, although its copy has just written
+     * all 256 MiB, which memset clears in about 1 ms and a hole in 32 to 39 ms
+     * on the host. The host does not track which pages Rosetta wrote, so the
+     * whole range is cleared. A fork child takes kbuf_gpa from the fork header,
+     * so the range is checked against the slab as the tracked regions are.
+     */
+    if (g->kbuf_base && g->kbuf_gpa <= g->guest_size &&
+        KBUF_SIZE <= g->guest_size - g->kbuf_gpa)
+        punched += slab_zero(g, g->kbuf_gpa, KBUF_SIZE, true);
     g->slab_inherited = false; /* what lands next is the new image's own */
 
     /* A memset leaves the same zeroes, so only this line shows that a lane
      * reached the punch. The tracked regions get their own count, since the
-     * page-table pool and the shim are punched in the same reset; the host pid
-     * tells the processes of a lane apart.
+     * page-table pool, the shim and the kbuf are punched in the same reset; the
+     * host pid tells the processes of a lane apart.
      */
     if (punched)
         log_debug(

@@ -14,7 +14,7 @@ ELFUSE_HOST_NOFILE_MIN ?= $(shell bash "$(CURDIR)/tests/test-config.sh" --host-n
         test-rosetta-cli test-rosetta-statics test-rosetta-failure-modes \
         test-rosetta-alpine test-rosetta-audit test-rosetta-jit \
         test-rosetta-glibc test-rosetta-madvise test-rosetta-msync \
-        test-rosetta-mremap test-rosetta-bss test-rosetta-all test-sharun bench-rosetta \
+        test-rosetta-mremap test-rosetta-bss test-rosetta-kbuf-exec test-rosetta-all test-sharun bench-rosetta \
         test-matrix test-matrix-elfuse-aarch64 test-matrix-qemu-aarch64 \
         test-full test-multi-vcpu test-rwx test-sysroot-rename \
         test-case-collision test-case-collision-fallback test-getdents64-overlong \
@@ -1344,12 +1344,38 @@ test-rosetta-mremap: $(ELFUSE_BIN)
 test-rosetta-bss: $(ELFUSE_BIN)
 	$(call RUN_OPTIONAL_SKIP77,python3 tests/test-rosetta-bss.py $(ELFUSE_BIN),test-rosetta-bss)
 
+## A native image that an x86_64 one execs reads zeros at the old kbuf
+# Rosetta leaves the kbuf empty, so ELFUSE_ROSETTA_KBUF_MARK fills its start for
+# the test to find when guest_reset does not clear it. The first run finds the
+# kbuf GPA, and the grep fails the lane when the second did not mark it there.
+MATRIX_ROSETTA_TRANSLATOR ?= /Library/Apple/usr/libexec/oah/RosettaLinux/rosetta
+ROSETTA_KBUF_EXEC_DEPS := $(ELFUSE_BIN)
+ifndef GUEST_TEST_BINARIES
+  ROSETTA_KBUF_EXEC_DEPS += $(TEST_DIR)/test-rosetta-kbuf-exec
+endif
+test-rosetta-kbuf-exec: $(ROSETTA_KBUF_EXEC_DEPS)
+	@bb="$(FIXTURES_DIR)/x86_64-musl/staticbin/bin/busybox"; \
+	if [ ! -x "$(MATRIX_ROSETTA_TRANSLATOR)" ] || [ ! -x "$$bb" ] || \
+	   [ ! -x "$(TEST_DIR)/test-rosetta-kbuf-exec" ]; then \
+		printf "$(YELLOW)SKIP$(RESET) %s\n" test-rosetta-kbuf-exec; exit 0; fi; \
+	$(SYSROOT_SCRATCH); \
+	export HOME="$$tmpdir"; \
+	gpa=$$($(ELFUSE_BIN) --verbose "$$bb" true 2>&1 | \
+		sed -n 's/.*kbuf_gpa=\(0x[0-9a-f]*\).*/\1/p' | head -n 1); \
+	[ -n "$$gpa" ] || { echo "no kbuf GPA in the trace"; exit 1; }; \
+	ELFUSE_ROSETTA_KBUF_MARK=1 $(ELFUSE_BIN) --verbose "$$bb" sh -c \
+		"exec $(abspath $(TEST_DIR))/test-rosetta-kbuf-exec $$gpa" \
+		2> "$$tmpdir/trace" || { \
+		rc=$$?; tail -n 40 "$$tmpdir/trace" >&2; exit $$rc; }; \
+	grep -q "marked the kbuf at $$gpa" "$$tmpdir/trace" || { \
+		echo "the kbuf at $$gpa was not marked"; exit 1; }
+
 ## Run every Rosetta-specific test target in sequence.
 test-rosetta-all: test-rosetta-cli test-rosetta-failure-modes \
                   test-rosetta-statics test-rosetta-alpine \
                   test-rosetta-audit test-rosetta-jit test-rosetta-glibc \
                   test-rosetta-madvise test-rosetta-msync test-rosetta-mremap \
-                  test-rosetta-bss
+                  test-rosetta-bss test-rosetta-kbuf-exec
 
 ## Wall-clock bench harness for x86_64-via-Rosetta workloads. Prints
 ## best-of-N samples plus the aarch64 reference where available. Set
@@ -2135,9 +2161,9 @@ test-fork-live-fd-exec: $(ELFUSE_BIN) $(TEST_DIR)/test-fork-live-fd-exec
 # lane checks the trace: at least two host processes, one for each of its execs
 # (posix_spawn, then fork and execve), punched at least the test's 128 MiB
 # mapping (MAP_MIB) in their tracked regions, none punched less, as when it
-# punched only the page-table pool and the shim or only a small region, and no
-# punch fell back to memset. A fork child inherits a slab only from a clone, so
-# this needs /tmp on APFS.
+# punched only untracked memory (the page-table pool, the shim, the Rosetta
+# kbuf) or only a small region, and no punch fell back to memset. A fork child
+# inherits a slab only from a clone, so this needs /tmp on APFS.
 test-exec-punch: $(ELFUSE_BIN) $(TEST_DIR)/test-exec-fresh-memory
 	@$(SYSROOT_SCRATCH); \
 	$(ELFUSE_BIN) --verbose $(TEST_DIR)/test-exec-fresh-memory \

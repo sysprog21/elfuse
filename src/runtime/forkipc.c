@@ -448,9 +448,10 @@ int fork_child_main(int ipc_fd,
     guest_t g;
 
     if (hdr.has_shm) {
-        /* CoW fork: receive shm fd via SCM_RIGHTS, then map MAP_PRIVATE. This
-         * gives the child an instant copy-on-write snapshot of the parent's
-         * entire guest memory, with no region enumeration or byte copying.
+        /* CoW fork: receive shm fd via SCM_RIGHTS, then map it, MAP_SHARED for
+         * a clone and MAP_PRIVATE for the parent's live fd. Either way the
+         * child gets the parent's entire guest memory with no region
+         * enumeration or byte copying.
          */
         int shm_fd = -1, shm_count = 0;
         if (fork_ipc_recv_fds(ipc_fd, &shm_fd, 1, &shm_count) < 0 ||
@@ -1843,12 +1844,12 @@ static bool fork_clone_fault_nested(const guest_t *g)
  * path runs instead; *snapshot_shm_fd receives the clone or stays -1 for the
  * live-fd fallback.
  *
- * With shm_fd >= 0 the child gets a snapshot of guest memory instead of the
- * per-region copy and maps it MAP_PRIVATE; later writes on either side are
- * private. The parent's own mapping cannot be flipped to MAP_PRIVATE: hv_vm_map
- * caches the host VA->PA mapping, and a MAP_FIXED remap invalidates it (the
- * parent then reads stale memory and writev returns EFAULT). So the parent
- * stays on MAP_SHARED and the snapshot is what isolates the child.
+ * With shm_fd >= 0 the child maps a file holding guest memory instead of
+ * receiving the per-region copy, and its writes never reach the parent. The
+ * parent's own mapping cannot be flipped to MAP_PRIVATE: hv_vm_map caches the
+ * host VA->PA mapping, and a MAP_FIXED remap invalidates it (the parent then
+ * reads stale memory and writev returns EFAULT). So the parent stays on
+ * MAP_SHARED and the snapshot is what isolates the child.
  *
  * Two snapshot sources, in preference order:
  *   1. fclonefileat of g->shm_fd to an independent APFS clone. The clone
@@ -1870,6 +1871,9 @@ static bool fork_clone_fault_nested(const guest_t *g)
  * tree, translator image, and kbuf bytes ride along as primary-buffer used
  * regions; the child restores TCR_EL1 / TTBR1_EL1 from ipc_registers_t and
  * recomputes kbuf_base from kbuf_gpa.
+ *
+ * The child maps a clone MAP_SHARED and keeps the fd, so it can clone again for
+ * its own forks; it maps the live fd MAP_PRIVATE and closes it.
  *
  * Returns 0, or -1 after logging a failed overlay sync.
  */
@@ -2455,8 +2459,7 @@ int64_t sys_clone(hv_vcpu_t vcpu,
     close(ipc_sock);
 
     /* After CoW fork, parent stays on MAP_SHARED because no remap was done. The
-     * shm fd is kept open so subsequent forks can also use CoW. The child has
-     * its own MAP_PRIVATE view of the same file.
+     * shm fd is kept open so subsequent forks can also use CoW.
      */
 
     if (is_vfork)

@@ -714,13 +714,30 @@ When `g->shm_fd >= 0` the guest memory is file-backed (`mkstemp` +
 the backing file and sends the snapshot fd over `SCM_RIGHTS`:
 
 - The snapshot decouples the parent and child: subsequent parent writes
-  cannot be observed by the child even before the child remaps. APFS
+  cannot be observed by the child even before the child maps it. APFS
   copy-on-write keeps the snapshot cheap.
 - Parent stays on `MAP_SHARED` and does NOT remap -- HVF caches the host
   VA->PA mapping from `hv_vm_map`, and a `MAP_FIXED` remap does not
   update Stage-2, so a remapping parent would observe stale pages.
-- Child maps the snapshot fd `MAP_PRIVATE`, producing an instant CoW
-  clone with zero data copy.
+- Child maps the snapshot fd `MAP_SHARED` with zero data copy, and keeps the
+  fd so that it can clone the file again for its own forks.
+- The child's first `execve` punches holes in that file instead of zeroing
+  it (`guest_reset()`), which avoids reading each inherited page in first.
+  Later resets, and those of a process that was not forked, use `memset`,
+  except for the Rosetta kbuf: it is mostly untouched, so every reset punches
+  it when the slab has a backing file and the process has not stopped punching.
+  A region-copy fork child punches it too, although its copy wrote all of it:
+  on the host, `memset` clears that in about 1 ms and a hole takes 32 to 39 ms.
+- A process stops punching for good when a punch fails with `ENOTTY`,
+  `ENOTSUP` or `EOPNOTSUPP`, as on a file system that cannot punch, or when it
+  has handed a fork child its live fd. That child maps the file `MAP_PRIVATE`,
+  and macOS keeps the mapping's bytes across a write to the file, so `memset`
+  is safe. A hole is not: it zeroes the pages the mapping has not copied (both
+  measured on APFS).
+- When `fclonefileat` fails, a native guest's child maps the parent's live
+  fd `MAP_PRIVATE` instead, and closes it. The child is isolated only from that
+  `mmap` on, so it sends one byte once the file is mapped, and the parent waits
+  for that byte before it sends the rest of the state or resumes the guest.
 - The IPC header sets `has_shm = 1` and `num_regions = 0`, skipping memory
   serialization entirely.
 - Child calls `guest_map_shm()` and `guest_create_shm_vm()` instead of
@@ -735,10 +752,9 @@ the backing file and sends the snapshot fd over `SCM_RIGHTS`:
 This path is roughly 50x faster than the legacy IPC copy path on large
 guest memories.
 
-The CoW path is disabled when hosting Rosetta because HVF caches the host
-VA->PA mapping from `hv_vm_map`, and Rosetta's translated code touches
-the parent's slab in ways the snapshot model cannot intercept. Rosetta
-forks fall back to the legacy IPC copy path.
+Rosetta guests use the snapshot too, but never the live fd: their forks
+failed on it, for a cause that is not known. When `fclonefileat` fails,
+Rosetta forks use the legacy IPC copy path.
 
 macOS rejects `MAP_PRIVATE` on `shm_open` fds (`EINVAL`), so the backing
 file is created via `mkstemp` + `unlink`.
@@ -2267,9 +2283,9 @@ Runtime integration:
   under `$HOME/.cache/elfuse-rosettad/`. First launch warms the cache;
   subsequent launches reuse translations.
 
-Fork interaction: the CoW shm fast path is disabled for Rosetta because
-HVF caches host VA-to-PA at `hv_vm_map` time. Rosetta forks use the
-legacy IPC copy path.
+Fork interaction: Rosetta forks use the APFS snapshot like native ones.
+When `fclonefileat` fails they use the legacy IPC copy path, never the
+parent's live fd (see "CoW Fork Path").
 
 Dynamic linking under Rosetta is supported. For x86_64 guests with a
 `PT_INTERP` header, elfuse does not load the ELF segments or the

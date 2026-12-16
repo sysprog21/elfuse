@@ -55,6 +55,7 @@ ELFUSE_HOST_NOFILE_MIN ?= $(shell bash "$(CURDIR)/tests/test-config.sh" --host-n
         test-exec-punch test-slab-punch-fault \
         test-fuse-open-lock \
         test-sigchld-late-drain \
+        test-sigchld-autoreap-exit \
         test-sigchld-exit-race test-sigchld-exit-fallback \
         test-dir-union-alias test-dir-primary-read-error \
         test-getdents64-small-buf \
@@ -316,6 +317,7 @@ $(call run-lane,test-exec-punch,execve in a fork child punches its inherited sla
 $(call run-lane,test-slab-punch-fault,a failed slab punch falls back to memset)
 $(call run-lane,test-fuse-open-lock,a FUSE open returns its slot and keeps the lock order)
 $(call run-lane,test-sigchld-late-drain,SIGCHLD decided at exit or kill survives a late drain)
+$(call run-lane,test-sigchld-autoreap-exit,an exiting parent that ignores SIGCHLD hands on no child it reaps)
 $(call run-lane,test-sigchld-exit-race,SIG_IGN or SIG_DFL during an exit drops its SIGCHLD)
 $(call run-lane,test-sigchld-exit-fallback,an exit without the registry decides its SIGCHLD)
 $(call run-lane,test-dir-union-alias,a dup shares one listing position and one union)
@@ -2284,12 +2286,21 @@ test-fuse-open-lock: $(ELFUSE_BIN) $(TEST_DIR)/test-fuse-open-lock
 ## A SIGCHLD decided at the child's exit or at a kill survives a late drain
 # ELFUSE_SIGNAL_DRAIN_DELAY_US keeps the record undrained until the test, 100
 # ms after the exit or the kill, installs its handler, or SIG_IGN or SIG_DFL,
-# or until its wait returns. Without the delay, a build that lacks the part a
-# case covers passes that case, except a build that never drops a pending
-# SIGCHLD.
+# or until its wait returns; in the ignored and orphan cases it keeps the record
+# of the child's SIGCHLD for a grandchild undrained until the child exits.
+# Without the delay, a build that lacks the part a case covers passes that case,
+# except a build that never drops a pending SIGCHLD.
 test-sigchld-late-drain: $(ELFUSE_BIN) $(TEST_DIR)/test-sigchld-after-wait
 	ELFUSE_SIGNAL_DRAIN_DELAY_US=250000 \
 		$(ELFUSE_BIN) $(TEST_DIR)/test-sigchld-after-wait late
+## An exiting parent that ignores SIGCHLD hands on no child it reaps, while the
+## auto-reap still waits for that child's host process
+# ELFUSE_TEARDOWN_DELAY_US keeps each host process 300 ms past its exit, so the
+# auto-reap that the parent's drain starts still waits for the child's host
+# process when the parent exits, 100 ms after the child's last write.
+test-sigchld-autoreap-exit: $(ELFUSE_BIN) $(TEST_DIR)/test-sigchld-after-wait
+	ELFUSE_TEARDOWN_DELAY_US=300000 \
+		$(ELFUSE_BIN) $(TEST_DIR)/test-sigchld-after-wait late ignored
 ## SIG_IGN or SIG_DFL during a child's exit drops the SIGCHLD of that exit
 # ELFUSE_SIGCHLD_DECIDE_DELAY_US holds the exiting child between reading the
 # parent's flag file and appending its record, so the test's action change,

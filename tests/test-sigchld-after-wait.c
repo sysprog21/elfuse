@@ -9,9 +9,11 @@
  * discarded one, and a kept one stays pending. lmbench's benchmp relies on this
  * between its two lat_fs phases.
  *
- * "late [case]" runs the cases that need ELFUSE_SIGNAL_DRAIN_DELAY_US on
- * elfuse, which keeps the child's record undrained when the parent acts, or
- * keeps a reparent handshake from being acknowledged.
+ * "late [case]" runs the cases that need a hold on elfuse:
+ * ELFUSE_SIGNAL_DRAIN_DELAY_US, which keeps the child's record undrained when
+ * the parent acts, or keeps a reparent handshake from being acknowledged.
+ * "ignored" also covers a different path under ELFUSE_TEARDOWN_DELAY_US.
+ * Without its hold a case passes and covers nothing.
  *
  * "exiting [case]" changes the action while a child is exiting with SIGCHLD
  * blocked; on elfuse it needs ELFUSE_SIGCHLD_DECIDE_DELAY_US, so the child has
@@ -957,6 +959,156 @@ static int wnohang_rounds(bool busy)
     return bad;
 }
 
+/* A child that ignores SIGCHLD forks a grandchild that exits at once, and exits
+ * 100 ms after the grandchild writes a byte just before its _exit, while the
+ * grandchild's record waits out the drain delay or, under a teardown hold, its
+ * auto-reap waits for the grandchild's host process. The byte keeps the
+ * grandchild's start-up out of the 100 ms; EOF would also wait out the hold.
+ * Linux reaps the grandchild at its exit (do_notify_parent, kernel/signal.c),
+ * so this subreaper must find no child to wait for. ROUNDS times.
+ *
+ * Returns the number of rounds in which a WNOHANG wait did not report ECHILD,
+ * or -1 on a setup failure.
+ */
+static int ignored_rounds(void)
+{
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1) != 0 ||
+        signal(SIGCHLD, SIG_DFL) == SIG_ERR)
+        return -1;
+    int bad = 0;
+    for (int round = 0; round < ROUNDS; round++) {
+        pid_t mid = fork();
+        if (mid == 0) {
+            int ready[2];
+            if (signal(SIGCHLD, SIG_IGN) == SIG_ERR || pipe(ready) != 0)
+                _exit(1);
+            pid_t grand = fork();
+            if (grand == 0) {
+                (void) !write(ready[1], "x", 1);
+                _exit(5);
+            }
+            close(ready[1]);
+            char c;
+            if (grand < 0 || read(ready[0], &c, 1) != 1)
+                _exit(1);
+            usleep(100 * 1000);
+            _exit(0);
+        }
+        int st;
+        if (mid < 0 || waitpid(mid, &st, 0) != mid || !WIFEXITED(st) ||
+            WEXITSTATUS(st) != 0)
+            return -1;
+        usleep(400 * 1000);
+        errno = 0;
+        if (waitpid(-1, &st, WNOHANG) != -1 || errno != ECHILD)
+            bad++;
+    }
+    if (prctl(PR_SET_CHILD_SUBREAPER, 0) != 0)
+        return -1;
+    return bad;
+}
+
+/* Polls this subreaper's children for 2 s.
+ *
+ * Returns true when it reaped exactly one child, which exited with @code, and
+ * then found no child left.
+ */
+static bool reaps_only(int code)
+{
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    pid_t r;
+    int st, wanted = 0, other = 0;
+    while ((r = waitpid(-1, &st, WNOHANG)) >= 0 && ms_since(&start) < 2000) {
+        if (r == 0) {
+            usleep(10 * 1000);
+            continue;
+        }
+        if (WIFEXITED(st) && WEXITSTATUS(st) == code)
+            wanted++;
+        else
+            other++;
+    }
+    return r < 0 && errno == ECHILD && wanted == 1 && !other;
+}
+
+/* Whether @si reports X, as a waitid with WNOWAIT gives it, exited with 5. */
+static bool reports_x(const siginfo_t *si, pid_t x)
+{
+    return si->si_pid == x && si->si_code == CLD_EXITED && si->si_status == 5;
+}
+
+/* A child that ignores SIGCHLD and is a subreaper forks a grandchild P that
+ * sets SIG_DFL, forks X, sees X exit with WNOWAIT twice, so X is still a
+ * zombie, and exits. P's exit hands the exited X to the child, and Linux reaps
+ * X then, because the child ignores SIGCHLD (reparent_leader, kernel/exit.c).
+ * The child exits 100 ms after P, while the drain delay keeps the record of X's
+ * SIGCHLD undrained, so this subreaper must find no child to wait for. With
+ * @keep_dfl the child keeps SIG_DFL instead and reaps P, so X stays a zombie,
+ * the child's exit hands X on, and this subreaper must reap X with status 5 and
+ * nothing else. ROUNDS times.
+ *
+ * Returns the number of rounds that went otherwise, or -1 on a setup failure.
+ */
+static int orphan_rounds(bool keep_dfl)
+{
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1) != 0 ||
+        signal(SIGCHLD, SIG_DFL) == SIG_ERR)
+        return -1;
+    int bad = 0;
+    for (int round = 0; round < ROUNDS; round++) {
+        pid_t mid = fork();
+        if (mid == 0) {
+            int ready[2];
+            char c;
+            if (prctl(PR_SET_CHILD_SUBREAPER, 1) != 0 ||
+                signal(SIGCHLD, keep_dfl ? SIG_DFL : SIG_IGN) == SIG_ERR ||
+                pipe(ready) != 0)
+                _exit(1);
+            pid_t p = fork();
+            if (p == 0) {
+                siginfo_t si;
+                if (signal(SIGCHLD, SIG_DFL) == SIG_ERR)
+                    _exit(1);
+                pid_t x = fork();
+                if (x == 0)
+                    _exit(5);
+                for (int w = 0; w < 2; w++) {
+                    memset(&si, 0, sizeof(si));
+                    if (x < 0 ||
+                        waitid(P_PID, x, &si, WEXITED | WNOWAIT) != 0 ||
+                        !reports_x(&si, x))
+                        _exit(1);
+                }
+                (void) !write(ready[1], "p", 1);
+                _exit(0);
+            }
+            close(ready[1]);
+            if (p < 0 || read(ready[0], &c, 1) != 1 ||
+                (keep_dfl && waitpid(p, NULL, 0) != p))
+                _exit(1);
+            usleep(100 * 1000);
+            _exit(0);
+        }
+        int st;
+        if (mid < 0 || waitpid(mid, &st, 0) != mid || !WIFEXITED(st) ||
+            WEXITSTATUS(st) != 0)
+            return -1;
+        usleep(400 * 1000);
+        if (keep_dfl) {
+            if (!reaps_only(5))
+                bad++;
+            continue;
+        }
+        errno = 0;
+        if (waitpid(-1, &st, WNOHANG) != -1 || errno != ECHILD)
+            bad++;
+    }
+    if (prctl(PR_SET_CHILD_SUBREAPER, 0) != 0)
+        return -1;
+    return bad;
+}
+
 static void report(const char *name, int bad)
 {
     TEST(name);
@@ -1097,6 +1249,19 @@ int main(int argc, char **argv)
             report(w ? "SIGCHLD pending when waitid returns the child"
                      : "SIGCHLD pending when waitpid returns the child",
                    waited_rounds(w == 1));
+            ran = true;
+        }
+        if (argc <= 2 || strcmp(argv[2], "ignored") == 0) {
+            report("no adopted child from a parent that ignored SIGCHLD",
+                   ignored_rounds());
+            ran = true;
+        }
+        if (argc <= 2 || strcmp(argv[2], "orphan") == 0) {
+            report("no adopted child handed to a parent that ignored SIGCHLD",
+                   orphan_rounds(false));
+            report(
+                "an adopted zombie handed to a SIG_DFL parent stays waitable",
+                orphan_rounds(true));
             ran = true;
         }
         if (!ran) {

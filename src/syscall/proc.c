@@ -614,18 +614,24 @@ static bool signal_transport_path(char *out, size_t out_size, pid_t host_pid)
 }
 
 /* Per-process file, mapped shared, whose word says whether a SIGCHLD generated
- * now would be discarded, by an exit (bit 0) or by a kill (bit 1), and how many
- * times rt_sigaction has dropped pending SIGCHLD (the rest; see
- * signal_sigchld_republish). An exiting child maps its parent's copy and
- * decides at the exit, as a kill of SIGCHLD from another process does for its
- * target; the parent decides only for records left undecided. The namespace and
- * guest pid guard against a stale file whose host pid was recycled; both are
- * set before the first store to the word. One word, so a reader never pairs a
- * count with another call's flag. It is lock-free (core/guest.h asserts it), so
- * the reader's acquire load in its own mapping pairs with the release store
- * here.
+ * now would be discarded, by an exit (bit 0) or by a kill (bit 1), whether an
+ * exit would also reap the child (bit 2), and how many times rt_sigaction has
+ * dropped pending SIGCHLD (the rest; see signal_sigchld_republish). An exiting
+ * child maps its parent's copy and decides at the exit, as a kill of SIGCHLD
+ * from another process does for its target; the parent decides only for records
+ * left undecided. The magic names this layout, so that an elfuse built with
+ * another one, still running after a rebuild, does not read these bits as its
+ * own: a reader of this layout checks it, and one that predates it finds the
+ * magic where it looks for the namespace. The namespace and guest pid guard
+ * against a stale file whose host pid was recycled. All three are set before
+ * the first store to the word. One word, so a reader never pairs a count with
+ * another call's flag. It is lock-free (core/guest.h asserts it), so the
+ * reader's acquire load in its own mapping pairs with the release store here.
  */
+#define SIGCHLD_STATE_MAGIC 0x454C4643484C4402ULL /* "ELFCHLD" and layout 2 */
+
 typedef struct {
+    uint64_t magic;
     uint64_t ns;
     int64_t guest_pid;
     _Atomic uint64_t word;
@@ -689,6 +695,7 @@ bool proc_publish_sigchld_state(uint64_t word)
         /* Fixed for this process's life: a fork child sets its namespace before
          * its first publish, and exec keeps both.
          */
+        sigchld_state->magic = SIGCHLD_STATE_MAGIC;
         sigchld_state->ns = absock_get_namespace_id();
         sigchld_state->guest_pid = proc_get_pid();
     }
@@ -699,13 +706,15 @@ bool proc_publish_sigchld_state(uint64_t word)
 /* A SIGCHLD decided from the target's word at generation. */
 typedef struct {
     bool discarded;
+    bool autoreaps; /* by the exit rule only */
     uint64_t drops;
 } sigchld_decision_t;
 
 /* Decide a SIGCHLD to @guest_pid at @host_pid from the word it published, by
  * the kill rule when @by_kill, else by the exit rule. False when the word
- * cannot be read, which leaves the decision to the receiver. The size check
- * comes first because a load past the end of a shorter file raises SIGBUS.
+ * cannot be read or another layout wrote it, which leaves the decision to the
+ * receiver. The size check comes first because a load past the end of a shorter
+ * file raises SIGBUS.
  */
 static bool sigchld_decide(pid_t host_pid,
                            int64_t guest_pid,
@@ -726,12 +735,14 @@ static bool sigchld_decide(pid_t host_pid,
     if (map == MAP_FAILED)
         return false;
     uint64_t w = atomic_load_explicit(&map->word, memory_order_acquire);
-    bool ok =
-        map->ns == absock_get_namespace_id() && map->guest_pid == guest_pid;
+    bool ok = map->magic == SIGCHLD_STATE_MAGIC &&
+              map->ns == absock_get_namespace_id() &&
+              map->guest_pid == guest_pid;
     munmap(map, sizeof(*map));
     if (ok) {
         out->discarded = (w >> (by_kill ? 1 : 0)) & 1;
-        out->drops = w >> 2;
+        out->autoreaps = !by_kill && ((w >> 2) & 1);
+        out->drops = w >> 3;
     }
     return ok;
 }
@@ -748,7 +759,7 @@ static bool process_registry_path(char *out, size_t out_size)
  * protected by flock so unrelated signal/group readers stay simple.
  */
 #define LIFECYCLE_MAGIC 0x454C464CU /* "ELFL" */
-#define LIFECYCLE_VERSION 5
+#define LIFECYCLE_VERSION 6
 #define LIFECYCLE_INITIAL_CAPACITY 8U
 
 typedef struct {
@@ -760,6 +771,12 @@ typedef struct {
     bool exited;
     bool reparent_pending;
     bool rusage_valid;
+
+    /* Set when this child exits, or when it is handed to a new parent after its
+     * exit: that parent's SIGCHLD action reaps it then (do_notify_parent's
+     * autoreap). Such a child is never handed on; see proc_process_exit.
+     */
+    bool parent_autoreaps;
     int exit_status;
     struct rusage rusage;
 } lifecycle_entry_t;
@@ -1685,16 +1702,6 @@ int proc_send_guest_signal(pid_t host_pid, int64_t target_guest_pid, int signum)
     return send_guest_signal(host_pid, target_guest_pid, signum, true);
 }
 
-/* The leading decimal number of environment variable @name, as microseconds; 0
- * unless it is from 1 to 999999. Test-only delays read it.
- */
-static useconds_t test_delay_us(const char *name)
-{
-    const char *env = getenv(name);
-    long long n = env ? strtoll(env, NULL, 10) : 0;
-    return (n > 0 && n < 1000000) ? (useconds_t) n : 0;
-}
-
 void proc_process_exit(int wait_status)
 {
     struct rusage self_rusage;
@@ -1773,6 +1780,21 @@ void proc_process_exit(int wait_status)
     if (adopter && !adopter->exited)
         adopter_host_pid = adopter->host_pid;
 
+    /* A child that exited while this process reaped children at their exit is
+     * removed instead of handed on: Linux reaped it then, so no adopter may see
+     * it, however far this process's own auto-reap had come. Its host zombie,
+     * if any, goes to launchd with this process.
+     */
+    for (uint32_t i = 0; i < registry->count;) {
+        lifecycle_entry_t *child = &registry->entries[i];
+        if (child->guest_pid != self_pid && child->ppid == self_pid &&
+            child->exited && child->parent_autoreaps)
+            *child = registry->entries[--registry->count];
+        else
+            i++;
+    }
+    self = lifecycle_find_guest(registry, self_pid); /* may have moved */
+
     lifecycle_entry_t *reparented =
         calloc(registry->count ? registry->count : 1, sizeof(*reparented));
     uint32_t nreparented = 0;
@@ -1810,13 +1832,28 @@ void proc_process_exit(int wait_status)
     bool parent_read = sigchld_decide(parent_host_pid, parent_guest_pid, false,
                                       &parent_decision);
 
+    /* Record whether each parent reaps the child now, as do_notify_parent
+     * decides at this exit and reparent_leader (kernel/exit.c) for a child that
+     * had already exited, so that parent's own exit, which may come before its
+     * auto-reap has run, drops the child instead of handing it on.
+     */
+    self->parent_autoreaps = parent_read && parent_decision.autoreaps;
+    for (uint32_t i = 0; reparented && i < nreparented; i++) {
+        lifecycle_entry_t *child =
+            reparented[i].exited
+                ? lifecycle_find_guest(registry, reparented[i].guest_pid)
+                : NULL;
+        if (child)
+            child->parent_autoreaps =
+                adopter_read && adopter_decision.autoreaps;
+    }
+
     /* ELFUSE_SIGCHLD_DECIDE_DELAY_US=N holds this exit N microseconds between
      * the flag file reads and the appends, so a test can change the parent's
      * SIGCHLD action in between. tests/test-sigchld-after-wait drives it.
      */
-    useconds_t decide_delay = test_delay_us("ELFUSE_SIGCHLD_DECIDE_DELAY_US");
-    if (decide_delay)
-        usleep(decide_delay);
+    static _Atomic long decide_delay = -1;
+    test_delay("ELFUSE_SIGCHLD_DECIDE_DELAY_US", &decide_delay);
 
     (void) lifecycle_save_locked(fd, registry);
     free(registry);
@@ -3370,9 +3407,10 @@ static void drain_external_guest_signal(void);
  * record. tests/test-sigchld-after-wait drives it. N is the value's leading
  * decimal number; no effect unless it is from 1 to 999999.
  */
-static useconds_t signal_drain_delay(void)
+static void signal_drain_delay(void)
 {
-    return test_delay_us("ELFUSE_SIGNAL_DRAIN_DELAY_US");
+    static _Atomic long cached = -1;
+    test_delay("ELFUSE_SIGNAL_DRAIN_DELAY_US", &cached);
 }
 
 /* Dedicated sigwait consumer. SIGUSR2/SIGALRM are blocked on every other thread
@@ -3384,7 +3422,6 @@ static void *preempt_thread_main(void *arg)
 {
     (void) arg;
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-    useconds_t drain_delay = signal_drain_delay();
 
     sigset_t wait_set;
     sigemptyset(&wait_set);
@@ -3396,8 +3433,7 @@ static void *preempt_thread_main(void *arg)
         if (sigwait(&wait_set, &sig) != 0)
             continue;
         if (sig == SIGUSR2) {
-            if (drain_delay)
-                usleep(drain_delay);
+            signal_drain_delay();
             atomic_store_explicit(&g_external_guest_signal, 1,
                                   memory_order_release);
             drain_external_guest_signal();

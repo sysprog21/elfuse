@@ -778,21 +778,32 @@ static void signal_notify_waiters(int signum)
 
 enum { SIGCHLD_DISP_HANDLER, SIGCHLD_DISP_DFL, SIGCHLD_DISP_IGN };
 
-/* SIGCHLD's disposition class, written under sig_lock. Relaxed: the writer then
+/* SIGCHLD's action in one word, so a reader never pairs a new disposition with
+ * an old autoreap bit: the disposition class in the low bits, and
+ * SIGCHLD_ACTION_AUTOREAPS when the action reaps a child at its exit (SIG_IGN
+ * or SA_NOCLDWAIT). Written under sig_lock. Relaxed: the writer then
  * republishes under sigchld_pub_lock, which orders this store before the load
  * of whichever publisher runs last. signal_set_state does not; it runs in a
  * fork child before a second thread exists, so the child's own first republish
  * loads it.
  */
-static _Atomic int sigchld_disp = SIGCHLD_DISP_DFL;
+#define SIGCHLD_ACTION_DISP_MASK 3
+#define SIGCHLD_ACTION_AUTOREAPS 4
+static _Atomic int sigchld_action = SIGCHLD_DISP_DFL;
+
+static bool sigaction_autoreaps_sigchld(const linux_sigaction_t *act);
 
 static void sigchld_disp_refresh_locked(void)
 {
-    uint64_t handler = sig_state.actions[LINUX_SIGCHLD - 1].sa_handler;
+    const linux_sigaction_t *act = &sig_state.actions[LINUX_SIGCHLD - 1];
+    uint64_t handler = act->sa_handler;
     int disp = handler == LINUX_SIG_IGN   ? SIGCHLD_DISP_IGN
                : handler == LINUX_SIG_DFL ? SIGCHLD_DISP_DFL
                                           : SIGCHLD_DISP_HANDLER;
-    atomic_store_explicit(&sigchld_disp, disp, memory_order_relaxed);
+    int autoreaps =
+        sigaction_autoreaps_sigchld(act) ? SIGCHLD_ACTION_AUTOREAPS : 0;
+    atomic_store_explicit(&sigchld_action, disp | autoreaps,
+                          memory_order_relaxed);
 }
 
 /* Serializes recompute-and-publish, so the last publisher has seen every action
@@ -823,15 +834,18 @@ static void sigchld_publish_locked(void)
      * thread blocks it. That target is the thread that forked or, once it
      * exits, the thread that find_new_reaper (kernel/exit.c) makes the child's
      * parent; this reads every thread's mask, so it keeps a SIGCHLD that only
-     * another thread blocks, which Linux discards. Bit 1 is for a kill.
+     * another thread blocks, which Linux discards. Bit 1 is for a kill. Bit 2
+     * says the exit also reaps the child (do_notify_parent's autoreap).
      */
-    int disp = atomic_load_explicit(&sigchld_disp, memory_order_relaxed);
+    int action = atomic_load_explicit(&sigchld_action, memory_order_relaxed);
+    int disp = action & SIGCHLD_ACTION_DISP_MASK;
     bool blocked = thread_signal_blocked_any(sig_bit(LINUX_SIGCHLD));
     bool exit_discarded =
         disp == SIGCHLD_DISP_IGN || (disp == SIGCHLD_DISP_DFL && !blocked);
     bool kill_discarded = sigchld_kill_discards(disp, blocked);
-    uint64_t word =
-        sigchld_drops << 2 | (uint64_t) kill_discarded << 1 | exit_discarded;
+    bool autoreaps = action & SIGCHLD_ACTION_AUTOREAPS;
+    uint64_t word = sigchld_drops << 3 | (uint64_t) autoreaps << 2 |
+                    (uint64_t) kill_discarded << 1 | exit_discarded;
     if (sigchld_published != word && proc_publish_sigchld_state(word))
         sigchld_published = word;
 }
@@ -877,7 +891,8 @@ static void queue_process_signal(int signum,
     pthread_mutex_lock(&sig_lock);
     if (by_kill && signum == LINUX_SIGCHLD &&
         sigchld_kill_discards(
-            atomic_load_explicit(&sigchld_disp, memory_order_relaxed),
+            atomic_load_explicit(&sigchld_action, memory_order_relaxed) &
+                SIGCHLD_ACTION_DISP_MASK,
             thread_signal_blocked_any(sig_bit(LINUX_SIGCHLD)))) {
         pthread_mutex_unlock(&sig_lock);
         return;

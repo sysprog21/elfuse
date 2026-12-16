@@ -100,7 +100,8 @@
  *                                     pidfd_lock
  *   lifecycle registry lock (syscall/proc.c): a flock; holds pid_lock
  *                                     beneath it through
- *                                     lifecycle_import_children.
+ *                                     lifecycle_import_children and in
+ *                                     proc_process_exit's reparent loop.
  *                                     proc_process_exit holds it while it
  *                                     appends to the parent's and the
  *                                     adopter's transport, so a transport
@@ -116,7 +117,9 @@
  *                                     proc_get_cwd, and sysroot_lock through
  *                                     the proc_cwd_refresh that runs with
  *                                     cwd_lock dropped
- *   pid_lock     (syscall/proc.c):    process table / wait state
+ *   pid_lock     (syscall/proc.c):    process table / wait state; the
+ *                                     auto-reap and the guest waits also call
+ *                                     wait4 with WNOHANG under it
  *   sigchld_pub_lock (syscall/signal.c): publishes the sigchld flag file
  *                                     word; taken under sig_lock, under
  *                                     mmap_lock by sys_clone's

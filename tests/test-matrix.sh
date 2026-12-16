@@ -848,7 +848,8 @@ run_unit_tests()
     # timeout on elfuse.
     local late_case exit_case
     for late_case in none resethand thread vm adopted ign dfl unblock kill \
-        killdfl killchild waitpid waitid wnohang wnohangbusy ignored orphan; do
+        killdfl killchild waitpid waitid wnohang wnohangbusy reaped ignored \
+        orphan; do
         ELFUSE_SIGNAL_DRAIN_DELAY_US=250000 \
             test_check "$runner" "test-sigchld-after-wait late $late_case" \
             " - PASS" "$bindir/test-sigchld-after-wait" late "$late_case"
@@ -856,6 +857,9 @@ run_unit_tests()
     ELFUSE_TEARDOWN_DELAY_US=300000 \
         test_check "$runner" "test-sigchld-after-wait late ignored, teardown hold" \
         " - PASS" "$bindir/test-sigchld-after-wait" late ignored
+    ELFUSE_WAIT_CONSUME_DELAY_US=900000 \
+        test_check "$runner" "test-sigchld-after-wait taken, wait consume delay" \
+        " - PASS" "$bindir/test-sigchld-after-wait" taken
     for exit_case in ign dfl unblock; do
         ELFUSE_SIGCHLD_DECIDE_DELAY_US=300000 \
             test_check "$runner" "test-sigchld-after-wait exiting $exit_case" \
@@ -1707,13 +1711,13 @@ run_suite()
 # respelling of a path to the answer its canonical spelling gets. No fixture,
 # not in either skip list. 255 and 230, observed here at 297 and 275.
 #
-# Both went up by twenty-three for test-sigchld-after-wait: its plain run, its
-# seventeen late cases, the ignored case again under a teardown hold, its three
-# exiting cases and its fallback case, run one per call. No fixture, not in
-# either skip list. 278 and 253.
+# Both went up by twenty-five for test-sigchld-after-wait: its plain run, its
+# eighteen late cases, the ignored case again under a teardown hold, its taken
+# case under a wait consume delay, its three exiting cases and its fallback
+# case, run one per call. No fixture, not in either skip list. 280 and 255.
 EXPECTED_BASELINES=(
-    "elfuse-aarch64|278|0"
-    "qemu-aarch64|253|0"
+    "elfuse-aarch64|280|0"
+    "qemu-aarch64|255|0"
     "elfuse-x86_64:apple-m1-m2|79|0"
     "elfuse-x86_64:apple-m3-plus|79|0"
     "elfuse-x86_64:apple-unknown|79|0"

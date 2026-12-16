@@ -20,7 +20,7 @@
 /* Fork IPC protocol identity. Bump this whenever the header layout or ordered
  * fork payload changes incompatibly.
  */
-#define FORK_IPC_PROTOCOL_MAGIC 0x454C4655U /* "ELFU" */
+#define FORK_IPC_PROTOCOL_MAGIC 0x454C465AU /* "ELFZ" */
 
 #define IPC_MAGIC_HEADER FORK_IPC_PROTOCOL_MAGIC
 #define IPC_MAGIC_SENTINEL 0x454C4F4BU /* "ELOK" */
@@ -35,10 +35,12 @@ typedef struct {
     uint64_t brk_base, brk_current;
     uint64_t stack_base;
     uint64_t stack_top;
+    bool layout_high;
     uint64_t start_stack;
     uint64_t mmap_next, mmap_end, pt_pool_next, ttbr0;
     uint64_t mmap_rx_next;
     uint64_t mmap_rx_end;
+    guest_span_t mmap_below_image, mmap_above_image;
     uint32_t uid, euid, suid, gid, egid, sgid;
     int32_t nice;
     uint32_t _pad;

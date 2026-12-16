@@ -215,31 +215,46 @@ static void guest_region_clip_overlay(guest_region_t *r)
  * publish below so execve can ask the question before its point of no return,
  * where the answer is still a recoverable ENOEXEC rather than exit(128).
  */
-bool guest_image_placement(uint64_t load_max,
+bool guest_image_placement(uint64_t load_min,
+                           uint64_t load_max,
                            uint64_t *brk_base_out,
                            uint64_t *stack_top_out)
 {
     uint64_t brk_base = PAGE_ALIGN_UP(load_max);
-    if (brk_base < BRK_BASE_DEFAULT)
-        brk_base = BRK_BASE_DEFAULT;
-
-    /* BRK_MIN_WINDOW is what keeps the two from meeting: rounded up alone, an
-     * image whose load_max is already 2 MiB-aligned puts the stack exactly on
-     * the break and leaves no heap at all. MMAP_RX_BASE, not the infra reserve:
-     * the mmap RX region starts there and grows to mmap_limit, so it is the
-     * stack's real neighbor and always the tighter bound. elf_place_segment
-     * refuses only a segment that overlaps the infra reserve, so an image
-     * linked near 250 MiB reaches here with its segments accepted and nowhere
-     * to put a stack.
-     */
     uint64_t above_brk;
-    if (!align_up_ok(brk_base, BLOCK_2MIB, &above_brk) ||
-        !window_fits(above_brk, BRK_MIN_WINDOW + STACK_SIZE, MMAP_RX_BASE))
-        return false;
+    uint64_t stack_top;
 
-    uint64_t stack_top = above_brk + BRK_MIN_WINDOW + STACK_SIZE;
-    if (stack_top < STACK_TOP_DEFAULT)
-        stack_top = STACK_TOP_DEFAULT;
+    /* An image between the block premapped RX at MMAP_RX_BASE and MMAP_BASE
+     * (box64 links at 0x34800000) has its heap right after it and its stack
+     * ending at MMAP_BASE, so the range below the image stays free, as on
+     * Linux: box64 maps x86_64 ET_EXECs there, at 0x400000.
+     */
+    if (guest_image_is_high(load_min, load_max)) {
+        if (!align_up_ok(brk_base, BLOCK_2MIB, &above_brk) ||
+            !window_fits(above_brk, BRK_MIN_WINDOW + STACK_SIZE, MMAP_BASE))
+            return false;
+        stack_top = MMAP_BASE;
+    } else {
+        if (brk_base < BRK_BASE_DEFAULT)
+            brk_base = BRK_BASE_DEFAULT;
+
+        /* BRK_MIN_WINDOW is what keeps the two from meeting: rounded up alone,
+         * an image whose load_max is already 2 MiB-aligned puts the stack
+         * exactly on the break and leaves no heap at all. MMAP_RX_BASE, not the
+         * infra reserve: the mmap RX region starts there and grows to
+         * mmap_limit, so it is the stack's real neighbor and always the tighter
+         * bound. elf_place_segment refuses only a segment that overlaps the
+         * infra reserve, so an image linked near 250 MiB reaches here with its
+         * segments accepted and nowhere to put a stack.
+         */
+        if (!align_up_ok(brk_base, BLOCK_2MIB, &above_brk) ||
+            !window_fits(above_brk, BRK_MIN_WINDOW + STACK_SIZE, MMAP_RX_BASE))
+            return false;
+
+        stack_top = above_brk + BRK_MIN_WINDOW + STACK_SIZE;
+        if (stack_top < STACK_TOP_DEFAULT)
+            stack_top = STACK_TOP_DEFAULT;
+    }
 
     if (brk_base_out)
         *brk_base_out = brk_base;
@@ -248,18 +263,26 @@ bool guest_image_placement(uint64_t load_max,
     return true;
 }
 
-/* Place the heap and stack below the mmap RX region. */
-bool guest_place_image(guest_t *g, uint64_t load_max)
+/* Place the heap and stack. */
+bool guest_place_image(guest_t *g, uint64_t load_min, uint64_t load_max)
 {
     uint64_t brk_base, stack_top;
-    if (!guest_image_placement(load_max, &brk_base, &stack_top))
+    if (!guest_image_placement(load_min, load_max, &brk_base, &stack_top))
         return false;
 
     g->brk_base = brk_base;
     g->brk_current = brk_base;
     g->stack_top = stack_top;
     g->stack_base = stack_top - STACK_SIZE;
+    g->layout_high = guest_image_is_high(load_min, load_max);
     return true;
+}
+
+uint64_t guest_heap_premap_end(const guest_t *g)
+{
+    if (!guest_layout_is_high(g))
+        return MMAP_RX_BASE;
+    return ALIGN_UP(g->brk_base, BLOCK_2MIB) + BRK_MIN_WINDOW;
 }
 
 /* Compute infrastructure placement from guest_size. */
@@ -1854,6 +1877,8 @@ void guest_reset(guest_t *g)
     g->mmap_end = MMAP_INITIAL_END;
     g->mmap_rx_next = MMAP_RX_BASE;
     g->mmap_rx_end = MMAP_RX_INITIAL_END;
+    g->mmap_below_image = (guest_span_t) {0};
+    g->mmap_above_image = (guest_span_t) {0};
     g->mmap_rw_gap_hint = 0;
     g->mmap_rx_gap_hint = 0;
     g->ttbr0 = 0;
@@ -1903,6 +1928,26 @@ int guest_get_used_regions(const guest_t *g,
     if (n < max && g->brk_current > g->elf_load_min) {
         out[n].offset = g->elf_load_min;
         out[n].size = g->brk_current - g->elf_load_min;
+        n++;
+    }
+
+    /* What mmap, fixed or not, and mremap place below MMAP_BASE outside the
+     * mmap RX range, such as box64's x86_64 image at 0x400000 under a high
+     * image. The span above the image starts at the break at the earliest,
+     * since the ELF + brk range above already covers what lies below it.
+     */
+    const guest_span_t *below = &g->mmap_below_image;
+    if (n < max && below->end > below->start) {
+        out[n].offset = below->start;
+        out[n].size = below->end - below->start;
+        n++;
+    }
+    const guest_span_t *above = &g->mmap_above_image;
+    uint64_t above_start =
+        above->start > g->brk_current ? above->start : g->brk_current;
+    if (n < max && above->end > above_start) {
+        out[n].offset = above_start;
+        out[n].size = above->end - above_start;
         n++;
     }
 

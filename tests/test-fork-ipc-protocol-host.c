@@ -26,9 +26,10 @@
 #define PREVIOUS_ELFR_MAGIC 0x454C4652U
 #define PREVIOUS_ELFS_MAGIC 0x454C4653U
 #define PREVIOUS_ELFT_MAGIC 0x454C4654U
+#define PREVIOUS_ELFU_MAGIC 0x454C4655U
 
-_Static_assert(FORK_IPC_PROTOCOL_MAGIC == 0x454C4655U,
-               "fork IPC protocol magic must remain ELFU until the next "
+_Static_assert(FORK_IPC_PROTOCOL_MAGIC == 0x454C465AU,
+               "fork IPC protocol magic must remain ELFZ until the next "
                "incompatible wire-format change");
 _Static_assert(IPC_MAGIC_HEADER == FORK_IPC_PROTOCOL_MAGIC,
                "header magic must be the protocol identity");
@@ -52,6 +53,8 @@ _Static_assert(FORK_IPC_PROTOCOL_MAGIC != PREVIOUS_ELFS_MAGIC,
                "the region shm_attach field requires rejecting ELFS peers");
 _Static_assert(FORK_IPC_PROTOCOL_MAGIC != PREVIOUS_ELFT_MAGIC,
                "the region touched field requires rejecting ELFT peers");
+_Static_assert(FORK_IPC_PROTOCOL_MAGIC != PREVIOUS_ELFU_MAGIC,
+               "the spans beside the image require rejecting ELFU peers");
 _Static_assert(IPC_MAGIC_SENTINEL != FORK_IPC_PROTOCOL_MAGIC,
                "process-state sentinel must not alias the header protocol");
 
@@ -61,14 +64,16 @@ _Static_assert(offsetof(ipc_header_t, ipa_bits) == sizeof(uint32_t),
                "ipa_bits must immediately follow magic; there is no version "
                "slot in the fork IPC header");
 
-/* Enforce the bool typing of has_shm / is_rosetta via _Generic so a silent
- * widening to uint8_t / uint32_t (which would still match sizeof(bool)) fails
- * the build instead of accidentally re-shaping the wire.
+/* Enforce the bool typing of has_shm / is_rosetta / layout_high via _Generic so
+ * a silent widening to uint8_t / uint32_t (which would still match
+ * sizeof(bool)) fails the build instead of accidentally re-shaping the wire.
  */
 _Static_assert(_Generic(((ipc_header_t *) 0)->has_shm, bool: 1, default: 0),
                "has_shm must remain a bool field");
 _Static_assert(_Generic(((ipc_header_t *) 0)->is_rosetta, bool: 1, default: 0),
                "is_rosetta must remain a bool field");
+_Static_assert(_Generic(((ipc_header_t *) 0)->layout_high, bool: 1, default: 0),
+               "layout_high must remain a bool field");
 
 /* The wire is private to one build (FORK_IPC_PROTOCOL_MAGIC bumps on every
  * incompatible layout change), but parent and child still need to agree on the

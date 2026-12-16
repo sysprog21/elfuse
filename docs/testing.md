@@ -672,6 +672,7 @@ environment hook, read once and with no effect at all when unset:
 | `ELFUSE_DIR_UNION_BACKING_DELAY_US=N` | widens the window between pinning a directory stream and looking its backing up | `test-dir-union-fd-reuse` |
 | `ELFUSE_EXIT_SKIP_REGISTRY=1` | sends each exit's SIGCHLD record without the lifecycle registry, as when it cannot be opened | `test-sigchld-exit-fallback` |
 | `ELFUSE_FD_IDENTITY_WINDOW_US=N` | widens the window between reading a descriptor's stamp and pinning its host fd | `test-fstatfs-fd-identity` |
+| `ELFUSE_FORK_REGION_COPY=1` | makes `fork` send guest memory to the child range by range through the fork socket, as when the shared memory file cannot be created | `test-highbase-image` |
 | `ELFUSE_FUSE_OPEN_LOCK_DELAY_US=N` | holds a FUSE open inside its session lock after the descriptor is allocated, where a concurrent lookup waits on that lock with `fuse_lock` held | `test-fuse-open-lock` |
 | `ELFUSE_SIGCHLD_DECIDE_DELAY_US=N` | holds an exiting child N microseconds between reading its parent's and adopter's flag files and appending its SIGCHLD records, N parsed as for `ELFUSE_SIGNAL_DRAIN_DELAY_US` | `test-sigchld-exit-race` |
 | `ELFUSE_SIGNAL_DRAIN_DELAY_US=N` | holds each drain of the signal transport that a SIGUSR2 starts for N microseconds, N being the value's leading decimal number (no effect unless it is from 1 to 999999), as if the sender's SIGUSR2 arrived late | `test-sigchld-late-drain` |

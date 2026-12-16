@@ -756,6 +756,13 @@ $(BUILD_DIR)/test-fork-lowbase: tests/test-fork-lowbase.c | $(BUILD_DIR)
 	$(Q)$(CROSS_COMPILE)gcc $(CROSS_TEST_CFLAGS) -no-pie \
 		-Wl,-Ttext-segment=0x200000 -o $@ $<
 
+# test-highbase-image must be a non-PIE ET_EXEC linked inside the mmap RX area,
+# as box64 is, so that it gets the layout with the heap after the image.
+$(BUILD_DIR)/test-highbase-image: tests/test-highbase-image.c | $(BUILD_DIR)
+	@echo "  CROSS   $< (high-base ET_EXEC)"
+	$(Q)$(CROSS_COMPILE)gcc $(CROSS_TEST_CFLAGS) -no-pie \
+		-Wl,-Ttext-segment=0x34800000 -o $@ $<
+
 # test-lowbase-mem variants must be non-PIE ET_EXEC binaries linked below
 # ELF_DEFAULT_BASE so mprotect/munmap exercise the old low-address reject
 # window at two offsets.

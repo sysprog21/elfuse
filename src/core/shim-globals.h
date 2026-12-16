@@ -295,31 +295,30 @@ int shim_globals_install_per_vcpu(hv_vcpu_t vcpu,
  * before anything else and takes HVC #5 when it is nonzero, so the host's
  * epilogue can deliver a pending signal or itimer expiry.
  *
- * raise_attention ORs in ATTN_BIT_SIGTIMER, leaving the other lanes alone, and
- * then interrupts every sibling vCPU. The interrupt is what makes the raise
- * visible promptly: a vCPU spinning on an EL1 fast path never traps, so without
- * it the raise waits for that thread's timeslice to end.
+ * attention_raise in syscall/signal.c ORs in ATTN_BIT_SIGTIMER, leaving the
+ * other lanes alone, and then interrupts every sibling vCPU. The interrupt is
+ * what makes the raise visible promptly: a vCPU spinning on an EL1 fast path
+ * never traps, so without it the raise waits for that thread's timeslice to
+ * end.
  *
  * recompute_attention re-derives the same bit from signal_pending, any armed
  * guest itimer, and exit_group, and is called from the HVC #5 epilogue after
- * signal_check_timer to clear it once that work has drained.
- *
- * Both take g because the cache is per-guest; signal.c reaches them through the
+ * signal_check_timer to clear it once that work has drained. It takes g because
+ * the cache is per-guest; attention_raise reaches the guest through the
  * singleton registered at process init (signal_set_shim_globals_guest).
  */
-void shim_globals_raise_attention(guest_t *g);
+void shim_globals_recompute_attention(guest_t *g);
 
-/* Raise or drop the ptrace lane. Separate from the signal lane's
- * raise/recompute pair because the thread consuming the stop drops it.
+/* Raise or drop the ptrace lane. Separate from the signal lane because the
+ * thread consuming the stop drops it.
  */
 void shim_globals_ptrace_attention(guest_t *g, bool owed);
-void shim_globals_recompute_attention(guest_t *g);
 void shim_globals_set_trace_enabled(guest_t *g, bool enabled);
 
 /* OR / AND specific attention bits without disturbing the others. Used by the
  * CRED_BRACKETED macro to set ATTN_BIT_CRED before mutating host credentials
  * and clear it after publish. signal_queue and the itimer setters take the
- * ATTN_BIT_SIGTIMER lane via raise_attention and recompute_attention; --verbose
+ * ATTN_BIT_SIGTIMER lane via attention_raise and recompute_attention; --verbose
  * owns ATTN_BIT_TRACE. The lanes do not collide.
  */
 void shim_globals_attn_or(guest_t *g, uint32_t bits);
@@ -343,7 +342,8 @@ void shim_globals_set_singleton(guest_t *g);
 /* Reset the singleton to NULL. Called from syscall_init() at process start so a
  * stale parent-process pointer cannot survive across a posix_spawn fork-child
  * re-init and silently drop bitmap updates. Mirrors signal_init()'s
- * attention_guest=NULL reset.
+ * attention_guest=NULL reset. launch_destroy_guest also calls it before the
+ * unmap.
  */
 void shim_globals_reset_singleton(void);
 

@@ -53,6 +53,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <sched.h>
 
 #include "utils.h"
 
@@ -629,12 +630,57 @@ static inline bool *thread_saved_valid_ptr(void)
  *
  * Atomic because attention_raise runs on every signal queue from any thread
  * without holding sig_lock, while signal_init clears it across the execve reset
- * window. ARM64 aligned 64-bit pointer writes are single-copy atomic, but plain
- * reads/writes have no ordering, so a concurrent attention_raise could observe
- * a stale value or fail to see a fresh registration. The release-acquire pair
- * seals the window.
+ * window and launch_destroy_guest clears it before the unmap. ARM64 aligned
+ * 64-bit pointer writes are single-copy atomic, but plain reads/writes have no
+ * ordering, so a concurrent attention_raise could observe a stale value or fail
+ * to see a fresh registration. Each store releases and each load acquires; the
+ * clear before the unmap also pairs with attention_writers below.
  */
 static guest_t *_Atomic attention_guest;
+
+/* Threads between attention_writer_enter and attention_writer_leave, each of
+ * which may write the shim page named by the guest it loaded. Clearing the
+ * guest waits for this to reach zero, so the teardown that unmaps the page next
+ * never overlaps a write in flight.
+ */
+static _Atomic unsigned attention_writers;
+
+/* Set while the guest is cleared for the teardown, read by attention_skipped.
+ */
+static _Atomic bool attention_released;
+
+/* The count and the guest form a Dekker pair: a writer increments, then loads
+ * the guest; a clear stores NULL, then loads the count. Sequential consistency
+ * makes at least one side see the other, so a writer either reads NULL or is
+ * counted before the clear waits.
+ */
+static guest_t *attention_writer_enter(void)
+{
+    atomic_fetch_add_explicit(&attention_writers, 1, memory_order_seq_cst);
+    return atomic_load_explicit(&attention_guest, memory_order_seq_cst);
+}
+
+/* Release pairs with the load of the count in signal_set_shim_globals_guest: a
+ * clear that reads the count after this decrement finds this writer's shim-page
+ * stores finished before guest_destroy unmaps the page.
+ */
+static void attention_writer_leave(void)
+{
+    atomic_fetch_sub_explicit(&attention_writers, 1, memory_order_release);
+}
+
+/* Logs at debug level, once per process for each @writer, that it found the
+ * guest cleared by the teardown and skipped its shim-page store. The teardown
+ * lanes look for the attention_raise line, so a run that passes has had a
+ * signal reach the teardown, whatever the other writer did. Called after
+ * attention_writer_leave, since logging takes a lock.
+ */
+static void attention_skipped(_Atomic bool *logged, const char *writer)
+{
+    if (atomic_load_explicit(&attention_released, memory_order_relaxed) &&
+        !atomic_exchange_explicit(logged, true, memory_order_relaxed))
+        log_debug("signal: shim page released, %s write skipped", writer);
+}
 
 void signal_init(void)
 {
@@ -652,9 +698,9 @@ void signal_init(void)
      * fork-child receive path both call this before
      * signal_set_shim_globals_guest publishes the live g; the reset keeps the
      * setter's NULL-or-same assertion from latching onto a stale parent pointer
-     * in the child process. Release-store so a sibling thread that
-     * ACQUIRE-loads the slot after init observes NULL and falls back to
-     * thread_interrupt_all instead of a stale parent pointer.
+     * in the child process. Release-store so a sibling thread that loads the
+     * slot after init observes NULL and leaves the shim page alone instead of
+     * writing through a stale parent pointer.
      */
     atomic_store_explicit(&attention_guest, NULL, memory_order_release);
 
@@ -673,13 +719,28 @@ void signal_set_shim_globals_guest(guest_t *g)
             (void *) cur, (void *) g);
         return;
     }
-    atomic_store_explicit(&attention_guest, g, memory_order_release);
+    atomic_store_explicit(&attention_guest, g, memory_order_seq_cst);
+    bool waited = false;
+    while (!g &&
+           atomic_load_explicit(&attention_writers, memory_order_seq_cst)) {
+        waited = true;
+        sched_yield();
+    }
+    atomic_store_explicit(&attention_released, !g, memory_order_relaxed);
+
+    /* test-teardown-sigio-inflight looks for this line: without it, the watcher
+     * finished its store before the clear and the run proved nothing.
+     */
+    if (waited)
+        log_debug("signal: teardown waited for a shim-page write in flight");
 }
 
-/* Raise the shim-globals attention flag if the singleton has been registered;
- * otherwise fall back to a bare vCPU interrupt. Both paths end up running
- * thread_interrupt_all (shim_globals_raise_attention issues it internally), so
- * callers only need this single helper.
+/* Set the signal lane of the shim-globals attention word if the singleton has
+ * been registered, then kick every vCPU. A vCPU spinning on an EL1 fast path
+ * never traps, so without the kick it never reads the new attention value and a
+ * SIGALRM queued for it would wait out its host timeslice; the bit goes up
+ * first so that the kicked vCPU finds it. The writer count covers the store
+ * alone: the kick takes thread_lock, and a writer takes no lock while counted.
  *
  * Also poke the wakeup pipe so a thread parked in a host poll/select/epoll/read
  * wait -- which hv_vcpus_exit cannot reach because it is not inside hv_vcpu_run
@@ -692,11 +753,24 @@ void signal_set_shim_globals_guest(guest_t *g)
  */
 static inline void attention_raise(void)
 {
-    guest_t *g = atomic_load_explicit(&attention_guest, memory_order_acquire);
+    /* ELFUSE_ATTENTION_DELAY_US=N, a test-only knob, holds the raise N
+     * microseconds between loading the guest and writing its shim page. It is
+     * read before the writer count, because its first read takes the
+     * environment lock and a counted writer takes no lock.
+     */
+    static _Atomic long attention_delay = -1;
+    long hold_us = test_delay_us("ELFUSE_ATTENTION_DELAY_US", &attention_delay);
+
+    guest_t *g = attention_writer_enter();
+    if (hold_us > 0)
+        usleep((useconds_t) hold_us);
     if (g)
-        shim_globals_raise_attention(g);
-    else
-        thread_interrupt_all();
+        shim_globals_attn_or(g, ATTN_BIT_SIGTIMER);
+    attention_writer_leave();
+    static _Atomic bool raise_logged;
+    if (!g)
+        attention_skipped(&raise_logged, "attention");
+    thread_interrupt_all();
     wakeup_pipe_signal();
     thread_kick_futex_waiters(pending_load(&sig_state.shared.pending));
 }
@@ -1241,11 +1315,15 @@ bool signal_sigchld_autoreap(void)
 
 bool signal_refresh_identity_cache(void)
 {
-    guest_t *g = atomic_load_explicit(&attention_guest, memory_order_acquire);
+    int64_t pid = proc_get_pid(), ppid = proc_get_ppid();
+    guest_t *g = attention_writer_enter();
+    if (g)
+        shim_globals_publish_pid(g, pid, ppid);
+    attention_writer_leave();
+    static _Atomic bool identity_logged;
     if (!g)
-        return false;
-    shim_globals_publish_pid(g, proc_get_pid(), proc_get_ppid());
-    return true;
+        attention_skipped(&identity_logged, "identity");
+    return g != NULL;
 }
 
 void signal_set_state(const signal_state_snapshot_t *state)

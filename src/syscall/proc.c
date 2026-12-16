@@ -2469,11 +2469,11 @@ int64_t sys_ptrace(guest_t *g,
          * canceled-exit handler consumes it once it has established the vCPU is
          * at EL0.
          *
-         * Attention goes up before the kick, the same order
-         * shim_globals_raise_attention uses and for the same reason: a fast
-         * path that has already tested it must not be the one that decides. It
-         * is what stops a tracee interrupted at EL1 from ERETing to EL0 and
-         * computing indefinitely with the stop still owed.
+         * Attention goes up before the kick, the same order attention_raise
+         * uses and for the same reason: a fast path that has already tested it
+         * must not be the one that decides. It is what stops a tracee
+         * interrupted at EL1 from ERETing to EL0 and computing indefinitely
+         * with the stop still owed.
          *
          * Bring-up keeps its own arm of this: a vCPU with no published handle
          * cannot be kicked, and the worker self-kicks at publish. Both run

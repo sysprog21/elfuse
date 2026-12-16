@@ -58,7 +58,8 @@ ELFUSE_HOST_NOFILE_MIN ?= $(shell bash "$(CURDIR)/tests/test-config.sh" --host-n
         test-sigchld-autoreap-exit \
         test-sigchld-wait-taken \
         test-sigchld-exit-race test-sigchld-exit-fallback \
-        test-sigchld-hostkill-ign \
+        test-sigchld-hostkill-ign test-teardown-signal \
+        test-teardown-sigio test-teardown-sigio-inflight \
         test-dir-union-alias test-dir-primary-read-error \
         test-getdents64-small-buf \
         test-sysroot-symlink-target \
@@ -324,6 +325,9 @@ $(call run-lane,test-sigchld-wait-taken,an exit does not hand on a child that a 
 $(call run-lane,test-sigchld-exit-race,SIG_IGN or SIG_DFL during an exit drops its SIGCHLD)
 $(call run-lane,test-sigchld-exit-fallback,an exit without the registry decides its SIGCHLD)
 $(call run-lane,test-sigchld-hostkill-ign,an adopted child killed from the host under SIG_IGN is reaped)
+$(call run-lane,test-teardown-signal,a SIGKILL after the first process exits changes nothing)
+$(call run-lane,test-teardown-sigio,a SIGIO after the first process exits changes nothing)
+$(call run-lane,test-teardown-sigio-inflight,a teardown waits for a signal raise in flight)
 $(call run-lane,test-dir-union-alias,a dup shares one listing position and one union)
 $(call run-lane,test-dir-primary-read-error,a failed synthetic read is reported not ended)
 $(call run-lane,test-getdents64-small-buf,a getdents64 buffer too small for one entry)
@@ -2359,6 +2363,48 @@ test-sigchld-hostkill-ign: $(ELFUSE_BIN) $(TEST_DIR)/test-sigchld-after-wait
 test-sigchld-exit-fallback: $(ELFUSE_BIN) $(TEST_DIR)/test-sigchld-after-wait
 	ELFUSE_EXIT_SKIP_REGISTRY=1 \
 		$(ELFUSE_BIN) $(TEST_DIR)/test-sigchld-after-wait fallback
+# $(1): the mode of test-teardown-signal, $(2): the exit status of a run whose
+# signal arrived before the exit, as on a loaded host. Such a run ends without
+# reaching the teardown, so it runs again, up to 5 times, and the lane fails when
+# no run exits 0. ELFUSE_TEARDOWN_DELAY_US holds the teardown 800 ms after the
+# guest memory is unmapped, where the signals arrive. The run that exits 0 must
+# also have logged, under --verbose, that attention_raise skipped its shim-page
+# write, or no signal reached the teardown and the run proved nothing. The log
+# goes to $(BUILD_DIR)/teardown-signal-$(1).log.
+define teardown-signal-run
+@log=$(BUILD_DIR)/teardown-signal-$(1).log; \
+for attempt in 1 2 3 4 5; do \
+	rc=0; ELFUSE_TEARDOWN_DELAY_US=800000 $(ELFUSE_BIN) --verbose \
+		$(TEST_DIR)/test-teardown-signal $(1) 2>"$$log" || rc=$$?; \
+	[ $$rc = $(2) ] || break; \
+	echo "$@: the signal arrived before the exit, run $$attempt"; \
+done; \
+[ $$rc = 0 ] || { echo "$@: exit $$rc, expected 0"; exit 1; }; \
+grep -q 'shim page released, attention write skipped' "$$log" || \
+	{ echo "$@: no signal reached the teardown, see $$log"; exit 1; }
+endef
+## A signal that reaches the first process during its teardown is dropped
+# A build without the shim-globals clear raises the children's SIGKILLs there,
+# writes the unmapped shim page and dies of SIGSEGV or SIGBUS.
+test-teardown-signal: $(ELFUSE_BIN) $(TEST_DIR)/test-teardown-signal
+	$(call teardown-signal-run,kill,137)
+## A SIGIO from the O_ASYNC watcher during the teardown is dropped
+# The watcher raises the SIGIO itself, and a build without the clear dies here
+# the same way.
+test-teardown-sigio: $(ELFUSE_BIN) $(TEST_DIR)/test-teardown-signal
+	$(call teardown-signal-run,sigio,157)
+## A teardown waits for a signal raise that is about to write the shim page
+# ELFUSE_ATTENTION_DELAY_US holds the watcher 500 ms before that write, and the
+# process exits meanwhile. A build without the clear, or whose clear does not
+# wait for the raise, unmaps the page first and dies of SIGSEGV or SIGBUS while
+# ELFUSE_TEARDOWN_DELAY_US keeps the process there.
+test-teardown-sigio-inflight: $(ELFUSE_BIN) $(TEST_DIR)/test-teardown-signal
+	@log=$(BUILD_DIR)/teardown-signal-inflight.log; \
+	ELFUSE_ATTENTION_DELAY_US=500000 ELFUSE_TEARDOWN_DELAY_US=800000 \
+		$(ELFUSE_BIN) --verbose $(TEST_DIR)/test-teardown-signal inflight \
+		2>"$$log" || { echo "$@: exit $$?, expected 0"; exit 1; }; \
+	grep -q 'teardown waited for a shim-page write' "$$log" || \
+		{ echo "$@: the teardown did not wait for the write, see $$log"; exit 1; }
 ## A union directory fd must cost one host descriptor, like a plain one
 # The measurement only means something with the host limit at exactly what
 # elfuse asks for -- the same squeeze tests/manifest.txt puts on

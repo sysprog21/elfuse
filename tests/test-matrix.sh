@@ -181,6 +181,13 @@ run_elfuse_region_copy()
     ELFUSE_FORK_REGION_COPY=1 timeout 30 "$ELFUSE" --verbose "$@" 2>&1
 }
 
+# Like run_elfuse with --verbose, but prints elfuse's log instead of the guest's
+# output, for a run whose log has to show that a case was reached.
+run_elfuse_log()
+{
+    { timeout 30 "$ELFUSE" --verbose "$@" > /dev/null; } 2>&1
+}
+
 # 'timeout' cannot wrap a shell function, so this runner inlines the path
 # rewriting + ssh invocation that qemu_exec would otherwise do. Repo paths under
 # REPO_ROOT are rewritten to /mnt/host/...; the remote command is launched with
@@ -603,14 +610,26 @@ test_rc()
 
     maybe_qemu_skip "$runner" "$label" && return
 
+    # RETRY_RC=N runs the test again, up to 5 times, while it exits N.
     local output rc
-    if output=$($runner "$@"); then rc=0; else rc=$?; fi
+    for _ in 1 2 3 4 5; do
+        if output=$($runner "$@"); then rc=0; else rc=$?; fi
+        [ "$rc" = "${RETRY_RC:-}" ] || break
+    done
 
     if [ "$rc" = "124" ]; then
         report_timeout "$label"
         return
     fi
-    if [ "$rc" = "$expect_rc" ]; then
+
+    # REQUIRE_LOG=text: the run must also print that text, so that a pass shows
+    # the case was reached.
+    if [ "$rc" = "$expect_rc" ] && [ -n "${REQUIRE_LOG:-}" ] &&
+        ! grep -qF "$REQUIRE_LOG" <<< "$output"; then
+        test_report fail "$label" " (no \"$REQUIRE_LOG\" in its log)"
+        test_excerpt "$output"
+        fail=$((fail + 1))
+    elif [ "$rc" = "$expect_rc" ]; then
         local detail=""
         [ "$expect_rc" -ne 0 ] && detail=" (exit $rc)"
         test_report ok "$label" "$detail"
@@ -868,6 +887,27 @@ run_unit_tests()
     ELFUSE_EXIT_SKIP_REGISTRY=1 \
         test_check "$runner" "test-sigchld-after-wait fallback" " - PASS" \
         "$bindir/test-sigchld-after-wait" fallback
+
+    # A 137 means a SIGKILL landed before the exit, and a 157 a SIGIO, so that
+    # run did not reach the teardown. On elfuse the run that exits 0 must also
+    # log, under --verbose, that a signal reached the teardown, or that the
+    # teardown waited for the write in flight, or it proved nothing.
+    local td_runner="$runner" skipped="" waited=""
+    if [ "$runner" = "run_elfuse" ]; then
+        td_runner=run_elfuse_log
+        skipped="shim page released, attention write skipped"
+        waited="teardown waited for a shim-page write"
+    fi
+    RETRY_RC=137 REQUIRE_LOG="$skipped" ELFUSE_TEARDOWN_DELAY_US=800000 \
+        test_rc "$td_runner" "test-teardown-signal" 0 \
+        "$bindir/test-teardown-signal"
+    RETRY_RC=157 REQUIRE_LOG="$skipped" ELFUSE_TEARDOWN_DELAY_US=800000 \
+        test_rc "$td_runner" "test-teardown-signal sigio" 0 \
+        "$bindir/test-teardown-signal" sigio
+    REQUIRE_LOG="$waited" ELFUSE_ATTENTION_DELAY_US=500000 \
+        ELFUSE_TEARDOWN_DELAY_US=800000 \
+        test_rc "$td_runner" "test-teardown-signal inflight" 0 \
+        "$bindir/test-teardown-signal" inflight
     test_check "$runner" "test-shim-sigreturn-x8" "0 failed" \
         "$bindir/test-shim-sigreturn-x8"
     test_check "$runner" "test-ptrace-interrupt" "OK: ptrace-stop reports EL0" \
@@ -1715,9 +1755,14 @@ run_suite()
 # eighteen late cases, the ignored case again under a teardown hold, its taken
 # case under a wait consume delay, its three exiting cases and its fallback
 # case, run one per call. No fixture, not in either skip list. 280 and 255.
+#
+# Both went up by three for test-teardown-signal: a SIGKILL and a SIGIO that
+# reach the first process after it has exited, and a SIGIO raise still in flight
+# at the exit. No fixture, not in either skip list. 283 and 258, observed here
+# at 347 and 321.
 EXPECTED_BASELINES=(
-    "elfuse-aarch64|280|0"
-    "qemu-aarch64|255|0"
+    "elfuse-aarch64|283|0"
+    "qemu-aarch64|258|0"
     "elfuse-x86_64:apple-m1-m2|79|0"
     "elfuse-x86_64:apple-m3-plus|79|0"
     "elfuse-x86_64:apple-unknown|79|0"

@@ -677,6 +677,7 @@ environment hook, read once and with no effect at all when unset:
 
 | Variable | Effect | Driven by |
 |----------|--------|-----------|
+| `ELFUSE_ATTENTION_DELAY_US=N` | holds each signal raise N microseconds between loading the guest pointer and writing the shim page, N parsed as for `ELFUSE_SIGNAL_DRAIN_DELAY_US` | `test-teardown-sigio-inflight` |
 | `ELFUSE_DIR_BACKING_FAULT=N` | the union drain fails with `ENOMEM` once it has buffered N names | `test-dir-backing-drain-error` |
 | `ELFUSE_DIR_PRIMARY_READ_FAULT=N` | `readdir` on the synthetic stream fails with `EIO` after N entries | `test-dir-primary-read-error` |
 | `ELFUSE_DIR_UNION_BACKING_DELAY_US=N` | widens the window between pinning a directory stream and looking its backing up | `test-dir-union-fd-reuse` |
@@ -691,7 +692,7 @@ environment hook, read once and with no effect at all when unset:
 | `ELFUSE_SIGCHLD_DECIDE_DELAY_US=N` | holds an exiting child N microseconds between reading its parent's and adopter's flag files and appending its SIGCHLD records, N parsed as for `ELFUSE_SIGNAL_DRAIN_DELAY_US` | `test-sigchld-exit-race` |
 | `ELFUSE_SIGNAL_DRAIN_DELAY_US=N` | holds each drain of the signal transport that a SIGUSR2 starts for N microseconds, N being the value's leading decimal number (no effect unless it is from 1 to 999999), as if the sender's SIGUSR2 arrived late | `test-sigchld-late-drain` |
 | `ELFUSE_SLAB_PUNCH_FAULT=enotty\|eopnotsupp\|einval` | fails every hole punch that resets the slab with `ENOTTY`, `EOPNOTSUPP` or `EINVAL`, so the reset zeroes with `memset` instead | `test-slab-punch-fault` |
-| `ELFUSE_TEARDOWN_DELAY_US=N` | holds the teardown N microseconds after the guest memory is unmapped, N parsed as for `ELFUSE_SIGNAL_DRAIN_DELAY_US` | `test-sigchld-autoreap-exit` |
+| `ELFUSE_TEARDOWN_DELAY_US=N` | holds the teardown N microseconds after the guest memory is unmapped, N parsed as for `ELFUSE_SIGNAL_DRAIN_DELAY_US` | `test-teardown-signal`, `test-teardown-sigio`, `test-teardown-sigio-inflight`, `test-sigchld-autoreap-exit` |
 | `ELFUSE_USBDEV_OPEN_FAULT=info\|blob\|pipe` | fails one step of a usbdevfs open: the model lookup or the descriptor copy with `ENOMEM`, the readiness pipe with `ENFILE` | `test-usbdev-faults` |
 | `ELFUSE_USBDEV_PUBLISH_DELAY_US=N` | widens the window between `fd_alloc` publishing a usbdevfs fd and the side table binding it, where a close finds no entry | `test-usbdev-faults` |
 | `ELFUSE_USBDEV_RETIRE_DELAY_US=N` | widens the window between the side table binding a usbdevfs fd and the open's recheck, where a close can reap the entry and a sibling open can take its slot | `test-usbdev-faults` |
@@ -730,6 +731,9 @@ The lanes these drive:
 | `test-sigchld-autoreap-exit` | a subreaper whose child ignored SIGCHLD and exited while an auto-reap of a grandchild was still waiting for that grandchild's host process finds the grandchild already gone (`waitpid` with `WNOHANG` reports ECHILD) |
 | `test-sigchld-wait-taken` | a grandchild that a thread of its child has already reaped with `waitpid` is not reported again, neither to the child's own WNOHANG poll nor to the subreaper, when the child polls, forks a second grandchild and exits after that wait releases the grandchild's slot and before it removes the grandchild's lifecycle registry entry |
 | `test-sigchld-hostkill-ign` | an adopted child whose host process is killed from the host while its subreaper ignores SIGCHLD, and which so leaves no exit record, is reaped when SIGCHLD goes back to SIG_DFL: the next `waitpid(-1, WNOHANG)` gets ECHILD, as on Linux 6.18.66, not a child killed by SIGKILL; the lane finds the host pids with `pgrep -P` before the middle process exits |
+| `test-teardown-signal` | a SIGKILL that reaches the first process after its guest memory is unmapped is dropped, and the run exits with the process's own status; a run that exits 137 (a kill arrived before the exit) did not reach the teardown and runs again, up to 5 times; the lane fails when no run exits 0, or when the run that does logged no skipped shim-page write under `--verbose` (no signal reached the teardown) |
+| `test-teardown-sigio` | the same for a SIGIO that the `O_ASYNC` watcher thread raises after the unmap, when a child writes to the pipe the first process left armed (an unreaped `CLONE_VM` child keeps a thread entry active, without which the SIGIO is not raised); a run that exits 157 (the write arrived before the exit) runs again as above |
+| `test-teardown-sigio-inflight` | a teardown that begins while the `O_ASYNC` watcher thread is about to write the shim page waits for that write before it unmaps the page; the lane fails when the run logged no such wait under `--verbose` (the write finished before the teardown began) |
 | `test-usbdev-faults` | an interface number wider than the table that indexes it, each open-time failure reported as itself, a close inside the fd publish window leaking nothing, and a reap that answers for the description it snapshotted rather than the fd number |
 | `test-usbdev-ioctl-departed` | every usbdevfs ioctl this layer names, on a device that has gone: the return, the `errno`, the stamp on the fd that asked and the stamp on a peer fd, against the Linux answer recorded for that request |
 

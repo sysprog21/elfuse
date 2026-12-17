@@ -194,6 +194,11 @@ _Static_assert(sizeof(_Atomic uint64_t) == sizeof(uint64_t) &&
 #define MEM_PERM_RW (MEM_PERM_R | MEM_PERM_W)
 #define MEM_PERM_RW_EL1_ONLY (MEM_PERM_R | MEM_PERM_W | MEM_PERM_EL1_ONLY)
 
+/* Lowest start and highest end of a set of mappings; empty while end is 0. */
+typedef struct {
+    uint64_t start, end;
+} guest_span_t;
+
 /* A contiguous region of guest memory to be mapped in page tables.
  *
  * Default mode (va_base == 0): identity-mapped, VA == GPA. Used by every boot
@@ -481,6 +486,7 @@ typedef struct {
     uint64_t brk_current; /* Current brk position */
     uint64_t stack_base;  /* Bottom of stack region (dynamic, above brk) */
     uint64_t stack_top;   /* Top of stack (stack grows down from here) */
+    bool layout_high;     /* guest_place_image gave the image the high layout */
     uint64_t start_stack; /* Initial userspace SP for /proc/<pid>/stat */
 
     uint64_t mmap_next; /* RW mmap high-water mark for fork IPC snapshots */
@@ -488,6 +494,15 @@ typedef struct {
     /* RX mmap high-water mark serialized through fork IPC. */
     uint64_t mmap_rx_next;
     uint64_t mmap_rx_end; /* Current page-table-covered RX mmap limit */
+    /* What mmap and mremap place below MMAP_BASE, except an exec-only mapping
+     * in the mmap RX area (mmap_rx_next covers that), for the fork IPC copy:
+     * one span below elf_load_min and one at or above it, so the copy leaves
+     * out the image and the gap between the two sides. Each span only widens;
+     * munmap never shrinks it, so two mappings far apart make the copy send
+     * everything between them.
+     */
+    guest_span_t mmap_below_image, mmap_above_image;
+
     /* Gap-finder allocator hints. First free GPA past the last successful mmap
      * in each region; munmap and mremap rewind the hint when a lower address is
      * freed. mprotect does not, since permission changes do not free address
@@ -803,26 +818,58 @@ static inline uint64_t guest_ipa(const guest_t *g, uint64_t offset)
     return g->ipa_base + offset;
 }
 
-/* Whether an image whose highest loaded address is load_max can be placed at
- * all, and where. Either output may be NULL for a caller that only wants the
- * verdict. The answer depends on load_max alone and commits nothing, so execve
- * can settle the question while a refusal is still recoverable.
- * guest_place_image is what writes it into a guest.
- *
- * Returns false when the heap and stack cannot fit below MMAP_RX_BASE, where
- * the mmap RX region begins.
+/* Whether an image loaded at [load_min, load_max) lies between the block
+ * premapped RX at MMAP_RX_BASE and MMAP_BASE. Such an image gets the high
+ * layout: its heap right after it and its stack ending at MMAP_BASE.
  */
-bool guest_image_placement(uint64_t load_max,
+static inline bool guest_image_is_high(uint64_t load_min, uint64_t load_max)
+{
+    return load_min >= MMAP_RX_INITIAL_END && load_max <= MMAP_BASE;
+}
+
+/* Whether guest_place_image gave the current image the high layout. */
+static inline bool guest_layout_is_high(const guest_t *g)
+{
+    return g->layout_high;
+}
+
+/* guest_image_placement ends the low layout's stack at STACK_TOP_DEFAULT, or
+ * higher but at MMAP_RX_BASE at most, so only the high layout reaches
+ * MMAP_BASE, so stack_top == MMAP_BASE identifies the high layout.
+ */
+_Static_assert(STACK_TOP_DEFAULT <= MMAP_RX_BASE && MMAP_RX_BASE < MMAP_BASE,
+               "the low layout's stack has to end below MMAP_BASE");
+
+/* Whether an image loaded at [load_min, load_max) can be placed at all, and
+ * where. Either output may be NULL for a caller that only wants the verdict.
+ * The answer depends on the two bounds alone and commits nothing, so execve can
+ * settle the question while a refusal is still recoverable. guest_place_image
+ * is what writes it into a guest.
+ *
+ * The heap goes above the image. The stack goes above the heap and below
+ * MMAP_RX_BASE, where the mmap RX region begins, or to MMAP_BASE when
+ * guest_image_is_high holds.
+ *
+ * Returns false when they cannot fit below that bound.
+ */
+bool guest_image_placement(uint64_t load_min,
+                           uint64_t load_max,
                            uint64_t *brk_base_out,
                            uint64_t *stack_top_out);
 
-/* Place brk_base, brk_current, stack_top, and stack_base for an image whose
- * highest loaded address is load_max.
+/* Place brk_base, brk_current, stack_top, and stack_base for an image loaded at
+ * [load_min, load_max).
  *
- * Returns false on the same terms as guest_image_placement, and leaves all four
- * fields untouched when it does.
+ * Returns false on the same terms as guest_image_placement, and leaves every
+ * field untouched when it does.
  */
-bool guest_place_image(guest_t *g, uint64_t load_max);
+bool guest_place_image(guest_t *g, uint64_t load_min, uint64_t load_max);
+
+/* End of the heap range mapped RW at load: up to MMAP_RX_BASE, or for the high
+ * layout BRK_MIN_WINDOW past the first 2MiB boundary at or above brk_base.
+ * sys_brk maps what a grow reaches beyond it.
+ */
+uint64_t guest_heap_premap_end(const guest_t *g);
 
 /* The runtime infrastructure reserve, [interp_base - INFRA_RESERVE,
  * interp_base): page table pool, shim text and shim data.

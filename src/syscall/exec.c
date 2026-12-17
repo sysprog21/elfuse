@@ -1146,11 +1146,11 @@ static uint64_t exec_install_address_space(guest_t *g, const exec_image_t *img)
         }
     }
 
-    /* brk region (RW). Pre-mapped up to MMAP_RX_BASE. */
+    /* brk region (RW). */
     if (nregions >= MAX_REGIONS)
         goto too_many_regions;
     regions[nregions++] = (mem_region_t) {.gpa_start = g->brk_base,
-                                          .gpa_end = MMAP_RX_BASE,
+                                          .gpa_end = guest_heap_premap_end(g),
                                           .perms = MEM_PERM_RW};
 
     /* The dynamic stack bounds were recomputed above from the new brk. */
@@ -1694,7 +1694,8 @@ static int64_t exec_validate_image(guest_t *g,
      * guest gets ENOEXEC instead.
      */
     if (!target_is_rosetta &&
-        !guest_image_placement(elf_info->load_max + elf_load_base, NULL,
+        !guest_image_placement(elf_info->load_min + elf_load_base,
+                               elf_info->load_max + elf_load_base, NULL,
                                NULL)) {
         log_error("execve: %s leaves no room for the guest stack", path);
         return -LINUX_ENOEXEC;
@@ -2343,7 +2344,8 @@ int64_t sys_execve(hv_vcpu_t vcpu,
     exec_map_new_image(g, &image, c.exec_fd, c.path_host);
 
     /* Heap and stack, placed the same way the initial load places them. */
-    if (!guest_place_image(g, elf_info.load_max + elf_load_base)) {
+    if (!guest_place_image(g, elf_info.load_min + elf_load_base,
+                           elf_info.load_max + elf_load_base)) {
         log_fatal("execve failed after point of no return: no stack space");
         exit(128);
     }

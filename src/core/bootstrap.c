@@ -345,8 +345,8 @@ static bool build_boot_regions(mem_region_t *regions,
         }
     }
 
-    if (!append_boot_region(regions, nregions, g->brk_base, MMAP_RX_BASE,
-                            MEM_PERM_RW) ||
+    if (!append_boot_region(regions, nregions, g->brk_base,
+                            guest_heap_premap_end(g), MEM_PERM_RW) ||
         !append_boot_region(regions, nregions, g->stack_base, g->stack_top,
                             MEM_PERM_RW) ||
         !append_boot_region(regions, nregions, MMAP_RX_BASE,
@@ -471,7 +471,7 @@ int guest_bootstrap_prepare(guest_t *g,
          * checked so a later change to the layout constants is caught here
          * rather than in the guest.
          */
-        if (!guest_place_image(g, 0)) {
+        if (!guest_place_image(g, 0, 0)) {
             log_error("no room for the guest stack");
             return -1;
         }
@@ -500,7 +500,7 @@ int guest_bootstrap_prepare(guest_t *g,
          */
         g->elf_load_min = boot->elf_info.load_min + boot->elf_load_base;
 
-        if (!guest_place_image(g,
+        if (!guest_place_image(g, g->elf_load_min,
                                boot->elf_info.load_max + boot->elf_load_base)) {
             log_error("ELF leaves no room for the guest stack");
             return -1;
@@ -875,7 +875,7 @@ int guest_bootstrap_rosetta_post_reset(guest_t *g,
     /* Same placement, and the same unreachable-today failure, as the bootstrap
      * site above.
      */
-    if (!guest_place_image(g, 0)) {
+    if (!guest_place_image(g, 0, 0)) {
         log_error("no room for the guest stack");
         return -1;
     }

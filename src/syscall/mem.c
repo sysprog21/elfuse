@@ -871,6 +871,83 @@ static uint64_t find_free_gap(guest_t *g,
     return result;
 }
 
+/* Find a gap for an executable-only mapping. Under the high layout the heap
+ * lies inside [MMAP_RX_BASE, mmap_limit), and a mapping placed right above the
+ * break stops brk where Linux still grows it. Try below the break first (below
+ * the image, or a hole between its segments), then the space above the stack,
+ * and the gap above the heap only after both. The stack ends at MMAP_BASE
+ * there, so the second probe searches the RW arena and moves its gap hint; it
+ * starts on a 2 MiB block, so the mapping shares at most its last block with RW
+ * mappings, and guest_update_perms splits that block into pages.
+ */
+static uint64_t find_free_rx_gap(guest_t *g, uint64_t length, uint64_t align)
+{
+    if (guest_layout_is_high(g)) {
+        uint64_t off =
+            find_free_gap(g, length, MMAP_RX_BASE, g->brk_base, align);
+        if (off == UINT64_MAX)
+            off = find_free_gap(g, length, g->stack_top, g->mmap_limit,
+                                BLOCK_2MIB);
+        if (off != UINT64_MAX)
+            return off;
+    }
+    return find_free_gap(g, length, MMAP_RX_BASE, g->mmap_limit, align);
+}
+
+/* Whether a mapping with @prot belongs in the mmap RX area: executable and not
+ * writable, since HVF keeps W^X per 2 MiB block. mmap and mremap place by it,
+ * and the fork IPC copy reads the mark it raises.
+ */
+static bool prot_is_exec_only(int prot)
+{
+    return (prot & LINUX_PROT_EXEC) && !(prot & LINUX_PROT_WRITE);
+}
+
+/* The end of the window sys_mmap_high_va takes backing from: the Rosetta kernel
+ * buffer when there is one, else the infra reserve below interp_base.
+ */
+static uint64_t high_va_backing_limit(const guest_t *g)
+{
+    return g->kbuf_gpa ? g->kbuf_gpa : g->interp_base - INFRA_RESERVE;
+}
+
+/* Raise the high-water mark the fork IPC copy reads for a mapping placed at
+ * [start, end): mmap_next at or above MMAP_BASE, mmap_rx_next for an exec-only
+ * (@rx) mapping in the mmap RX area, and otherwise the span on the mapping's
+ * side of the image. A fixed exec-only mapping below MMAP_RX_BASE goes to a
+ * span, as [MMAP_RX_BASE, mmap_rx_next) never reaches it.
+ */
+static void mmap_raise_mark(guest_t *g, uint64_t start, uint64_t end, bool rx)
+{
+    if (start >= MMAP_BASE) {
+        /* sys_mmap_high_va takes backing from above mmap_next, up to
+         * high_va_backing_limit, so a fixed mapping anywhere below that limit,
+         * past mmap_limit too, raises the mark to its end: the backing then
+         * cannot take its pages, and the region copy sends them.
+         */
+        uint64_t limit = high_va_backing_limit(g);
+        uint64_t mark = end < limit ? end : limit;
+        if (start < limit && mark > g->mmap_next)
+            g->mmap_next = mark;
+        return;
+    }
+    if (rx && start >= MMAP_RX_BASE) {
+        if (end > g->mmap_rx_next)
+            g->mmap_rx_next = end;
+        return;
+    }
+    guest_span_t *span =
+        start < g->elf_load_min ? &g->mmap_below_image : &g->mmap_above_image;
+    if (!span->end) {
+        *span = (guest_span_t) {start, end};
+        return;
+    }
+    if (start < span->start)
+        span->start = start;
+    if (end > span->end)
+        span->end = end;
+}
+
 /* Convert Linux PROT_* flags to guest page table permission bits. MEM_PERM_R is
  * always set. PROT_NONE callers should skip this.
  */
@@ -1364,8 +1441,7 @@ static int64_t sys_mmap_high_va(guest_t *g,
         backing_gpa_start =
             ALIGN_UP((g->mmap_end > g->mmap_next) ? g->mmap_end : g->mmap_next,
                      BLOCK_2MIB);
-        backing_limit =
-            g->kbuf_gpa ? g->kbuf_gpa : (g->interp_base - INFRA_RESERVE);
+        backing_limit = high_va_backing_limit(g);
         if (backing_gpa_start >= backing_limit ||
             backing_span > backing_limit - backing_gpa_start)
             goto fail;
@@ -2159,6 +2235,7 @@ typedef struct {
     uint64_t end;
     uint64_t rx_next;
     uint64_t rx_end;
+    guest_span_t below_image, above_image;
     uint64_t rw_gap_hint;
     uint64_t rx_gap_hint;
 } mmap_alloc_state_t;
@@ -2179,6 +2256,8 @@ static mmap_alloc_state_t mmap_alloc_save(const guest_t *g)
         .end = g->mmap_end,
         .rx_next = g->mmap_rx_next,
         .rx_end = g->mmap_rx_end,
+        .below_image = g->mmap_below_image,
+        .above_image = g->mmap_above_image,
         .rw_gap_hint = g->mmap_rw_gap_hint,
         .rx_gap_hint = g->mmap_rx_gap_hint,
     };
@@ -2190,6 +2269,8 @@ static void mmap_alloc_restore(guest_t *g, const mmap_alloc_state_t *saved)
     g->mmap_end = saved->end;
     g->mmap_rx_next = saved->rx_next;
     g->mmap_rx_end = saved->rx_end;
+    g->mmap_below_image = saved->below_image;
+    g->mmap_above_image = saved->above_image;
     g->mmap_rw_gap_hint = saved->rw_gap_hint;
     g->mmap_rx_gap_hint = saved->rx_gap_hint;
 }
@@ -3114,11 +3195,11 @@ int64_t sys_brk(guest_t *g, uint64_t addr)
 
     /* Linux refuses a break that would run into the next mapping (do_brk_flags,
      * via find_vma_intersection), leaving a page between the two. Nothing here
-     * faults on the way to tell the grow to stop: the heap is premapped RW to
-     * MMAP_RX_BASE and the grow re-maps what it crosses, so an unbounded one
-     * extends page tables over whatever sits above the heap and memsets it to
-     * zero. Report the unchanged break, which glibc and musl read as "no more
-     * heap" before falling back to mmap.
+     * faults on the way to tell the grow to stop: the heap is premapped RW past
+     * the break (guest_heap_premap_end) and the grow re-maps what it crosses,
+     * so an unbounded one extends page tables over whatever sits above the heap
+     * and memsets it to zero. Report the unchanged break, which glibc and musl
+     * read as "no more heap" before falling back to mmap.
      *
      * The comparison is >=, so the highest break granted is one byte below the
      * neighbor rather than the one page below that Linux leaves, and the
@@ -3369,11 +3450,9 @@ static uint64_t mmap_pick_gap(guest_t *g,
          * mappings must be in separate 2MiB blocks from writable ones. The RX
          * region at MMAP_RX_BASE is pre-mapped with execute permission.
          */
-        result_off =
-            find_free_gap(g, length, MMAP_RX_BASE, g->mmap_limit, align);
+        result_off = find_free_rx_gap(g, length, align);
         if (result_off == UINT64_MAX && align != fallback_align)
-            result_off = find_free_gap(g, length, MMAP_RX_BASE, g->mmap_limit,
-                                       fallback_align);
+            result_off = find_free_rx_gap(g, length, fallback_align);
         if (result_off == UINT64_MAX) {
             log_debug(
                 "mmap: RX address space exhausted "
@@ -3382,10 +3461,7 @@ static uint64_t mmap_pick_gap(guest_t *g,
                 g->ipa_bits, (unsigned long long) (g->guest_size >> 30));
             return UINT64_MAX;
         }
-        /* High-water mark for fork IPC state transfer */
-        uint64_t rx_hwm = result_off + length;
-        if (rx_hwm > g->mmap_rx_next)
-            g->mmap_rx_next = rx_hwm;
+        mmap_raise_mark(g, result_off, result_off + length, true);
     } else {
         /* RW (or PROT_NONE, or PROT_READ): allocate from main mmap region.
          * Honor the address hint if provided and within bounds. Some
@@ -3440,10 +3516,7 @@ static uint64_t mmap_pick_gap(guest_t *g,
                 g->ipa_bits, (unsigned long long) (g->guest_size >> 30));
             return UINT64_MAX;
         }
-        /* High-water mark for fork IPC state transfer */
-        uint64_t rw_hwm = result_off + length;
-        if (rw_hwm > g->mmap_next)
-            g->mmap_next = rw_hwm;
+        mmap_raise_mark(g, result_off, result_off + length, false);
     }
     return result_off;
 }
@@ -3881,7 +3954,6 @@ static int64_t mmap_tagged(guest_t *g,
                            uint64_t shm_attach)
 {
     bool is_anon = (flags & LINUX_MAP_ANONYMOUS) != 0;
-    bool needs_exec = (prot & LINUX_PROT_EXEC) != 0;
     bool is_prot_none = (prot == LINUX_PROT_NONE);
     bool is_noreserve = is_anon && (flags & LINUX_MAP_NORESERVE) != 0;
     mmap_fresh_t fresh;
@@ -4049,6 +4121,8 @@ static int64_t mmap_tagged(guest_t *g,
                               result_off, length, host_backing_fd);
         if (commit_err < 0)
             return commit_err;
+        mmap_raise_mark(g, result_off, result_off + length,
+                        prot_is_exec_only(prot));
     }
 
     /* Non-fixed mmap: allocate from the gap-finding allocator and snapshot file
@@ -4101,8 +4175,7 @@ static int64_t mmap_tagged(guest_t *g,
             overlay_fd_writable(host_backing_fd))
             align = BLOCK_2MIB;
         uint64_t fallback_align = (uint64_t) hps;
-        result_off = mmap_pick_gap(g, addr, length,
-                                   needs_exec && !(prot & LINUX_PROT_WRITE),
+        result_off = mmap_pick_gap(g, addr, length, prot_is_exec_only(prot),
                                    align, fallback_align);
         if (result_off == UINT64_MAX) {
             mmap_fresh_dispose(&fresh);
@@ -4451,15 +4524,8 @@ static int64_t mremap_extend_in_place(guest_t *g,
             mark_region_touched(g, segment->start, segment->end);
     }
 
-    /* Update high-water marks */
-    uint64_t hwm = old_off + new_size;
-    if (old_off >= MMAP_RX_BASE && old_off < MMAP_BASE) {
-        if (hwm > g->mmap_rx_next)
-            g->mmap_rx_next = hwm;
-    } else if (old_off >= MMAP_BASE) {
-        if (hwm > g->mmap_next)
-            g->mmap_next = hwm;
-    }
+    mmap_raise_mark(g, old_off, old_off + new_size,
+                    prot_is_exec_only(track.prot));
     return 0;
 }
 
@@ -4589,8 +4655,6 @@ static int64_t mremap_grow_move_prepare(guest_t *g,
                            source->inherited_prefix, new_size,
                            source->first->vma_id))
         return -LINUX_ENOMEM;
-    int needs_exec = (track->prot & LINUX_PROT_EXEC) != 0;
-
     uint64_t new_off;
 
     /* mremap moves the data via read_file_range_to_guest and does not reinstall
@@ -4598,9 +4662,8 @@ static int64_t mremap_grow_move_prepare(guest_t *g,
      * segment-table growth. Stay at host-page alignment.
      */
     size_t mremap_align = host_page_size_cached();
-    if (needs_exec && !(track->prot & LINUX_PROT_WRITE))
-        new_off = find_free_gap(g, new_size, MMAP_RX_BASE, g->mmap_limit,
-                                mremap_align);
+    if (prot_is_exec_only(track->prot))
+        new_off = find_free_rx_gap(g, new_size, mremap_align);
     else
         new_off =
             find_free_gap(g, new_size, MMAP_BASE, g->mmap_limit, mremap_align);
@@ -4908,6 +4971,8 @@ int64_t sys_mremap(guest_t *g,
         }
         if (source_backing_ro)
             mark_region_backing_ro(g, new_off, new_off + new_size);
+        mmap_raise_mark(g, new_off, new_off + new_size,
+                        prot_is_exec_only(move.track.prot));
         mremap_move_dispose(&move);
         return finish_mremap(&source, (int64_t) guest_ipa(g, new_off));
     }
@@ -5002,15 +5067,8 @@ int64_t sys_mremap(guest_t *g,
         if (source_backing_ro)
             mark_region_backing_ro(g, new_off, new_off + new_size);
 
-        /* Update high-water marks */
-        uint64_t hwm = new_off + new_size;
-        if (new_off >= MMAP_RX_BASE && new_off < MMAP_BASE) {
-            if (hwm > g->mmap_rx_next)
-                g->mmap_rx_next = hwm;
-        } else if (new_off >= MMAP_BASE) {
-            if (hwm > g->mmap_next)
-                g->mmap_next = hwm;
-        }
+        mmap_raise_mark(g, new_off, new_off + new_size,
+                        prot_is_exec_only(track.prot));
 
         return finish_mremap(&source, (int64_t) guest_ipa(g, new_off));
     }

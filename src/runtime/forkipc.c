@@ -37,6 +37,7 @@
  * tests/bench-fork-cost.sh is what measures it on a given host.
  */
 
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -114,8 +115,8 @@ void fork_notify_vfork_exec(void)
 }
 
 /* Check the allocator and page-table cursors the parent sent against the
- * child's own page-table pool, then restore them and the Rosetta placement onto
- * the freshly created guest.
+ * child's own page-table pool, and layout_high against stack_top, then restore
+ * them and the Rosetta placement onto the freshly created guest.
  *
  * Returns 0, or -1 after logging; the caller owns the cleanup of the guest and
  * the socket.
@@ -149,11 +150,18 @@ static int fork_child_restore_layout(guest_t *g, const ipc_header_t *hdr)
                   (unsigned long long) hdr->ttbr0);
         return -1;
     }
+    /* Only the high layout ends the stack at MMAP_BASE. */
+    if (hdr->layout_high != (hdr->stack_top == MMAP_BASE)) {
+        log_error("fork-child: layout_high %d with stack_top 0x%llx",
+                  hdr->layout_high, (unsigned long long) hdr->stack_top);
+        return -1;
+    }
     g->brk_base = hdr->brk_base;
     g->brk_current = hdr->brk_current;
     g->elf_load_min = hdr->elf_load_min;
     g->stack_base = hdr->stack_base;
     g->stack_top = hdr->stack_top;
+    g->layout_high = hdr->layout_high;
     g->start_stack = hdr->start_stack;
     g->mmap_next = hdr->mmap_next;
     g->mmap_end = hdr->mmap_end;
@@ -161,6 +169,8 @@ static int fork_child_restore_layout(guest_t *g, const ipc_header_t *hdr)
     g->ttbr0 = hdr->ttbr0;
     g->mmap_rx_next = hdr->mmap_rx_next;
     g->mmap_rx_end = hdr->mmap_rx_end;
+    g->mmap_below_image = hdr->mmap_below_image;
+    g->mmap_above_image = hdr->mmap_above_image;
 
     /* Restore rosetta placement so the non-identity page-table entries that
      * came across in the memory transfer continue to resolve. ttbr1 points at
@@ -1810,8 +1820,9 @@ static int fork_prepare_shm_snapshot(const guest_t *g,
 
 /* Fill the fork IPC header from the parent's state: layout and allocator
  * cursors, identity, rlimits, Rosetta placement and the CLONE_CHILD_* request.
- * The child checks the magic, the rlimit table, the layout sizes and the
- * page-table cursors; the other fields are taken as sent.
+ * The child checks the magic, the rlimit table, the layout sizes, the
+ * page-table cursors and layout_high against stack_top; the other fields are
+ * taken as sent.
  */
 static void fork_build_header(const guest_t *g,
                               const clone_req_t *req,
@@ -1833,6 +1844,7 @@ static void fork_build_header(const guest_t *g,
         .brk_current = g->brk_current,
         .stack_base = g->stack_base,
         .stack_top = g->stack_top,
+        .layout_high = g->layout_high,
         .start_stack = g->start_stack,
         .mmap_next = g->mmap_next,
         .mmap_end = g->mmap_end,
@@ -1840,6 +1852,8 @@ static void fork_build_header(const guest_t *g,
         .ttbr0 = g->ttbr0,
         .mmap_rx_next = g->mmap_rx_next,
         .mmap_rx_end = g->mmap_rx_end,
+        .mmap_below_image = g->mmap_below_image,
+        .mmap_above_image = g->mmap_above_image,
         .uid = proc_get_uid(),
         .euid = proc_get_euid(),
         .suid = proc_get_suid(),
@@ -2022,6 +2036,22 @@ static int clone_check_flags(uint64_t flags,
     return 0;
 }
 
+/* ELFUSE_FORK_REGION_COPY=1, a test-only knob read at the first fork, sends
+ * guest memory range by range through the fork socket, as when the shared
+ * memory file cannot be created. tests/test-highbase-image runs under it.
+ */
+static bool fork_force_region_copy(void)
+{
+    static _Atomic int cached = -1; /* -1 = unread */
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v < 0) {
+        const char *env = getenv("ELFUSE_FORK_REGION_COPY");
+        v = env && strcmp(env, "1") == 0;
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
+    }
+    return v;
+}
+
 /* Kept as one function on purpose.
  *
  * One transaction. The failure paths unwind state established earlier in the
@@ -2171,7 +2201,7 @@ int64_t sys_clone(hv_vcpu_t vcpu,
     if (mmap_fork_prepare_anon_shared_locked(g, &anon_shared_txn) < 0)
         goto fail_snapshot;
 
-    bool use_shm = (g->shm_fd >= 0);
+    bool use_shm = g->shm_fd >= 0 && !fork_force_region_copy();
 
     if (fork_prepare_shm_snapshot(g, &use_shm, &snapshot_shm_fd) < 0)
         goto fail_snapshot;

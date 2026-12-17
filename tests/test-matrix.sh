@@ -174,6 +174,13 @@ run_elfuse()
     fi
 }
 
+# run_elfuse with the fork forced onto the region copy, and its debug log on
+# stdout for test_check to read.
+run_elfuse_region_copy()
+{
+    ELFUSE_FORK_REGION_COPY=1 timeout 30 "$ELFUSE" --verbose "$@" 2>&1
+}
+
 # 'timeout' cannot wrap a shell function, so this runner inlines the path
 # rewriting + ssh invocation that qemu_exec would otherwise do. Repo paths under
 # REPO_ROOT are rewritten to /mnt/host/...; the remote command is launched with
@@ -965,6 +972,18 @@ run_unit_tests()
     printf "\nLow-base ET_EXEC memory regression\n"
     test_rc "$runner" "test-lowbase-mem-200000" 0 "$bindir/test-lowbase-mem-200000"
     test_rc "$runner" "test-lowbase-mem-300000" 0 "$bindir/test-lowbase-mem-300000"
+
+    printf "\nHigh-base ET_EXEC placement\n"
+    test_rc "$runner" "test-highbase-image" 0 "$bindir/test-highbase-image"
+
+    # A fork child logs the regions it receives only on the region-copy path, so
+    # the lane fails if the knob stops reaching it.
+    if [ "$runner" = "run_elfuse" ]; then
+        test_check run_elfuse_region_copy \
+            "test-highbase-image (region-copy fork)" \
+            "fork-child: receiving [0-9]+ memory regions" \
+            "$bindir/test-highbase-image"
+    fi
 
     printf "\nmremap\n"
     test_rc "$runner" "test-mremap" 0 "$bindir/test-mremap"

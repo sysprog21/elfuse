@@ -200,6 +200,14 @@ Within-32-bit values are rendered with 8-digit padding; values that
 extend above 32 bits use 12-digit padding so a reader can tell the
 range class at a glance.
 
+An ET_EXEC that lies between `MMAP_RX_INITIAL_END` and `MMAP_BASE` (box64
+links at `0x34800000`) gets a second layout, so the range below it stays free
+for the fixed-address images it maps there: the heap starts on the page after
+the image, and the 8 MiB stack ends at `MMAP_BASE`. Linux without address
+randomization puts the heap at the same address. Executable mappings for such
+an image try the space below the break first, then the space above the stack,
+and the gap above the heap last, so the break keeps growing.
+
 High addresses, anchored to `interp_base` (computed from `guest_size`, see
 below). The runtime infrastructure reserve is a 16 MiB region placed at
 `[interp_base - INFRA_RESERVE, interp_base)` -- in the dead zone above

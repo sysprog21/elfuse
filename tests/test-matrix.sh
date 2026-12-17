@@ -1128,14 +1128,20 @@ run_unit_tests()
     test_rc "$runner" "test-lowbase-mem-300000" 0 "$bindir/test-lowbase-mem-300000"
 
     printf "\nHigh-base ET_EXEC placement\n"
-    test_rc "$runner" "test-highbase-image" 0 "$bindir/test-highbase-image"
+
+    # elfuse ends the high layout's stack at 8 GiB, which the test checks only
+    # when this is set; Linux places the stack elsewhere.
+    local stack_end=
+    [ "$runner" = "run_elfuse" ] && stack_end=1
+    HIGHBASE_STACK_END=$stack_end test_rc "$runner" "test-highbase-image" 0 \
+        "$bindir/test-highbase-image"
     test_rc "$runner" "test-fork-rx-span" 0 "$bindir/test-fork-rx-span"
 
     # A fork child logs the regions it receives only on the region-copy path, so
     # the lane fails if the knob stops reaching it, or if a fixed mapping near
     # the top of the guest raised the mark and the copy grew with it.
     if [ "$runner" = "run_elfuse" ]; then
-        test_check run_elfuse_region_copy_bounded \
+        HIGHBASE_STACK_END=1 test_check run_elfuse_region_copy_bounded \
             "test-highbase-image (region-copy fork)" \
             "fork-child regions above MMAP_BASE under 4096 MiB" \
             "$bindir/test-highbase-image"

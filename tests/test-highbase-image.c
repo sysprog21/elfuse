@@ -150,6 +150,21 @@ static int overlaps(uintptr_t lo, size_t len, uintptr_t start, uintptr_t end)
     return lo < end && lo + len > start;
 }
 
+/* The test matrix sets HIGHBASE_STACK_END in the elfuse lanes only. */
+static int elfuse_lane(void)
+{
+    const char *check = getenv("HIGHBASE_STACK_END");
+    return check && *check;
+}
+
+/* elfuse's high layout ends the stack at MMAP_BASE (8 GiB); Linux places the
+ * stack elsewhere.
+ */
+static int stack_end_ok(uintptr_t end)
+{
+    return !elfuse_lane() || end == 0x200000000UL;
+}
+
 /* The [stack] line of /proc/self/maps, or 0 when there is none. */
 static int stack_range(uintptr_t *start, uintptr_t *end)
 {
@@ -168,6 +183,15 @@ static int stack_range(uintptr_t *start, uintptr_t *end)
     }
     fclose(f);
     return found;
+}
+
+static void test_stack_end(void)
+{
+    TEST("stack ends where the layout puts it");
+    uintptr_t stack_start, stack_end;
+    EXPECT_TRUE(
+        stack_range(&stack_start, &stack_end) && stack_end_ok(stack_end),
+        "stack does not end at 8 GiB");
 }
 
 /* 1 GiB, more than the space between the mmap RX area's start and the image, so
@@ -550,12 +574,13 @@ static void test_execve_low(const char *self)
 }
 
 /* Where the window elfuse takes high-VA backing from ends: 16 MiB below the end
- * of [shim-data]. Linux has no such line, and any address will do there, so
- * this falls back to the value of a 1 TiB elfuse guest.
+ * of [shim-data], or 0 when an elfuse lane finds no such line. Linux has no
+ * such line, and any address will do there, so this falls back to the value of
+ * a 1 TiB elfuse guest.
  */
 static uintptr_t backing_top(void)
 {
-    uintptr_t top = 0xfeff000000UL;
+    uintptr_t top = elfuse_lane() ? 0 : 0xfeff000000UL;
     FILE *f = fopen("/proc/self/maps", "r");
     if (!f)
         return top;
@@ -577,7 +602,12 @@ static uintptr_t backing_top(void)
 static void test_fixed_near_backing_top(void)
 {
     TEST("child keeps a fixed page under the high-VA backing window's end");
-    void *want_at = (void *) (backing_top() - 4096);
+    uintptr_t top = backing_top();
+    if (!top) {
+        FAIL("no [shim-data] line in /proc/self/maps");
+        return;
+    }
+    void *want_at = (void *) (top - 4096);
     unsigned char *page =
         mmap(want_at, 4096, PROT_READ | PROT_WRITE,
              MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
@@ -618,7 +648,7 @@ static int exec_child_layout_ok(void)
     heap = grown;
     uintptr_t stack_start, stack_end;
     if (!image_intact() || !stack_range(&stack_start, &stack_end) ||
-        stack_start < (uintptr_t) sbrk(0))
+        stack_start < (uintptr_t) sbrk(0) || !stack_end_ok(stack_end))
         return 0;
     void *p = mmap((void *) 0x400000, LOW_HINT_LEN, PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -635,6 +665,7 @@ int main(int argc, char **argv)
     test_link_address();
     test_heap_above_image();
     test_heap();
+    test_stack_end();
 
     /* Before the executable mappings, which would raise the range every later
      * fork copies: about 1 GiB that stays, as the marks never shrink.

@@ -194,21 +194,11 @@ int fork_ipc_recv_fds(int sock, int *fds, int max_count, int *out_count)
     return 0;
 }
 
-int fork_ipc_send_memory_regions_locked(int ipc_sock,
-                                        const guest_t *g,
-                                        bool use_shm)
+static int send_used_regions(int ipc_sock,
+                             const guest_t *g,
+                             const used_region_t *used,
+                             int nregions)
 {
-    if (use_shm) {
-        uint32_t zero_regions = 0;
-        return fork_ipc_write_all(ipc_sock, &zero_regions,
-                                  sizeof(zero_regions));
-    }
-
-#define MAX_USED_REGIONS 16
-    used_region_t used[MAX_USED_REGIONS];
-    unsigned int shim_sz = proc_get_shim_size();
-    int nregions = guest_get_used_regions(g, shim_sz, used, MAX_USED_REGIONS);
-
     uint32_t num_regions = (uint32_t) nregions;
     if (fork_ipc_write_all(ipc_sock, &num_regions, sizeof(num_regions)) < 0)
         return -1;
@@ -235,6 +225,28 @@ int fork_ipc_send_memory_regions_locked(int ipc_sock,
     }
 
     return 0;
+}
+
+int fork_ipc_send_memory_regions_locked(int ipc_sock,
+                                        const guest_t *g,
+                                        bool use_shm)
+{
+    if (use_shm) {
+        uint32_t zero_regions = 0;
+        return fork_ipc_write_all(ipc_sock, &zero_regions,
+                                  sizeof(zero_regions));
+    }
+
+    int capacity = GUEST_FIXED_USED_REGIONS;
+    if (g->is_rosetta && g->brk_base != BRK_BASE_DEFAULT)
+        capacity += g->nregions;
+    used_region_t *used = calloc(capacity, sizeof(*used));
+    if (!used)
+        return -1;
+    int n = guest_get_used_regions(g, proc_get_shim_size(), used, capacity);
+    int rc = n < 0 ? -1 : send_used_regions(ipc_sock, g, used, n);
+    free(used);
+    return rc;
 }
 
 int fork_ipc_recv_memory_regions(int ipc_fd, guest_t *g)

@@ -1568,16 +1568,17 @@ run_suite()
 # elfuse-x86_64 baseline (79) counts the following eight Rosetta sub-suites:
 #   test-rosetta-cli.sh            = 4
 #   test-rosetta-failure-modes.sh  = 3
-#   test-rosetta-statics.sh        = 20
+#   test-rosetta-statics.sh        = 20 (+1 short path)
 #   test-rosetta-alpine.sh         = 33
 #   test-rosetta-audit.sh          = 2
 #   test-rosetta-jit.sh            = 2
 #   test-rosetta-glibc.sh          = 7
-#   test-rosetta-bss.py            = 8
-# The full per-binary inventory and the per-host capture process live in
-# docs/testing.md "x86_64 Acceptance Inventory and Per-Host Baselines". Bump
-# these counts in the same commit that grows or trims any sub-suite's Results
-# line so the matrix gate stays in sync.
+#   test-rosetta-bss.py            = 8 (+3 placement probes)
+# The four new checks fail the lane on error. Keep the shared floor until the
+# small-IPA hardware capture covers them. The full per-binary inventory and the
+# per-host capture process live in docs/testing.md "x86_64 Acceptance Inventory
+# and Per-Host Baselines". Bump these counts in the same commit that grows or
+# trims any sub-suite's Results line so the matrix gate stays in sync.
 #
 # Per-mode baseline gate. Encoded as "key|min_pass|max_fail" tuples in a
 # single indexed array so stock macOS bash 3.2 (which lacks 'declare -A') works

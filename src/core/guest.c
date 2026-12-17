@@ -262,6 +262,59 @@ bool guest_place_image(guest_t *g, uint64_t load_max)
     return true;
 }
 
+/* Rosetta reserves the span of a fixed-address executable before mapping its
+ * segments. A reservation covering the heap, stack or a seeded mmap arena fails
+ * even if the overlapping address falls between two PT_LOADs.
+ */
+bool guest_rosetta_image_placement(const elf_info_t *target,
+                                   uint64_t limit,
+                                   guest_t *out)
+{
+    uint64_t lo = target->load_min, hi = target->load_max;
+    uint64_t brk = BRK_BASE_DEFAULT, stack = STACK_TOP_DEFAULT;
+    uint64_t rx = MMAP_RX_BASE, rw = MMAP_BASE;
+    /* The seeded heap, stack and RX arena form one contiguous window. */
+    bool overlaps = (lo < MMAP_RX_INITIAL_END && brk < hi) ||
+                    (lo < MMAP_INITIAL_END && rw < hi);
+    uint64_t image_end;
+    if (target->e_type == ET_EXEC &&
+        (hi > limit || !align_up_ok(hi, BLOCK_2MIB, &image_end)))
+        return false;
+    if (target->e_type == ET_EXEC && overlaps) {
+        /* Preserve the default distances from the break to the stack and
+         * executable arena. Keep the writable arena at its usual address while
+         * the relocated executable arena still fits below it.
+         */
+        brk = image_end;
+        uint64_t shift = brk - BRK_BASE_DEFAULT;
+        if (!window_fits(shift, MMAP_RX_INITIAL_END, limit))
+            return false;
+        stack = shift + STACK_TOP_DEFAULT;
+        rx = shift + MMAP_RX_BASE;
+        if (rx + BLOCK_2MIB > rw) {
+            if (window_fits(shift, MMAP_INITIAL_END, limit)) {
+                rw = shift + MMAP_BASE;
+            } else {
+                /* On a narrow IPA the usual spacing may exceed the slab. Split
+                 * the tail between both arenas, keeping a full seed block on
+                 * each side of the boundary.
+                 */
+                rw = ALIGN_DOWN(rx + (limit - rx) / 2, BLOCK_2MIB);
+                if (rw < rx + BLOCK_2MIB || limit - rw < BLOCK_2MIB)
+                    return false;
+            }
+        }
+    }
+    if (out) {
+        out->brk_base = out->brk_current = brk;
+        out->stack_top = stack;
+        out->stack_base = stack - STACK_SIZE;
+        out->mmap_rx_base = out->mmap_rx_next = rx;
+        out->mmap_rw_base = out->mmap_next = rw;
+    }
+    return true;
+}
+
 /* Compute infrastructure placement from guest_size. */
 static bool compute_infra_layout(guest_t *g)
 {
@@ -449,6 +502,8 @@ int guest_init(guest_t *g, uint64_t size, uint32_t ipa_bits)
     g->brk_current = BRK_BASE_DEFAULT;
     g->mmap_next = MMAP_BASE;
     g->mmap_rx_next = MMAP_RX_BASE;
+    g->mmap_rx_base = MMAP_RX_BASE;
+    g->mmap_rw_base = MMAP_BASE;
 
     /* Query the maximum IPA size supported by the hardware/kernel. macOS 15+ on
      * Apple Silicon reports 40 bits (1TiB). Older versions or fallback yields
@@ -636,6 +691,8 @@ int guest_init_from_shm(guest_t *g,
     g->brk_current = BRK_BASE_DEFAULT;
     g->mmap_next = MMAP_BASE;
     g->mmap_rx_next = MMAP_RX_BASE;
+    g->mmap_rx_base = MMAP_RX_BASE;
+    g->mmap_rw_base = MMAP_BASE;
     g->guest_size = size;
     g->ipa_bits = ipa_bits;
 
@@ -1854,6 +1911,8 @@ void guest_reset(guest_t *g)
     g->mmap_end = MMAP_INITIAL_END;
     g->mmap_rx_next = MMAP_RX_BASE;
     g->mmap_rx_end = MMAP_RX_INITIAL_END;
+    g->mmap_rx_base = MMAP_RX_BASE;
+    g->mmap_rw_base = MMAP_BASE;
     g->mmap_rw_gap_hint = 0;
     g->mmap_rx_gap_hint = 0;
     g->ttbr0 = 0;
@@ -1900,11 +1959,30 @@ int guest_get_used_regions(const guest_t *g,
      * legacy default and would otherwise be silently dropped from the legacy
      * fork-IPC copy.
      */
-    if (n < max && g->brk_current > g->elf_load_min) {
-        out[n].offset = g->elf_load_min;
-        out[n].size = g->brk_current - g->elf_load_min;
-        n++;
+    uint64_t start = g->elf_load_min;
+    if (g->is_rosetta && g->brk_base != BRK_BASE_DEFAULT) {
+        /* Rosetta reserves the span between PT_LOADs as untouched PROT_NONE. A
+         * contiguous copy here would materialize every hole in both slabs. Keep
+         * mappings that once held bytes even if now inaccessible.
+         */
+        if (g->regions_tracker_stale ||
+            max < g->nregions + GUEST_FIXED_USED_REGIONS)
+            return -1;
+        for (int i = 0; i < g->nregions; i++) {
+            const guest_region_t *r = &g->regions[i];
+            if (r->start >= g->brk_base)
+                break;
+            if (!r->touched && !r->prot && r->backing_fd < 0)
+                continue;
+            uint64_t end = r->end < g->brk_base ? r->end : g->brk_base;
+            if (!window_fits(r->gpa_base, end - r->start, g->guest_size))
+                return -1;
+            out[n++] = (used_region_t) {r->gpa_base, end - r->start};
+        }
+        start = g->brk_base;
     }
+    if (n < max && g->brk_current > start)
+        out[n++] = (used_region_t) {start, g->brk_current - start};
 
     /* Stack (dynamic position, stored in guest_t) */
     if (n < max) {
@@ -1918,16 +1996,16 @@ int guest_get_used_regions(const guest_t *g,
      * contain PROT_NONE pages (zero-fill, no cost to copy). This is
      * conservative but correct for fork state transfer.
      */
-    if (n < max && g->mmap_next > MMAP_BASE) {
-        out[n].offset = MMAP_BASE;
-        out[n].size = g->mmap_next - MMAP_BASE;
+    if (n < max && g->mmap_next > g->mmap_rw_base) {
+        out[n].offset = g->mmap_rw_base;
+        out[n].size = g->mmap_next - g->mmap_rw_base;
         n++;
     }
 
     /* mmap RX region (code mappings from dynamic linker) */
-    if (n < max && g->mmap_rx_next > MMAP_RX_BASE) {
-        out[n].offset = MMAP_RX_BASE;
-        out[n].size = g->mmap_rx_next - MMAP_RX_BASE;
+    if (n < max && g->mmap_rx_next > g->mmap_rx_base) {
+        out[n].offset = g->mmap_rx_base;
+        out[n].size = g->mmap_rx_next - g->mmap_rx_base;
         n++;
     }
 

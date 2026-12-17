@@ -38,7 +38,6 @@ FIXTURES="${FIXTURES_DIR:-externals/test-fixtures}"
 STATICBIN_LONG="${FIXTURES}/x86_64-musl/staticbin/bin"
 ROSETTA_PATH="${MATRIX_ROSETTA_TRANSLATOR:-/Library/Apple/usr/libexec/oah/RosettaLinux/rosetta}"
 
-SHORTDIR=/tmp/elfuse-r
 STATICBIN=""
 
 # Shared report_pass / report_fail / report_skip + Results: summary emitter.
@@ -102,8 +101,8 @@ fi
 
 require_timeout
 
-rm -rf "$SHORTDIR"
-mkdir -p "$SHORTDIR"
+SHORTDIR=$(mktemp -d /tmp/elfuse-r.XXXXXX)
+trap 'rm -rf "$SHORTDIR"' EXIT
 staticbin_abs="$(cd "$STATICBIN_LONG" && pwd)"
 STATICBIN="$staticbin_abs"
 
@@ -113,8 +112,6 @@ STATICBIN="$staticbin_abs"
 # fast-path and silently bypass the /proc/self/fd/3 alias that the long-path
 # tests are meant to exercise.
 export HOME="$SHORTDIR"
-
-trap 'rm -rf "$SHORTDIR"' EXIT
 
 printf 'elfuse:    %s\n' "$ELFUSE"
 printf 'fixtures:  %s\n' "$STATICBIN"
@@ -251,6 +248,17 @@ elif [ "$env_warm_rc" = "124" ]; then
     report_fail "env-execve-warm: timed out (likely hang in re-bootstrap)"
 else
     report_fail "env-execve-warm: rc=$env_warm_rc (expected 0)"
+fi
+
+# Exercise the short VZ_CAPS path and close the startup descriptor before
+# running another applet in the same translated process.
+short="$SHORTDIR/busybox"
+if cp "$STATICBIN/busybox" "$short"; then
+    run_static_check "short-path-close-execfd" "^short-ok$" 0 "$short" sh -c \
+        'exec 3>&-; echo short-ok'
+else
+    total=$((total + 1))
+    report_fail "short-path-close-execfd: fixture copy failed"
 fi
 
 # Summary

@@ -183,7 +183,16 @@ Guest memory is identity-mapped (guest VA == guest IPA). Large areas use 2 MiB
 block descriptors by default; mappings that need mixed permissions are split
 to 4 KiB L3 pages (see [Page Table Splitting](#page-table-splitting)).
 
-Low, fixed addresses:
+Default low addresses for small images
+
+Rosetta reserves the full span of a fixed x86-64 executable, including
+holes between segments. If it overlaps the heap, stack or either mmap seed,
+the heap starts at the next 2 MiB boundary at or above the image end.
+The stack and RX floor move by the same amount. RW stays at 8 GiB when
+the RX seed fits below it. Otherwise RW shifts too, or splits the remaining
+space with RX when the usual spacing would exceed the slab. Fork restores
+the resulting floors. The region-copy fallback skips untouched reservations.
+
 
 ```
 0x00400000   - varies:       ELF LOAD segments (PIE_LOAD_BASE for ET_DYN)
@@ -264,8 +273,8 @@ entries. Whole-block permission changes are done in place without splitting.
 
 `mmap` itself uses a gap-finding allocator that walks the sorted region array
 to find free address space. `PROT_EXEC` requests go to the RX region
-(`MMAP_RX_BASE = 0x10000000`); other requests go to the RW region
-(`MMAP_BASE = 0x200000000`). Address hints are honored when possible. This
+(default `MMAP_RX_BASE = 0x10000000`); other requests go to the RW region
+(default `MMAP_BASE = 0x200000000`). Address hints are honored when possible. This
 arrangement makes `.text` and `.data` land in different 2 MiB blocks where
 practical, and L3 splitting handles the residual cases where they share a
 block.

@@ -43,7 +43,9 @@ ELFUSE_HOST_NOFILE_MIN ?= $(shell bash "$(CURDIR)/tests/test-config.sh" --host-n
         test-sysroot-name-unique \
         test-sysroot-name-relative \
         test-nosysroot-literal-names test-sysroot-outside-names \
-        test-sysroot-root test-path-fold test-usb-sysfs test-usb-sysfs-sysroot \
+        test-sysroot-root test-sysroot-maps-exe test-sysroot-exe-swap \
+        test-path-fold \
+        test-usb-sysfs test-usb-sysfs-sysroot \
         test-usb-sysfs-matrix \
         test-usb-sysfs-overflow test-usbdev-ioctl test-usbdev-faults \
         test-usbdev-urb-loopback test-usbdev-sync-clamp \
@@ -382,6 +384,8 @@ check: $(ELFUSE_BIN) $(TEST_DEPS) check-syscall-coverage check-eintr-contract ch
 	$(call run-lane,test-absock-cleanup,absock namespace lifecycle)
 	$(call run-lane,test-registry-stale-pid,stale registry record on a reused host pid)
 	$(call run-lane,test-sysroot-root,sysroot mounted at /)
+	$(call run-lane,test-sysroot-maps-exe,maps and exe name the image by its guest path)
+	$(call run-lane,test-sysroot-exe-swap,exe stays the image after its path is replaced)
 	$(call run-lane,test-nosysroot-literal-names,literal names without a sysroot)
 	$(call run-lane,test-sysroot-outside-names,literal names outside the sysroot)
 	$(call run-lane,test-sysroot-chdir,guest-visible working directory)
@@ -957,6 +961,110 @@ test-sysroot-inotify-names: $(ELFUSE_BIN) $(BUILD_DIR)/test-sysroot-inotify-name
 ## The degenerate sysroot: a one-character host prefix
 test-sysroot-root: $(ELFUSE_BIN) $(BUILD_DIR)/test-sysroot-root
 	$(ELFUSE_BIN) --sysroot / $(BUILD_DIR)/test-sysroot-root
+
+# Each way of naming the image (its own path, a symlink, a relative path, execve
+# through the symlink, a #! script) must show the guest the file it resolves to,
+# by its path inside the sysroot. A re-exec through /proc/self/exe keeps
+# /proc/self/exe as AT_EXECFN, and an image in /dev/shm or outside the sysroot
+# keeps the path the guest gave, made absolute when it is relative. A file with
+# two hard links is named by the one it was started as, while another process
+# keeps opening the other one, which makes F_GETPATH return that. Started as
+# /proc/self/fd/0, the program re-execs itself through /proc/self/exe after fd 0
+# was reused. Without a sysroot the image starts through the /tmp link and reports
+# the resolved path; it runs from a short directory, because a maps line holds
+# 63 bytes of the path. With the musl rootfs, a dynamic guest started through a
+# symlink, directly and through execve, also checks that maps names the file the
+# link resolves to and the loader, and that every path in it is a file in the
+# sysroot, not a link and not a host path.
+## /proc/self/maps and /proc/self/exe name the image by its guest path
+test-sysroot-maps-exe: $(ELFUSE_BIN) $(BUILD_DIR)/test-sysroot-maps-exe
+	@$(SYSROOT_SCRATCH); \
+	elfuse="$(abspath $(ELFUSE_BIN))"; \
+	mkdir -p "$$tmpdir/bin"; \
+	cp $(BUILD_DIR)/test-sysroot-maps-exe "$$tmpdir/bin/maps-exe"; \
+	ln -s maps-exe "$$tmpdir/bin/alias"; \
+	"$$elfuse" --sysroot "$$tmpdir" /bin/maps-exe /bin/maps-exe /bin/alias; \
+	"$$elfuse" --sysroot "$$tmpdir" /bin/alias /bin/maps-exe; \
+	(cd "$$tmpdir" && "$$elfuse" --sysroot "$$tmpdir" bin/alias /bin/maps-exe); \
+	printf '#!/bin/maps-exe /bin/maps-exe\n' > "$$tmpdir/bin/script"; \
+	chmod +x "$$tmpdir/bin/script"; \
+	"$$elfuse" --sysroot "$$tmpdir" /bin/script; \
+	ln "$$tmpdir/bin/maps-exe" "$$tmpdir/bin/hard"; \
+	ln -s hard "$$tmpdir/bin/hard-alias"; \
+	perl -e 'open O, ">", $$ARGV[1]; $$p = getppid; while (getppid == $$p) { open F, "<", $$ARGV[0] or die }' \
+	    "$$tmpdir/bin/maps-exe" "$$tmpdir/opening" & opener=$$!; \
+	until [ -e "$$tmpdir/opening" ]; do kill -0 $$opener; sleep 0.01; done; \
+	"$$elfuse" --sysroot "$$tmpdir" /bin/hard-alias /bin/hard /bin/hard-alias || \
+		{ kill $$opener; exit 1; }; \
+	kill $$opener; rm "$$tmpdir/bin/hard" "$$tmpdir/bin/hard-alias"; \
+	"$$elfuse" --sysroot "$$tmpdir" /bin/maps-exe /bin/maps-exe /proc/self/exe; \
+	"$$elfuse" --sysroot "$$tmpdir" /bin/maps-exe /bin/maps-exe \
+	    /dev/shm/maps-exe-$$$$; \
+	"$$elfuse" --sysroot "$$tmpdir" /bin/maps-exe /bin/maps-exe \
+	    /proc/self/fd/0 /proc/self/exe < $(BUILD_DIR)/test-sysroot-maps-exe; \
+	short=$$(mktemp -d /tmp/maps-exe.XXXXXX); \
+	trap 'rm -rf "$$tmpdir" "$$short"' EXIT; \
+	cp $(BUILD_DIR)/test-sysroot-maps-exe "$$short/maps-exe"; \
+	bin="$$(cd "$$short" && pwd -P)/maps-exe"; \
+	"$$elfuse" "$$short/maps-exe" "$$bin" /dev/shm/maps-exe-$$$$; \
+	(cd "$$short" && "$$elfuse" --sysroot "$$tmpdir" ./maps-exe "$$bin" \
+	    ./maps-exe); \
+	mkdir "$$short/sub"; \
+	(cd "$$short/sub" && "$$elfuse" --sysroot "$$tmpdir" ../maps-exe "$$bin" \
+	    ../sub/../maps-exe); \
+	root="$(SYSROOT_DIR)"; \
+	if [ -z "$$root" ] || [ ! -f "$$root/lib/ld-musl-aarch64.so.1" ] || \
+	    [ ! -L "$$root/bin/cat" ]; then \
+		printf "$(YELLOW)SKIP$(RESET) dynamic case (musl fixtures missing)\n"; \
+		exit 0; \
+	fi; \
+	real=$$(cd "$$root" && pwd -P); \
+	image=$$(readlink -f "$$root/bin/cat"); \
+	image=$${image#"$$real"}; \
+	for start in "/bin/cat" "/usr/bin/env cat"; do \
+		maps=$$("$$elfuse" --sysroot "$$root" $$start /proc/self/maps); \
+		printf '%s\n' "$$maps" | grep -q " $$image\$$" || \
+			{ echo "$$start: no $$image line in maps"; exit 1; }; \
+		printf '%s\n' "$$maps" | grep -q ' /lib/ld-musl-aarch64.so.1$$' || \
+			{ echo "$$start: no loader line in maps"; exit 1; }; \
+		for p in $$(printf '%s\n' "$$maps" | awk '$$6 ~ /^\// {print $$6}' | sort -u); do \
+			if [ ! -f "$$root$$p" ] || [ -L "$$root$$p" ]; then \
+				echo "$$start: maps names $$p"; exit 1; \
+			fi; \
+		done; \
+		echo "$$start: maps names $$image and the loader, all files in the sysroot"; \
+	done
+
+# The guest replaces its own program file with a symlink that climbs out of the
+# sysroot to another program. Opening /proc/self/exe and running it must reach
+# the program that was started, never the host file, also from a fork child and
+# after the program's last name is gone.
+## /proc/self/exe stays the running image after its path is replaced
+test-sysroot-exe-swap: $(ELFUSE_BIN) $(BUILD_DIR)/test-sysroot-exe-swap
+	@$(SYSROOT_SCRATCH); \
+	outdir=$$(mktemp -d); \
+	trap 'rm -rf "$$tmpdir" "$$outdir"' EXIT; \
+	mkdir "$$tmpdir/bin"; \
+	for f in swap other clone fault nofd novol; do \
+		cp $(BUILD_DIR)/test-sysroot-exe-swap "$$tmpdir/bin/$$f"; \
+	done; \
+	cp $(BUILD_DIR)/test-sysroot-exe-swap "$$outdir/outside"; \
+	printf 'outside' >> "$$outdir/outside"; \
+	out="$$(cd "$$outdir" && pwd -P)/outside"; \
+	up=$$(cd "$$tmpdir/bin" && pwd -P | sed 's,/[^/]*,../,g'); \
+	$(ELFUSE_BIN) --sysroot "$$tmpdir" /bin/swap "$$up$${out#/}"; \
+	if [ "$$(readlink "$$tmpdir/bin/swap")" != "$$up$${out#/}" ] || \
+	    ! cmp -s "$$tmpdir/bin/swap" "$$outdir/outside"; then \
+		echo "the symlink does not lead out of the sysroot"; exit 1; \
+	fi; \
+	ELFUSE_IMAGE_COPY_FAULT=clone \
+	    $(ELFUSE_BIN) --sysroot "$$tmpdir" /bin/clone "$$up$${out#/}"; \
+	ELFUSE_IMAGE_COPY_FAULT=copy \
+	    $(ELFUSE_BIN) --sysroot "$$tmpdir" /bin/fault x copy-fault 0; \
+	ELFUSE_IMAGE_FD_FAULT=1 \
+	    $(ELFUSE_BIN) --sysroot "$$tmpdir" /bin/nofd /bin/nofd fd-fault 0; \
+	ELFUSE_IMAGE_COPY_FAULT=novol \
+	    $(ELFUSE_BIN) --sysroot "$$tmpdir" /bin/novol /bin/novol novol 0
 
 ## Escape-shaped host names must mean themselves when there is no sysroot
 # Same binary as test-sysroot-outside-names: one set of assertions, two

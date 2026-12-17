@@ -20,7 +20,7 @@
 /* Fork IPC protocol identity. Bump this whenever the header layout or ordered
  * fork payload changes incompatibly.
  */
-#define FORK_IPC_PROTOCOL_MAGIC 0x454C4657U /* "ELFW" */
+#define FORK_IPC_PROTOCOL_MAGIC 0x454C4741U /* "ELGA" */
 
 #define IPC_MAGIC_HEADER FORK_IPC_PROTOCOL_MAGIC
 #define IPC_MAGIC_SENTINEL 0x454C4F4BU /* "ELOK" */
@@ -121,9 +121,10 @@ typedef struct {
      *
      * path_poll_capable rides along for the same reason and cannot be rebuilt
      * on the far side: the child holds the descriptor, not the guest path the
-     * parent classified it from.
+     * parent classified it from. image_copy likewise: the child cannot tell the
+     * copy from a file the guest named the same.
      */
-    int32_t foreign_description, nonblock_owned, path_poll_capable;
+    int32_t foreign_description, nonblock_owned, path_poll_capable, image_copy;
     char proc_path[FD_VIRTUAL_PATH_MAX];
 
     /* FD_PIDFD only: the target a pidfd names lives in the parent's registry,

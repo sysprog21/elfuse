@@ -184,6 +184,7 @@ test-fd-race
 test-dup-setfl-race
 test-pipe-steal
 test-fd-pin-lock
+test-exe-record-lock # host_nofile=elfuse-minimum
 
 [section] Multithreaded fork tests
 test-mt-fork

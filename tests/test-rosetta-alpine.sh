@@ -256,6 +256,21 @@ run_re "du-sk-data" "^[1-9][0-9]*[[:space:]]" \
 run_re "readlink-self-exe-not-rosetta" "/busybox$" \
     "${STATICBIN}/busybox" "readlink" "/proc/self/exe"
 
+# The process name is the last component of the path the program was started by,
+# as Linux takes it from the execve path, not the file the applet link resolves
+# to: cat, not busybox, at startup and after an execve.
+run_re "comm-through-link" "^[0-9]+ \(cat\) " \
+    "${STATICBIN}/cat" "/proc/self/stat"
+run_re "comm-through-link-after-exec" "^[0-9]+ \(cat\) " \
+    "${STATICBIN}/env" "${STATICBIN}/cat" "/proc/self/stat"
+
+# Known difference: a re-exec through /proc/self/exe names the process busybox,
+# where Linux names it exe, because Rosetta rewrites the execve path to the file
+# before elfuse sees the call. When Rosetta stops doing that, this check fails
+# and the name to expect is exe.
+run_re "comm-after-self-exe-is-busybox" "^[0-9]+ \(busybox\) " \
+    "${STATICBIN}/busybox" sh -c 'exec /proc/self/exe cat /proc/self/stat'
+
 # Hashing - libc per-byte loops + per-iteration computation
 
 run_re "sha256-fruits" "^[0-9a-f]{64}  " \

@@ -32,6 +32,7 @@
 #include "syscall/asyncio.h"
 #include "syscall/internal.h"
 #include "syscall/poll.h"
+#include "syscall/proc.h"
 #include "syscall/sys.h"
 
 /* Protects the FD table (fd_alloc, fd_alloc_at, fd_alloc_from, sys_close). File
@@ -313,6 +314,7 @@ static inline void fd_init_entry(int fd,
             fd_alias_spec.foreign_description = src->foreign_description;
             fd_alias_spec.nonblock_owned = src->nonblock_owned;
             fd_alias_spec.path_poll_capable = src->path_poll_capable;
+            fd_alias_spec.image_copy = src->image_copy;
         }
     }
 
@@ -353,6 +355,7 @@ static inline void fd_init_entry(int fd,
      */
     fd_table[fd].path_poll_capable =
         fd_alias_pending && fd_alias_spec.path_poll_capable;
+    fd_table[fd].image_copy = fd_alias_pending && fd_alias_spec.image_copy;
     fd_table[fd].seals = 0;
 
     /* Whether a host read/write can block, so the fast-path and slow-path
@@ -881,6 +884,7 @@ fd_lifetime_t *fd_mark_closed_unlocked(int fd)
     fd_table[fd].dir = NULL;
     fd_table[fd].proc_path[0] = '\0';
     fd_table[fd].path_poll_capable = false;
+    fd_table[fd].image_copy = false;
     fd_table[fd].linux_flags = 0;
     fd_table[fd].seals = 0;
     fd_table[fd].fasync_owner_type = FASYNC_OWNER_NONE;
@@ -1105,6 +1109,29 @@ int fd_host_ref_acquire(int guest_fd,
     }
 }
 
+/* Close the host descriptor of a guest descriptor, and with it any replaced
+ * image descriptor kept for the same file (proc_image_note_close).
+ */
+static void fd_host_close(int host_fd)
+{
+    proc_image_note_close(host_fd);
+    close(host_fd);
+}
+
+bool fd_table_holds_file(dev_t dev, ino_t ino)
+{
+    bool found = false;
+    pthread_mutex_lock(&fd_lock);
+    for (int i = 0; i < FD_TABLE_SIZE && !found; i++) {
+        struct stat st;
+        found = fd_table[i].type != FD_CLOSED && fd_table[i].host_fd >= 0 &&
+                fstat(fd_table[i].host_fd, &st) == 0 && st.st_dev == dev &&
+                st.st_ino == ino;
+    }
+    pthread_mutex_unlock(&fd_lock);
+    return found;
+}
+
 void fd_lifetime_release(fd_lifetime_t *lifetime)
 {
     /* Release so every use this thread made of the object happens before the
@@ -1131,7 +1158,7 @@ void fd_lifetime_release(fd_lifetime_t *lifetime)
     if (lifetime->dir)
         dir_stream_release(lifetime->dir);
     else if (lifetime->type != FD_STDIO)
-        close(lifetime->host_fd);
+        fd_host_close(lifetime->host_fd);
     free(lifetime);
 }
 
@@ -1163,7 +1190,7 @@ void fd_retire_published(int fd, int host_fd)
 {
     if (!RANGE_CHECK(fd, 0, FD_TABLE_SIZE)) {
         if (host_fd >= 0)
-            close(host_fd);
+            fd_host_close(host_fd);
         return;
     }
 
@@ -1179,7 +1206,7 @@ void fd_retire_published(int fd, int host_fd)
     if (lifetime)
         fd_lifetime_release(lifetime);
     else if (still_ours && host_fd >= 0)
-        close(host_fd);
+        fd_host_close(host_fd);
 }
 
 /* Snapshot an fd entry under fd_lock.
@@ -1475,7 +1502,7 @@ void fd_cleanup_entry(int guest_fd, const fd_entry_t *snap)
     if (snap->lifetime)
         fd_lifetime_release(snap->lifetime);
     else if (!stream_owns_host_fd && snap->type != FD_STDIO)
-        close(snap->host_fd);
+        fd_host_close(snap->host_fd);
 
     /* Last: the slot's own reference on the stream, and with it the descriptor
      * when no getdents64 or pin still holds one.

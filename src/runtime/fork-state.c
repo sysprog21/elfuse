@@ -330,6 +330,7 @@ int fork_ipc_send_fd_table(int ipc_sock)
             fd_table[i].foreign_description;
         fd_entries[num_fds].nonblock_owned = fd_table[i].nonblock_owned;
         fd_entries[num_fds].path_poll_capable = fd_table[i].path_poll_capable;
+        fd_entries[num_fds].image_copy = fd_table[i].image_copy;
         fd_entries[num_fds].seals = fd_table[i].seals;
         fd_entries[num_fds].ofd_id = fd_table[i].ofd_id;
         fd_entries[num_fds].fasync_owner_type = fd_table[i].fasync_owner_type;
@@ -514,6 +515,7 @@ int fork_ipc_recv_fd_table(int ipc_fd, guest_t *g)
                    sizeof(fd_table[gfd].proc_path));
             fd_table[gfd].path_poll_capable =
                 fd_entries[i].path_poll_capable != 0;
+            fd_table[gfd].image_copy = fd_entries[i].image_copy != 0;
             fd_table[gfd].seals = fd_entries[i].seals;
         } else if (fd_entries[i].type == FD_PIDFD) {
             /* The descriptor that arrived is the parent's pipe, whose write end
@@ -594,6 +596,7 @@ int fork_ipc_recv_fd_table(int ipc_fd, guest_t *g)
                    sizeof(fd_table[gfd].proc_path));
             fd_table[gfd].path_poll_capable =
                 fd_entries[i].path_poll_capable != 0;
+            fd_table[gfd].image_copy = fd_entries[i].image_copy != 0;
             fd_table[gfd].seals = fd_entries[i].seals;
             if (fd_entries[i].type == FD_URANDOM)
                 urandom_fd_reset_cache(gfd);
@@ -852,6 +855,25 @@ static int fork_ipc_send_backing_fds(int ipc_sock,
     return 0;
 }
 
+/* Send the descriptor of the current image, after a byte that says whether
+ * there is one; a child sent none finds the image by name. The stored
+ * descriptor itself goes, borrowed: closing a duplicate after the send would
+ * drop the parent's record locks on the image, which Linux keeps across fork.
+ */
+static int fork_ipc_send_elf_fd(int ipc_sock)
+{
+    int fd;
+    proc_image_t *image = proc_image_acquire(&fd);
+    uint8_t has_fd = image ? 1 : 0;
+    int rc = fork_ipc_write_all(ipc_sock, &has_fd, sizeof(has_fd));
+    if (image) {
+        if (rc == 0)
+            rc = fork_ipc_send_fds(ipc_sock, &fd, 1);
+        proc_image_release(image);
+    }
+    return rc;
+}
+
 int fork_ipc_send_process_state(int ipc_sock,
                                 const guest_region_t *regions_snapshot,
                                 uint32_t num_guest_regions,
@@ -876,11 +898,15 @@ int fork_ipc_send_process_state(int ipc_sock,
 
     char elf_path_ipc[LINUX_PATH_MAX] = {0};
     (void) proc_elf_path_snapshot(elf_path_ipc, sizeof(elf_path_ipc));
+    char comm_ipc[16] = {0};
+    (void) proc_comm_snapshot(comm_ipc, sizeof(comm_ipc));
     char elfuse_path_ipc[LINUX_PATH_MAX] = {0};
     const char *hp = proc_get_elfuse_path();
     if (hp)
         str_copy_trunc(elfuse_path_ipc, hp, sizeof(elfuse_path_ipc));
     if (fork_ipc_write_all(ipc_sock, elf_path_ipc, sizeof(elf_path_ipc)) < 0 ||
+        fork_ipc_write_all(ipc_sock, comm_ipc, sizeof(comm_ipc)) < 0 ||
+        fork_ipc_send_elf_fd(ipc_sock) < 0 ||
         fork_ipc_write_all(ipc_sock, elfuse_path_ipc, sizeof(elfuse_path_ipc)) <
             0)
         return -1;
@@ -1038,12 +1064,26 @@ int fork_ipc_recv_process_state(int ipc_fd,
     proc_set_sysroot_casefold(sysroot_casefold_ipc != 0);
 
     char elf_path_ipc[LINUX_PATH_MAX];
-    if (fork_ipc_read_all(ipc_fd, elf_path_ipc, sizeof(elf_path_ipc)) < 0) {
+    char comm_ipc[16];
+    uint8_t has_elf_fd;
+    if (fork_ipc_read_all(ipc_fd, elf_path_ipc, sizeof(elf_path_ipc)) < 0 ||
+        fork_ipc_read_all(ipc_fd, comm_ipc, sizeof(comm_ipc)) < 0 ||
+        fork_ipc_read_all(ipc_fd, &has_elf_fd, sizeof(has_elf_fd)) < 0) {
         log_error("fork-child: failed to read elf path");
         return -1;
     }
-    if (elf_path_ipc[0] != '\0')
-        proc_set_elf_path(elf_path_ipc);
+    elf_path_ipc[sizeof(elf_path_ipc) - 1] = '\0';
+    comm_ipc[sizeof(comm_ipc) - 1] = '\0';
+    int elf_fd = -1;
+    int nfds = 0;
+    if (has_elf_fd && (fork_ipc_recv_fds(ipc_fd, &elf_fd, 1, &nfds) < 0 ||
+                       fcntl(elf_fd, F_SETFD, FD_CLOEXEC) < 0)) {
+        if (elf_fd >= 0)
+            close(elf_fd);
+        log_error("fork-child: failed to receive the image descriptor");
+        return -1;
+    }
+    proc_set_elf_path(elf_path_ipc, elf_fd, comm_ipc);
 
     char elfuse_path_ipc[LINUX_PATH_MAX];
     if (fork_ipc_read_all(ipc_fd, elfuse_path_ipc, sizeof(elfuse_path_ipc)) <

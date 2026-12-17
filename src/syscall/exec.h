@@ -15,6 +15,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include "core/guest.h"
+#include "linux-limits.h"
 
 /* Execute a new binary, replacing current process image. Reads path, argv[],
  * envp[] from guest memory, reloads ELF, resets state.
@@ -47,10 +48,28 @@ void exec_handoff_wake_waiters(void);
  */
 int64_t exec_run_handoff(hv_vcpu_t vcpu, guest_t *g, bool verbose);
 
+/* Room for "/dev/fd/<fd>/" in front of a path. */
+#define EXEC_STARTED_AS_MAX (LINUX_PATH_MAX + 32)
+
+/* What sc_execveat resolved for an execveat through a descriptor: the host path
+ * the image is opened by, and the path Linux reports as the one given (see
+ * execveat(2)), which AT_EXECFN carries: the guest's own when it is absolute,
+ * /dev/fd/<dirfd>/<path> when it is relative, /dev/fd/<fd> when it is empty.
+ * When comm_from_host is set, which is for an empty path, the process name is
+ * the last component of host_path as a guest path, because Linux takes it from
+ * the file then. Otherwise it is the last component of started_as.
+ */
+typedef struct {
+    char host_path[LINUX_PATH_MAX];
+    char started_as[EXEC_STARTED_AS_MAX];
+    bool comm_from_host;
+} exec_at_t;
+
+/* @at is NULL for an execve of the guest path at @path_gva. */
 int64_t sys_execve(hv_vcpu_t vcpu,
                    guest_t *g,
                    uint64_t path_gva,
                    uint64_t argv_gva,
                    uint64_t envp_gva,
                    bool verbose,
-                   const char *host_path);
+                   const exec_at_t *at);

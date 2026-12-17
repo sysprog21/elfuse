@@ -19,6 +19,7 @@
 #include "utils.h"
 
 #include "core/sysroot.h"
+#include "debug/log.h"
 #include "syscall/casefold-walk.h"
 
 #include "runtime/thread.h"
@@ -33,13 +34,53 @@ static const unsigned char *shim_blob_ptr = NULL;
 static unsigned int shim_blob_size = 0;
 static bool shim_blob_owned = false;
 
-/* Current ELF and launcher paths. */
+/* The descriptor of the image, counted. A caller borrows it under a reference
+ * rather than duplicating it, because closing any descriptor of a file drops
+ * the process's POSIX record locks on it, and a guest can lock its own image.
+ * The last reference closes it. refs is guarded by elf_path_lock.
+ */
+struct proc_image {
+    unsigned int refs;
+    int fd;
+};
+
+/* Current ELF and launcher paths. elf_path is the image's guest name, elf_image
+ * the host file it was mapped from (NULL when there is none), and comm_name the
+ * process name, cut to Linux's 15 bytes.
+ */
 static char elf_path[LINUX_PATH_MAX] = {0};
+static proc_image_t *elf_image = NULL;
+
+/* Descriptors of images an execve has replaced while the guest still held a
+ * descriptor of the same file. Closing one then would drop the guest's record
+ * locks on that file, which Linux keeps across execve; the guest's own first
+ * close of the file drops them on Linux too, so proc_image_note_close closes
+ * these then. A guest that keeps a descriptor of its own file and runs that
+ * file by its path over and over adds one each time, because closing any of
+ * them drops the locks; a run through /proc/self/exe adds none. Past
+ * RETIRED_MAX the next one is closed instead: the locks go, but execve does not
+ * run out of host descriptors. The list is guarded by elf_path_lock.
+ */
+enum { RETIRED_MAX = 64 };
+typedef struct retired_image {
+    struct retired_image *next;
+    dev_t dev;
+    ino_t ino;
+    int fd;
+} retired_image_t;
+static retired_image_t *retired_images = NULL;
+
+/* How many are on the list, so that a close skips the fstat and the lock when
+ * there are none. Relaxed: a close that races a retire and misses it only
+ * leaves that descriptor for the next close of the file.
+ */
+static _Atomic unsigned int retired_count = 0;
+static char comm_name[16] = {0};
 static char elfuse_path[LINUX_PATH_MAX] = {0};
 
-/* Serializes proc_set_elf_path against readers that consume the string. Without
- * this, an execve on one vCPU can tear the buffer underneath a sibling vCPU
- * resolving /proc/self/exe.
+/* Serializes proc_set_elf_path against readers that consume the strings or
+ * borrow elf_image. Without this, an execve on one vCPU can tear the buffer, or
+ * drop the image, underneath a sibling vCPU resolving /proc/self/exe.
  */
 static pthread_mutex_t elf_path_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -79,6 +120,9 @@ static bool cwd_valid = false;
 void proc_state_init(void)
 {
     elf_path[0] = '\0';
+    proc_image_release(elf_image);
+    elf_image = NULL;
+    comm_name[0] = '\0';
     elfuse_path[0] = '\0';
     cmdline_buf[0] = '\0';
     cmdline_len = 0;
@@ -195,42 +239,6 @@ void proc_release_cwd_view(proc_cwd_view_t *view)
     }
 }
 
-static ssize_t proc_get_cwd(char *buf, size_t bufsz)
-{
-    if (bufsz == 0)
-        return -1;
-
-    pthread_mutex_lock(&cwd_lock);
-    bool valid = cwd_valid;
-    size_t len = cwd_len;
-    if (valid) {
-        if (len + 1 > bufsz) {
-            pthread_mutex_unlock(&cwd_lock);
-            errno = ERANGE;
-            return -1;
-        }
-        memcpy(buf, cwd_path, len + 1);
-    }
-    pthread_mutex_unlock(&cwd_lock);
-
-    if (valid)
-        return (ssize_t) len;
-
-    if (proc_cwd_refresh() < 0)
-        return -1;
-
-    pthread_mutex_lock(&cwd_lock);
-    len = cwd_len;
-    if (len + 1 > bufsz) {
-        pthread_mutex_unlock(&cwd_lock);
-        errno = ERANGE;
-        return -1;
-    }
-    memcpy(buf, cwd_path, len + 1);
-    pthread_mutex_unlock(&cwd_lock);
-    return (ssize_t) len;
-}
-
 void proc_set_shim(const unsigned char *blob, unsigned int len)
 {
     if (shim_blob_owned && shim_blob_ptr)
@@ -259,23 +267,39 @@ unsigned int proc_get_shim_size(void)
     return shim_blob_size;
 }
 
-void proc_set_elf_path(const char *path)
+void proc_set_elf_image(const char *name,
+                        proc_image_t *image,
+                        const char *started_as)
 {
-    pthread_mutex_lock(&elf_path_lock);
-    if (path) {
-        if (path[0] == '/') {
-            str_copy_trunc(elf_path, path, sizeof(elf_path));
-        } else {
-            char cwd[LINUX_PATH_MAX];
-            if (proc_get_cwd(cwd, sizeof(cwd)) >= 0)
-                snprintf(elf_path, sizeof(elf_path), "%s/%s", cwd, path);
-            else
-                str_copy_trunc(elf_path, path, sizeof(elf_path));
-        }
-    } else {
-        elf_path[0] = '\0';
+    const char *base = NULL;
+    if (started_as) {
+        const char *slash = strrchr(started_as, '/');
+        base = slash ? slash + 1 : started_as;
     }
+
+    pthread_mutex_lock(&elf_path_lock);
+    proc_image_t *old = elf_image;
+    elf_image = image;
+    str_copy_trunc(elf_path, name ? name : "", sizeof(elf_path));
+    str_copy_trunc(comm_name, base ? base : "", sizeof(comm_name));
     pthread_mutex_unlock(&elf_path_lock);
+    proc_image_release(old);
+}
+
+void proc_set_elf_path(const char *name, int fd, const char *started_as)
+{
+    proc_image_t *image = NULL;
+    if (fd >= 0) {
+        image = malloc(sizeof(*image));
+        if (image) {
+            image->refs = 1;
+            image->fd = fd;
+        } else {
+            log_warn("no memory to keep the image descriptor");
+            close(fd);
+        }
+    }
+    proc_set_elf_image(name, image, started_as);
 }
 
 /* Returns the elf_path buffer pointer. Boolean-test callers tolerate the racy
@@ -288,16 +312,21 @@ const char *proc_get_elf_path(void)
     return elf_path[0] ? elf_path : NULL;
 }
 
-bool proc_elf_path_snapshot(char *out, size_t outsz)
+/* Copy @src, one of the strings proc_set_elf_path stores, into @out under
+ * elf_path_lock.
+ *
+ * Returns false, with @out empty, when @src is empty or does not fit.
+ */
+static bool proc_elf_string_snapshot(const char *src, char *out, size_t outsz)
 {
     if (!out || outsz == 0)
         return false;
     pthread_mutex_lock(&elf_path_lock);
     bool ok = false;
-    if (elf_path[0]) {
-        size_t need = strlen(elf_path) + 1;
+    if (src[0]) {
+        size_t need = strlen(src) + 1;
         if (need <= outsz) {
-            memcpy(out, elf_path, need);
+            memcpy(out, src, need);
             ok = true;
         }
     }
@@ -305,6 +334,125 @@ bool proc_elf_path_snapshot(char *out, size_t outsz)
     if (!ok)
         out[0] = '\0';
     return ok;
+}
+
+bool proc_elf_path_snapshot(char *out, size_t outsz)
+{
+    return proc_elf_string_snapshot(elf_path, out, outsz);
+}
+
+/* Test seam: ELFUSE_IMAGE_FD_FAULT makes every borrow of the image descriptor
+ * find none, as in a process that could not store one, because only an
+ * allocation failure leaves a native image without it. Resolved once per
+ * process, the shape usbdev_open_fault uses. tests/test-sysroot-exe-swap.c
+ * drives it.
+ */
+static bool image_fd_fault(void)
+{
+    static _Atomic int cached = -1;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v < 0) {
+        v = getenv("ELFUSE_IMAGE_FD_FAULT") != NULL;
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
+    }
+    return v;
+}
+
+proc_image_t *proc_image_acquire(int *fd)
+{
+    *fd = -1;
+    if (image_fd_fault()) {
+        errno = ENOENT;
+        return NULL;
+    }
+    pthread_mutex_lock(&elf_path_lock);
+    proc_image_t *image = elf_image;
+    if (image) {
+        image->refs++;
+        *fd = image->fd;
+    }
+    pthread_mutex_unlock(&elf_path_lock);
+    if (!image)
+        errno = ENOENT;
+    return image;
+}
+
+/* Close the descriptor of an image that is no longer current, or retire it
+ * while the guest holds a descriptor of the same file (see retired_images).
+ */
+static void image_close_or_retire(int fd)
+{
+    struct stat st;
+    retired_image_t *r = NULL;
+    if (atomic_load_explicit(&retired_count, memory_order_relaxed) <
+            RETIRED_MAX &&
+        fstat(fd, &st) == 0 && fd_table_holds_file(st.st_dev, st.st_ino))
+        r = malloc(sizeof(*r));
+    if (!r) {
+        close_keep_errno(fd);
+        return;
+    }
+    r->dev = st.st_dev;
+    r->ino = st.st_ino;
+    r->fd = fd;
+    pthread_mutex_lock(&elf_path_lock);
+    r->next = retired_images;
+    retired_images = r;
+    pthread_mutex_unlock(&elf_path_lock);
+    atomic_fetch_add_explicit(&retired_count, 1, memory_order_relaxed);
+}
+
+void proc_image_release(proc_image_t *image)
+{
+    if (!image)
+        return;
+    pthread_mutex_lock(&elf_path_lock);
+    bool last = --image->refs == 0;
+    pthread_mutex_unlock(&elf_path_lock);
+    if (last) {
+        int saved_errno = errno;
+        image_close_or_retire(image->fd);
+        free(image);
+        errno = saved_errno;
+    }
+}
+
+void proc_image_note_close(int host_fd)
+{
+    if (atomic_load_explicit(&retired_count, memory_order_relaxed) == 0)
+        return;
+    int saved_errno = errno;
+    struct stat st;
+    if (fstat(host_fd, &st) < 0) {
+        errno = saved_errno;
+        return;
+    }
+    retired_image_t *done = NULL;
+    pthread_mutex_lock(&elf_path_lock);
+    for (retired_image_t **p = &retired_images; *p;) {
+        retired_image_t *r = *p;
+        if (r->dev == st.st_dev && r->ino == st.st_ino) {
+            *p = r->next;
+            r->next = done;
+            done = r;
+            atomic_fetch_sub_explicit(&retired_count, 1, memory_order_relaxed);
+        } else {
+            p = &r->next;
+        }
+    }
+    pthread_mutex_unlock(&elf_path_lock);
+    while (done) {
+        retired_image_t *next = done->next;
+        close(done->fd);
+        free(done);
+        done = next;
+    }
+    errno = saved_errno;
+}
+
+bool proc_comm_snapshot(char *out, size_t outsz)
+{
+    return proc_elf_string_snapshot(comm_name, out, outsz);
 }
 
 void proc_set_elfuse_path(const char *path)

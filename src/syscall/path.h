@@ -270,6 +270,26 @@ int path_splice_link_target(const char *prefix,
  */
 int path_host_to_guest(const char *host_path, char *out, size_t outsz);
 
+/* The name Linux gives an image in /proc/self/exe and /proc/self/maps: the file
+ * opened on @fd, as a guest path. That is @host_path, the path it was opened
+ * by, with its symlinks resolved; when that leads to another file by now, it is
+ * the path the host gives for @fd.
+ *
+ * Returns 0, or -1 with errno set: EXDEV when a sysroot is set and the file
+ * lies outside it, so it has no guest path, or the errno of path_host_to_guest.
+ * The caller then names it with path_image_spelled_name.
+ */
+int path_image_guest_name(int fd,
+                          const char *host_path,
+                          char *out,
+                          size_t outsz);
+
+/* The name of an image that has no guest path of its own: the spelling
+ * @guest_path the guest used, made absolute against the guest's cwd with . and
+ * .. taken out, or left as it is when that does not fit in @outsz.
+ */
+void path_image_spelled_name(const char *guest_path, char *out, size_t outsz);
+
 /* True when the directory behind @host_dirfd is one whose entries elfuse may
  * have stored escaped: a folding sysroot is configured and the directory's
  * canonical host path lies under it. One answer per directory read, not per

@@ -38,6 +38,7 @@ SRCS := \
     runtime/usb-sysfs.c \
     runtime/usb-desc.c \
     runtime/proctitle.c \
+    runtime/anon-file.c \
     syscall/syscall.c \
     syscall/fdtable.c \
     syscall/translate.c \
@@ -578,6 +579,11 @@ $(BUILD_DIR)/test-thread-churn: tests/test-thread-churn.c | $(BUILD_DIR)
 
 # test-threaded-exec execs itself repeatedly with live sibling threads.
 $(BUILD_DIR)/test-threaded-exec: tests/test-threaded-exec.c | $(BUILD_DIR)
+	@echo "  CROSS   $< (with -lpthread)"
+	$(Q)$(CROSS_COMPILE)gcc $(CROSS_TEST_CFLAGS) -o $@ $< -lpthread
+
+# test-execveat-name calls execveat from a second thread in one case.
+$(BUILD_DIR)/test-execveat-name: tests/test-execveat-name.c | $(BUILD_DIR)
 	@echo "  CROSS   $< (with -lpthread)"
 	$(Q)$(CROSS_COMPILE)gcc $(CROSS_TEST_CFLAGS) -o $@ $< -lpthread
 

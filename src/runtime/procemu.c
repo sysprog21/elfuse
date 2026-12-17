@@ -60,6 +60,7 @@
 #include "proved/slice.h"
 
 #include "debug/log.h"
+#include "runtime/anon-file.h"
 #include "runtime/procemu.h"
 #include "runtime/procemu-internal.h"
 #include "runtime/usb-sysfs.h"
@@ -669,23 +670,20 @@ static int proc_open_net_dev(void)
         (unsigned long long) eth0->tx_compressed);
 }
 
-/* Return the basename of the loaded ELF binary, falling back to "elfuse" when
- * the path is unavailable. Matches the comm-name semantic Linux uses for
- * /proc/<pid>/comm and the second field of /proc/<pid>/stat. Storage is owned
- * by proc_get_elf_path() (stable for process lifetime) or the literal fallback;
- * caller must not free.
+/* The process name for the second field of /proc/<pid>/stat and the Name: line
+ * of status: the last component of the path the program was started by, cut to
+ * 15 bytes, as proc_set_elf_path stored it, or "elfuse" when none is stored.
+ * Storage is a thread-local buffer or the literal fallback; caller must not
+ * free.
  */
 static const char *proc_comm_name(void)
 {
     /* Snapshot into a thread-local buffer so a concurrent execve cannot tear
-     * the shared elf_path under the basename scan. The TLS lifetime matches the
-     * calling thread, which is what callers (printf-style formatters) require.
+     * the shared name. The TLS lifetime matches the calling thread, which is
+     * what callers (printf-style formatters) require.
      */
-    static _Thread_local char exe_tls[LINUX_PATH_MAX];
-    if (!proc_elf_path_snapshot(exe_tls, sizeof(exe_tls)))
-        return "elfuse";
-    const char *slash = strrchr(exe_tls, '/');
-    return slash ? slash + 1 : exe_tls;
+    static _Thread_local char comm_tls[16];
+    return proc_comm_snapshot(comm_tls, sizeof(comm_tls)) ? comm_tls : "elfuse";
 }
 
 /* Parse the numeric tail of a /proc/.../<N> or /dev/fd/<N> path. prefix_len is
@@ -1197,7 +1195,7 @@ static void populate_proc_snapshot(const guest_t *g,
     if (snprintf(path, sizeof(path), "%s/%s", dir, name) >= (int) sizeof(path))
         return;
 
-    int fd = proc_intercept_open(g, proc_path, 0, 0);
+    int fd = proc_intercept_open(g, proc_path, 0, 0, NULL);
     if (fd < 0)
         return;
     copy_fd_to_path(fd, path);
@@ -2649,6 +2647,147 @@ static int proc_open_self_io(void)
         "cancelled_write_bytes: 0\n");
 }
 
+/* Test seam: ELFUSE_IMAGE_COPY_FAULT makes a step of an open of /proc/self/exe
+ * fail, because none of these can be provoked from a guest on a host whose /tmp
+ * and sysroot are APFS with room to spare.
+ *
+ *   novol  the /.vol open fails as on a volume without inode paths
+ *   clone  the clone is skipped, so the bytes are copied
+ *   copy   the clone is skipped, and the first write of the copy fails (ENOSPC)
+ *
+ * Resolved once per process, the shape usbdev_open_fault uses.
+ * tests/test-sysroot-exe-swap.c drives each.
+ */
+typedef enum {
+    IMAGE_COPY_FAULT_UNREAD = -1,
+    IMAGE_COPY_FAULT_NONE = 0,
+    IMAGE_COPY_FAULT_NOVOL,
+    IMAGE_COPY_FAULT_CLONE,
+    IMAGE_COPY_FAULT_COPY,
+} image_copy_fault_t;
+
+static image_copy_fault_t image_copy_fault(void)
+{
+    static _Atomic int cached = IMAGE_COPY_FAULT_UNREAD;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v == IMAGE_COPY_FAULT_UNREAD) {
+        const char *env = getenv("ELFUSE_IMAGE_COPY_FAULT");
+        v = IMAGE_COPY_FAULT_NONE;
+        if (env && !strcmp(env, "novol"))
+            v = IMAGE_COPY_FAULT_NOVOL;
+        else if (env && !strcmp(env, "clone"))
+            v = IMAGE_COPY_FAULT_CLONE;
+        else if (env && !strcmp(env, "copy"))
+            v = IMAGE_COPY_FAULT_COPY;
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
+    }
+    return (image_copy_fault_t) v;
+}
+
+/* Copy the image open on @held into an anonymous file, for an image that has no
+ * inode path: a deleted one, or one on a volume without /.vol. A clone first,
+ * which costs nothing when the image is on the APFS volume /tmp is on; the
+ * bytes otherwise, which every open pays again, through a heap buffer because
+ * this runs on a vCPU thread's stack.
+ *
+ * Returns a read-only fd at offset 0, or -1 with errno set.
+ */
+static int proc_copy_image(int held, const struct stat *st)
+{
+    image_copy_fault_t fault = image_copy_fault();
+    if (fault == IMAGE_COPY_FAULT_NONE || fault == IMAGE_COPY_FAULT_NOVOL) {
+        int clone = anon_file_clone(held, "exe", O_RDONLY);
+        if (clone >= 0)
+            return clone;
+    }
+
+    enum { COPY_CHUNK = 65536 };
+    char *buf = malloc(COPY_CHUNK);
+    if (!buf)
+        return -1;
+    int ro;
+    int fd = anon_file_create("exe", &ro);
+    if (fd < 0)
+        goto fail_buf;
+    off_t off = 0;
+    ssize_t n;
+    while ((n = pread(held, buf, COPY_CHUNK, off)) > 0) {
+        if (fault == IMAGE_COPY_FAULT_COPY) {
+            errno = ENOSPC;
+            goto fail;
+        }
+        if (write_all(fd, buf, (size_t) n) < 0)
+            goto fail;
+        off += n;
+    }
+    if (n < 0 || fchmod(fd, st->st_mode & 0777) < 0)
+        goto fail;
+    free(buf);
+    close(fd);
+    return ro;
+
+fail:
+    close_keep_errno(ro);
+    close_keep_errno(fd);
+fail_buf: {
+    int saved_errno = errno;
+    free(buf);
+    errno = saved_errno;
+}
+    return -1;
+}
+
+/* The image by the name stored for it: on a volume without inode paths, and in
+ * a process that holds no descriptor of it. The name goes through
+ * path_translate_at like any open the guest makes, so it reaches only a file
+ * the guest could open itself. With @want, the file is kept only when it is the
+ * one @want describes; without, it is the file the name leads to now, as an
+ * execve of /proc/self/exe then runs, when that is a regular file. Otherwise -1
+ * with errno ENOENT. O_NONBLOCK, cleared once the file is known, keeps a FIFO
+ * planted at the name from parking the vCPU in the open. A FUSE file has no
+ * host path to open.
+ */
+static int proc_open_image_named(const struct stat *want)
+{
+    char name[LINUX_PATH_MAX];
+    if (!proc_elf_path_snapshot(name, sizeof(name))) {
+        errno = ENOENT;
+        return -1;
+    }
+    path_translation_t tx;
+    if (path_translate_at(LINUX_AT_FDCWD, name, PATH_TR_NONE, &tx) < 0)
+        return -1;
+    if (tx.fuse_path || !tx.host_path) {
+        errno = ENOENT;
+        return -1;
+    }
+    int oflags =
+        O_RDONLY | O_CLOEXEC | O_NONBLOCK | (tx.is_dev_shm ? O_NOFOLLOW : 0);
+    int fd;
+    do {
+        fd = open(tx.host_path, oflags);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0)
+        return -1;
+    struct stat got;
+    if (fstat(fd, &got) < 0) {
+        close_keep_errno(fd);
+        return -1;
+    }
+    if (want ? got.st_dev != want->st_dev || got.st_ino != want->st_ino
+             : !S_ISREG(got.st_mode)) {
+        close(fd);
+        errno = ENOENT;
+        return -1;
+    }
+    int fl = fcntl(fd, F_GETFL);
+    if (fl < 0 || fcntl(fd, F_SETFL, fl & ~O_NONBLOCK) < 0) {
+        close_keep_errno(fd);
+        return -1;
+    }
+    return fd;
+}
+
 /* /proc/self/exe -> open the actual ELF binary. Unlike readlinkat (which
  * returns the path string), openat needs to return an actual file descriptor to
  * the binary. Under rosetta, the binfmt_misc convention treats rosetta as the
@@ -2658,17 +2797,58 @@ static int proc_open_self_io(void)
  *
  * Return ROSETTA_PATH so the VZ ioctl gate (rosetta_ioctl_target_fd) recognises
  * the fd.
+ *
+ * Sets *@image_copy when the fd is a copy of the image rather than the image.
  */
-static int proc_open_self_exe(const guest_t *g)
+static int proc_open_self_exe(const guest_t *g, bool *image_copy)
 {
     if (g && g->is_rosetta)
         return open(ROSETTA_PATH, O_RDONLY);
-    char exe[LINUX_PATH_MAX];
-    if (!proc_elf_path_snapshot(exe, sizeof(exe))) {
-        errno = ENOENT;
-        return -1;
+
+    /* The file the image was mapped from, never a lookup of its name: the guest
+     * can put a symlink there that leaves the sysroot. Opening it by inode
+     * number follows no name, and the descriptor held here keeps the number
+     * from being reused. Duplicating that descriptor instead would share one
+     * file offset between every open. ENOENT is what a deleted file gives, and
+     * any file on a volume without inode paths (ExFAT, FAT32); another error is
+     * the guest's to see.
+     */
+    int held;
+    proc_image_t *image = proc_image_acquire(&held);
+    if (!image)
+        return proc_open_image_named(NULL);
+    struct stat st;
+    int fd = -1;
+    if (fstat(held, &st) == 0) {
+        char by_inode[64];
+        snprintf(by_inode, sizeof(by_inode), "/.vol/%d/%llu", (int) st.st_dev,
+                 (unsigned long long) st.st_ino);
+        if (image_copy_fault() == IMAGE_COPY_FAULT_NOVOL)
+            errno = ENOENT;
+        else
+            do {
+                fd = open(by_inode, O_RDONLY | O_CLOEXEC);
+            } while (fd < 0 && errno == EINTR);
+        bool no_inode_path = fd < 0 && errno == ENOENT;
+
+        /* Not every volume promises that the number leads back to the file. */
+        struct stat got;
+        if (fd >= 0 && (fstat(fd, &got) < 0 || got.st_dev != st.st_dev ||
+                        got.st_ino != st.st_ino)) {
+            close(fd);
+            fd = -1;
+            no_inode_path = true;
+        }
+        if (no_inode_path && st.st_nlink > 0)
+            fd = proc_open_image_named(&st);
+        if (no_inode_path && fd < 0) {
+            fd = proc_copy_image(held, &st);
+            if (fd >= 0 && image_copy)
+                *image_copy = true;
+        }
     }
-    return open(exe, O_RDONLY);
+    proc_image_release(image);
+    return fd;
 }
 
 /* The /dev nodes elfuse answers itself: ptmx and the pts tree, the character
@@ -2762,7 +2942,8 @@ static int intercept_open_dev(const char *path, int linux_flags, int mode)
 static int intercept_open_dispatch(const guest_t *g,
                                    const char *path,
                                    int linux_flags,
-                                   int mode)
+                                   int mode,
+                                   bool *image_copy)
 {
     int dev_rc = intercept_open_dev(path, linux_flags, mode);
     if (dev_rc != PROC_NOT_INTERCEPTED)
@@ -2809,7 +2990,7 @@ static int intercept_open_dispatch(const guest_t *g,
         if (aliased < 0)
             return -1;
         if (aliased > 0)
-            return proc_intercept_open(g, alias, linux_flags, mode);
+            return proc_intercept_open(g, alias, linux_flags, mode, image_copy);
     }
 
     int oom_kind = proc_oom_path_kind(path);
@@ -2826,7 +3007,7 @@ static int intercept_open_dispatch(const guest_t *g,
     }
 
     if (!strcmp(path, "/proc/self/exe"))
-        return proc_open_self_exe(g);
+        return proc_open_self_exe(g, image_copy);
 
     if (!strcmp(path, "/proc/cpuinfo"))
         return proc_open_cpuinfo();
@@ -3359,10 +3540,10 @@ static int intercept_stat_dispatch(const char *path,
     return PROC_NOT_INTERCEPTED;
 }
 
-/* Resolve /proc/self/exe to the guest binary path in buf. Strips the sysroot
- * prefix so a guest running under --sysroot=/opt/sr sees /bin/ls rather than
- * /opt/sr/bin/ls, matching the chroot-like abstraction the rest of the path
- * layer presents.
+/* Copy the /proc/self/exe target into buf: the file the image resolves to, as a
+ * guest path, which proc_set_elf_path stored (path_image_guest_name) and the
+ * maps lines carry too. A guest running under --sysroot=/opt/sr sees /bin/ls
+ * rather than /opt/sr/bin/ls.
  *
  * Returns bytes written, or -1 with errno set. Under rosetta this still returns
  * the real guest binary: the rosetta translator is an implementation detail,
@@ -3377,29 +3558,6 @@ static int proc_readlink_self_exe(char *buf, size_t bufsiz)
         return -1;
     }
     const char *exe = exe_buf;
-    char exe_real[LINUX_PATH_MAX];
-    char exe_guest[LINUX_PATH_MAX];
-
-    /* proc_set_sysroot stores a realpath()-canonicalized form, so canonicalize
-     * exe before the reverse map or the sysroot strip fails when /var ->
-     * /private/var (and similar macOS symlinks) make the two strings diverge.
-     * path_host_to_guest also decodes escaped components back to guest
-     * spellings, which a bare prefix strip would leak. Only an actual rewrite
-     * is adopted: an identity result keeps the original spelling, so a
-     * host-literal exe is not silently canonicalized (/tmp -> /private/tmp).
-     *
-     * With no sysroot configured the reverse map is an identity copy, so the
-     * canonicalization would be computed and then discarded; skip it there
-     * rather than pay one lstat per path component on every readlink. Testing
-     * proc_get_sysroot() for NULL without a snapshot is sanctioned (see
-     * proc.h).
-     */
-    const char *exe_cmp = exe;
-    if (proc_get_sysroot() && realpath(exe, exe_real))
-        exe_cmp = exe_real;
-    if (path_host_to_guest(exe_cmp, exe_guest, sizeof(exe_guest)) == 0 &&
-        strcmp(exe_guest, exe_cmp))
-        exe = exe_guest;
     size_t len = strlen(exe);
     if (len > bufsiz)
         len = bufsiz;
@@ -3455,21 +3613,30 @@ static int intercept_readlink_dispatch(const char *path,
          * scratch dirs under /tmp; F_GETPATH would leak that host location, and
          * consumers compare the magic-link target against the guest path they
          * opened (systemd chase() rejects a syspath that does not start with
-         * /sys). Report the stamped guest spelling instead. Kept narrow (USB
-         * prefixes only) so the pty and shm reporting stays as it was.
+         * /sys). A copy of the image is an unlinked temp file, and its stamp is
+         * the image's name. Report the stamped guest spelling instead. Kept
+         * narrow (USB prefixes and that copy) so the pty and shm reporting
+         * stays as it was.
          */
-        {
-            fd_entry_t fd_snap;
-            if (fd_snapshot((int) n, &fd_snap) && fd_snap.proc_path[0] == '/' &&
-                (path_prefix_match(fd_snap.proc_path, "/sys", 4) ||
-                 path_prefix_match(fd_snap.proc_path, "/dev/bus", 8))) {
-                size_t plen = strlen(fd_snap.proc_path);
-                if (plen > bufsiz)
-                    plen = bufsiz;
-                memcpy(buf, fd_snap.proc_path, plen);
-                return (int) plen;
-            }
+        fd_entry_t fd_snap;
+        bool have_snap = fd_snapshot((int) n, &fd_snap);
+        bool image_copy = have_snap && fd_snap.image_copy;
+        if (have_snap && fd_snap.proc_path[0] == '/' &&
+            (image_copy || path_prefix_match(fd_snap.proc_path, "/sys", 4) ||
+             path_prefix_match(fd_snap.proc_path, "/dev/bus", 8))) {
+            size_t plen = strlen(fd_snap.proc_path);
+            if (plen > bufsiz)
+                plen = bufsiz;
+            memcpy(buf, fd_snap.proc_path, plen);
+            return (int) plen;
         }
+
+        /* An unstamped copy: the name did not fit, or the fd is O_PATH. This
+         * names the image running now, which is not the copy's once an execve
+         * has replaced it.
+         */
+        if (image_copy)
+            return proc_readlink_self_exe(buf, bufsiz);
 
         char fdpath[MAXPATHLEN];
         if (fcntl(host_fd, F_GETPATH, fdpath) < 0) {
@@ -3695,8 +3862,12 @@ static int intercept_require_dir(const char *stripped)
 int proc_intercept_open(const guest_t *g,
                         const char *path,
                         int linux_flags,
-                        int mode)
+                        int mode,
+                        bool *image_copy)
 {
+    if (image_copy)
+        *image_copy = false;
+
     /* The directory requirement of a trailing slash or ".": the name has to
      * resolve to a directory, following a final symlink to get there. The
      * dispatchers match names literally, so it is taken off here, once, and
@@ -3710,7 +3881,7 @@ int proc_intercept_open(const guest_t *g,
             return rc;
         linux_flags &= ~LINUX_O_NOFOLLOW;
     }
-    return intercept_open_dispatch(g, name, linux_flags, mode);
+    return intercept_open_dispatch(g, name, linux_flags, mode, image_copy);
 }
 
 int proc_intercept_stat_at(const char *path, struct stat *st, bool follow)

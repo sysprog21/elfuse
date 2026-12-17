@@ -55,6 +55,12 @@ typedef struct {
     int guest_argc;
     const char **guest_argv;
 
+    /* The path the program was started by, for AT_EXECFN and the process name,
+     * when guest_argv[0] is not it: a #! script's own path, where guest_argv[0]
+     * names the interpreter. NULL means guest_argv[0].
+     */
+    const char *started_as;
+
     /* NULL-terminated guest environ. NULL means "use host environ". envp is
      * char** (not const) to match the environ/guest_bootstrap_prepare
      * convention: guest programs may mutate their environment.

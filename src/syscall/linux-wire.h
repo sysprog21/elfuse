@@ -671,6 +671,12 @@ typedef struct {
                           */
     char proc_path[FD_VIRTUAL_PATH_MAX]; /* Virtual /proc dir root for *at */
 
+    /* The open of /proc/self/exe handed out a copy of the image, so this reads
+     * back as the image. Set where the copy is made: its host name cannot tell
+     * it apart from a file the guest made and named the same.
+     */
+    bool image_copy;
+
     /* Linux gives the file this path intercept stands for a poll method, so
      * epoll_ctl accepts it. Recorded at open because fstat cannot recover it
      * later: an intercepted tree is served from elfuse's own staging file, and

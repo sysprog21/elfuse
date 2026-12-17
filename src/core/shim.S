@@ -1006,15 +1006,23 @@ attn_bail:
  * mutex-and-condvar workload, where the wait fast path next door fires not once
  * because every wait there genuinely blocks.
  *
- * No address check beyond alignment. The host resolves nothing for a wake
- * either: futex_wake matches enqueued waiters by raw uaddr. So an unmapped or
- * tagged address answers 0 on both sides, and hashing the raw value here is
+ * Only a wake with FUTEX_PRIVATE_FLAG is answered here: one without it may be
+ * meant for a waiter in another process (futex_wake_shape below).
+ *
+ * No address check beyond alignment. The host resolves nothing for a private
+ * wake either: futex_wake matches enqueued waiters by raw uaddr. So an unmapped
+ * or tagged address answers 0 on both sides, and hashing the raw value here is
  * what keeps the two agreeing.
  */
 futex_wakebs_shape:
     ldr w16, [sp, #40]                /* val3 = bitset */
     cbz w16, futex_shape_bail         /* zero bitset is EINVAL on the host */
 futex_wake_shape:
+    /* Without FUTEX_PRIVATE_FLAG the waiter may be parked in another process,
+     * which this process's bucket counts say nothing about.
+     */
+    ldr w16, [sp, #8]                 /* op */
+    tbz w16, #7, futex_shape_bail
     ldr x14, [sp, #0]                 /* uaddr */
     tst x14, #3
     b.ne futex_shape_bail             /* unaligned is EINVAL on the host */
@@ -1064,11 +1072,12 @@ futex_wake_waiter_bail:
     b handle_svc_0
 
 futex_shape_bail:
-    /* Not the shape this path serves: another futex command, a zero bitset, a
-     * non-NULL timeout, or an unaligned or tagged uaddr. An unreadable address
-     * is not here: LDTR faults on it and the recovery tail answers EFAULT. One
-     * counter rather than a taxonomy; splitting it further would only subdivide
-     * the answer to "how often is the servable shape seen".
+    /* Not the shape this path serves: another futex command, a wake without
+     * FUTEX_PRIVATE_FLAG, a zero bitset, a non-NULL timeout, or an unaligned or
+     * tagged uaddr. An unreadable address is not here: LDTR faults on it and
+     * the recovery tail answers EFAULT. One counter rather than a taxonomy;
+     * splitting it further would only subdivide the answer to "how often is the
+     * servable shape seen".
      */
     COUNTER_INC CB_FUTEX_SHAPE_BAIL
     b handle_svc_0

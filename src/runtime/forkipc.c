@@ -575,10 +575,12 @@ int fork_child_main(int ipc_fd,
      * CLONE_CHILD_CLEARTID is deliberately not honored here. The clear-and-wake
      * on exit only matters to an in-process joiner waiting on the futex (that
      * is how the worker-thread exit path serves pthread_join). A fork child is
-     * a separate process with its own address space, so its ctid lives in
-     * memory no other process can observe -- the parent reaps it via
-     * wait4/SIGCHLD, not a cross-process futex. Registering clear_child_tid
-     * would be inert.
+     * a separate process with its own address space, and the parent reaps it
+     * via wait4/SIGCHLD, not a cross-process futex. Linux clears the ctid only
+     * while another thread shares the exiting thread's memory (mm_release), so
+     * a fork child that exits single-threaded leaves it alone there too, even
+     * in a MAP_SHARED page; only a child whose first thread exits while others
+     * still run differs.
      */
     if (hdr.clone_flags & LINUX_CLONE_CHILD_SETTID) {
         int32_t tid32 = (int32_t) hdr.child_pid;
@@ -2299,7 +2301,14 @@ int64_t sys_clone(hv_vcpu_t vcpu,
      * EPIPE (SO_NOSIGPIPE above) and the wait for that byte into EOF. The cost
      * lands on a straggler waiting in pthread_mutex_lock for the whole send,
      * where no teardown wake reaches it, so an exit_group join during a slow
-     * fork can time out on it.
+     * fork can time out on it. When the shared futex calls are in use
+     * (futex_shared_park_available: macOS 14.4 and newer) and the process has
+     * recorded a MAP_SHARED region (has_shared_region), a FUTEX_WAKE or
+     * FUTEX_WAKE_BITSET without FUTEX_PRIVATE_FLAG, a FUTEX_WAIT or match-any
+     * FUTEX_WAIT_BITSET without it that is about to sleep, a requeue without
+     * it, and a thread's exit wakes, take mmap_lock too, to look up whether a
+     * word is shared (futex_word_is_shared), so such a call from a sibling, a
+     * pthread_join on a tid word among them, waits out the send.
      *
      * The prepare call below converts MAP_SHARED|MAP_ANONYMOUS regions with no
      * backing fd into memfd-backed overlays that the child re-installs from the

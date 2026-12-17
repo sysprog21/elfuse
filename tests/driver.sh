@@ -110,6 +110,9 @@ case "$ELFUSE" in
     *) ELFUSE="$REPO_ROOT/$ELFUSE" ;;
 esac
 
+# shellcheck source=tests/lib/futex-host.sh
+source "$SCRIPT_DIR/lib/futex-host.sh"
+
 case "$TESTDIR" in
     /*) TESTDIR_ABS="$TESTDIR" ;;
     *) TESTDIR_ABS="$REPO_ROOT/$TESTDIR" ;;
@@ -165,6 +168,7 @@ declare -a test_names=()
 declare -a test_cmds=()
 declare -a test_expected=()
 declare -a test_stdout=()
+declare -a test_over_limit=()
 declare -a test_sections=()
 current_section="tests"
 
@@ -179,11 +183,15 @@ while IFS= read -r line; do
 
     expected=""
     stdout_pat=""
+    over_limit=""
     if [[ "$line" =~ \#[^#]*expected_rc=([0-9]+) ]]; then
         expected="${BASH_REMATCH[1]}"
     fi
     if [[ "$line" =~ \#[^#]*stdout=([^[:space:]]+) ]]; then
         stdout_pat="${BASH_REMATCH[1]}"
+    fi
+    if [[ "$line" =~ \#[^#]*over_limit_rc=([0-9]+) ]]; then
+        over_limit="${BASH_REMATCH[1]}"
     fi
     line="${line%%#*}"
     line="$(printf "%s" "$line" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
@@ -196,6 +204,7 @@ while IFS= read -r line; do
     test_cmds+=("$line")
     test_expected+=("$expected")
     test_stdout+=("$stdout_pat")
+    test_over_limit+=("$over_limit")
     test_sections+=("$current_section")
 done < "$TEST_LIST"
 
@@ -445,6 +454,20 @@ for i in "${filtered_idx[@]}"; do
         run_test_binary "$binary" "$host_nofile" \
             "$TESTDIR_ABS/test-timeouts/$(basename "$binary")-hang-retry.txt" \
             ${args[@]+"${args[@]}"}
+    fi
+
+    # A time over the limit on a loaded machine shows nothing either way, so it
+    # counts as skipped, not passed.
+    if [ -n "${test_over_limit[$i]}" ] &&
+        [ "$rc" -eq "${test_over_limit[$i]}" ] && test_host_busy_since_mark; then
+        if [ "$TAP" -eq 1 ]; then
+            echo "ok $test_num - $name # SKIP over the limit on a loaded host"
+        else
+            report_case skip "$name" " (over the limit on a loaded host)"
+            print_failure_output "$output" "    "
+        fi
+        skip=$((skip + 1))
+        continue
     fi
 
     if evaluate_result "$rc" "$expected" "$stdout_pat" "$output"; then

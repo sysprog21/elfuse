@@ -50,7 +50,7 @@ list_entries()
 # Labels registered with the test_* wrappers: the argument after "$runner".
 registered_labels()
 {
-    grep -oE '\btest_(check|rc|pipe) +"\$runner" +"[^"]+"' "$MATRIX" \
+    grep -oE '\btest_(check|rc|pipe|latency) +"\$runner" +"[^"]+"' "$MATRIX" \
         | sed -E 's/.*"\$runner" +"([^"]+)"$/\1/' | sort -u
 }
 

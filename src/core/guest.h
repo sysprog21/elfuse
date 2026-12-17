@@ -608,6 +608,15 @@ typedef struct {
      */
     bool regions_merge_deferred;
 
+    /* Set when a MAP_SHARED region is recorded, here or in the parent a fork
+     * copied the table from, and cleared with the table at execve. While it is
+     * clear no futex word can be shared with another process, so
+     * futex_word_is_shared answers without mmap_lock. It stays set after the
+     * last such region goes: a count would have to follow every split, merge
+     * and trim of the table, and one too low would lose a cross-process wake.
+     */
+    _Atomic bool has_shared_region;
+
     /* HVF stage-2 segment list: the union of segments[0..n_segments) covers the
      * live IPA range that is currently hv_vm_map'd to HVF. Sorted by ipa.
      * Initially one segment spans the whole slab. See guest.h header comment on

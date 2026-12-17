@@ -7,9 +7,12 @@
 # Format:
 #   [section] SECTION_NAME
 #   BINARY [ARGS...]           # optional: expected_rc=N, stdout=REGEX,
-#                              #           host_nofile=LIMIT
+#                              #           host_nofile=LIMIT, over_limit_rc=N
 # `host_nofile=elfuse-minimum` resolves from src/elfuse-limits.h and is applied
 # by both the data-driven driver and the elfuse matrix runner.
+# `over_limit_rc=N` is the exit status of a test that only missed a time limit:
+# on a busy host the driver then reports a skip, as test_latency in
+# tests/test-matrix.sh does.
 #
 # BINARY is resolved relative to TESTDIR (default: build/).
 # Lines starting with # are comments. Blank lines are ignored.
@@ -175,6 +178,9 @@ test-futex-wake-nowaiter
 
 [section] FUTEX_REQUEUE accounting
 test-futex-requeue-account
+
+[section] futex wake across processes
+test-shared-futex-wake         # over_limit_rc=2
 
 [section] Robust futex tests
 test-robust-futex

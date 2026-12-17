@@ -1471,6 +1471,9 @@ bool guest_region_range_prot_uniform(const guest_t *g,
                                      uint64_t end,
                                      int prot);
 
+/* Whether two host descriptors name one file (same st_dev and st_ino). */
+bool guest_backing_same_file(int fd_a, int fd_b);
+
 /* True if any tracked region overlapping [start, end) is MAP_NORESERVE. Callers
  * must run page-table maintenance for such ranges even when prot already
  * matches, because lazy materialization may have produced PTEs that need

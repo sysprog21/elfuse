@@ -337,13 +337,8 @@ static bool mremap_backings_match(const guest_region_t *a,
 {
     if (a->backing_fd < 0 || b->backing_fd < 0)
         return a->backing_fd < 0 && b->backing_fd < 0;
-    if (a->backing_fd == b->backing_fd)
-        return true;
-
-    struct stat sa, sb;
-    if (fstat(a->backing_fd, &sa) < 0 || fstat(b->backing_fd, &sb) < 0)
-        return false;
-    return sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+    return a->backing_fd == b->backing_fd ||
+           guest_backing_same_file(a->backing_fd, b->backing_fd);
 }
 
 typedef struct {
@@ -5634,15 +5629,6 @@ int64_t sys_mprotect(guest_t *g, uint64_t addr, uint64_t length, int prot)
 
 /* msync helpers. */
 
-static int same_backing_file(int fd_a, int fd_b)
-{
-    if (fd_a < 0 || fd_b < 0)
-        return 0;
-    struct stat st_a, st_b;
-    if (fstat(fd_a, &st_a) < 0 || fstat(fd_b, &st_b) < 0)
-        return 0;
-    return st_a.st_dev == st_b.st_dev && st_a.st_ino == st_b.st_ino;
-}
 
 int64_t pwrite_all_at(int fd,
                       const uint8_t *src,
@@ -5697,7 +5683,7 @@ static int64_t sync_shared_aliases_range(guest_t *g,
                 continue;
             if (!(src->prot & LINUX_PROT_WRITE))
                 continue;
-            if (!same_backing_file(backing_fd, src->backing_fd))
+            if (!guest_backing_same_file(backing_fd, src->backing_fd))
                 continue;
 
             uint64_t region_file_start = src->offset;
@@ -5894,7 +5880,7 @@ int64_t sys_msync(guest_t *g, uint64_t addr, uint64_t length, int flags)
              */
             bool already_queued = false;
             for (int k = 0; k < fsync_count; k++) {
-                if (same_backing_file(r->backing_fd, fsync_fds[k])) {
+                if (guest_backing_same_file(r->backing_fd, fsync_fds[k])) {
                     already_queued = true;
                     break;
                 }
@@ -5935,7 +5921,7 @@ int64_t sys_msync(guest_t *g, uint64_t addr, uint64_t length, int flags)
              */
             if (dst == r || dst->overlay_active)
                 continue;
-            if (!same_backing_file(r->backing_fd, dst->backing_fd))
+            if (!guest_backing_same_file(r->backing_fd, dst->backing_fd))
                 continue;
 
             int64_t refresh_err =

@@ -2186,6 +2186,15 @@ static bool regions_mergeable_layout(const guest_region_t *a,
     return a->offset + (a->end - a->start) == b->offset;
 }
 
+bool guest_backing_same_file(int fd_a, int fd_b)
+{
+    if (fd_a < 0 || fd_b < 0)
+        return false;
+    struct stat sa, sb;
+    return fstat(fd_a, &sa) == 0 && fstat(fd_b, &sb) == 0 &&
+           sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+}
+
 /* touched is compared here and not in the layout check: an opened and an
  * unopened reservation side by side are still one VMA to mremap, so the new one
  * adopts its neighbor's vma_id, and the two merge once both have been opened.

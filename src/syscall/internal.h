@@ -112,11 +112,8 @@
  *   sig_lock     (syscall/signal.c):  signal handlers/pending/blocked
  *   thread_lock  (runtime/thread.c):  thread table
  *   sfd_lock     (syscall/fd.c):      special fd (never held with thread_lock)
- *   elf_path_lock (syscall/proc-state.c): cached /proc/self/exe path; holds
- *                                     cwd_lock beneath it through
- *                                     proc_get_cwd, and sysroot_lock through
- *                                     the proc_cwd_refresh that runs with
- *                                     cwd_lock dropped
+ *   elf_path_lock (syscall/proc-state.c): cached /proc/self/exe path and
+ *                                     descriptor; nothing is taken beneath it
  *   pid_lock     (syscall/proc.c):    process table / wait state; the
  *                                     auto-reap and the guest waits also call
  *                                     wait4 with WNOHANG under it
@@ -299,6 +296,7 @@ typedef struct {
      * and fstat cannot recover the answer from elfuse's staging file.
      */
     bool path_poll_capable;
+    bool image_copy; /* A copy of the image; see fd_entry_t */
 
     /* The live source to re-read under fd_lock, or -1 for a site with no
      * in-process source. The fields above are a snapshot the caller took before
@@ -337,6 +335,7 @@ static inline fd_alias_spec_t fd_alias_of(int src_guest_fd,
         .foreign_description = src->foreign_description,
         .nonblock_owned = src->nonblock_owned,
         .path_poll_capable = src->path_poll_capable,
+        .image_copy = src->image_copy,
         .src_guest_fd = src_guest_fd,
         .src_generation = src->generation,
     };
@@ -354,6 +353,7 @@ static inline fd_alias_spec_t fd_alias_host_shared(const fd_entry_t *src)
         .foreign_description = src->foreign_description,
         .nonblock_owned = src->nonblock_owned,
         .path_poll_capable = src->path_poll_capable,
+        .image_copy = src->image_copy,
     };
 }
 
@@ -768,6 +768,11 @@ static inline bool fd_nonblock_shadowed(int type, bool nonblock_owned)
 {
     return nonblock_owned || fd_type_is_synthetic(type);
 }
+
+/* Whether the guest has a descriptor open on the file with device @dev and
+ * inode @ino. Takes fd_lock.
+ */
+bool fd_table_holds_file(dev_t dev, ino_t ino);
 
 /* Look up a guest FD and return a dup'd host fd owned by the caller.
  * Thread-safe: dup is performed under fd_lock.

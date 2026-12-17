@@ -661,6 +661,7 @@ int main(int argc, char **argv)
      * indeterminate state. Zero state makes every cleanup step a no-op.
      */
     char *elf_path = NULL;
+    char *started_as = NULL;
     char *sysroot_path = NULL;
     const char **guest_argv = NULL;
     int guest_argc = 0;
@@ -781,6 +782,7 @@ int main(int argc, char **argv)
      * the process title (PostgreSQL/nginx argv-clobber technique).
      */
     elf_path = strdup(argv[opt.arg_start]);
+    started_as = strdup(argv[opt.arg_start]);
     bool have_sysroot = (opt.sysroot || opt.create_sysroot);
     const char *sysroot_src =
         opt.create_sysroot ? opt.create_sysroot : opt.sysroot;
@@ -799,7 +801,8 @@ int main(int argc, char **argv)
     opt.sysroot = sysroot_path;
     guest_argc = argc - opt.arg_start;
     guest_argv = calloc((size_t) guest_argc, sizeof(char *));
-    if (!elf_path || (have_sysroot && !sysroot_path) || !guest_argv) {
+    if (!elf_path || !started_as || (have_sysroot && !sysroot_path) ||
+        !guest_argv) {
         log_error("out of memory");
         goto cleanup;
     }
@@ -865,6 +868,7 @@ int main(int argc, char **argv)
         .sysroot = opt.sysroot,
         .guest_argc = guest_argc,
         .guest_argv = guest_argv,
+        .started_as = started_as,
         .envp = envp,
         .has_creds = opt.has_creds,
         .uid = opt.uid,
@@ -897,6 +901,7 @@ cleanup:
     sysroot_cleanup_mount(&sysroot_mount);
     strv_free(guest_argv, guest_argc);
     free(elf_path);
+    free(started_as);
     free(sysroot_path);
     free(opt.workdir);
     free(opt.env_overrides);

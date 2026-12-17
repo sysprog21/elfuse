@@ -181,7 +181,8 @@ int elfuse_launch(const launch_args_t *args)
         proc_set_initial_ids(args->uid, args->gid);
 
     if (guest_bootstrap_prepare(
-            &g, args->elf_path, elf_host_temp, elf_guest_path, args->sysroot,
+            &g, args->elf_path, elf_host_temp, elf_guest_path,
+            args->started_as ? args->started_as : elf_guest_path, args->sysroot,
             args->guest_argc, args->guest_argv, envp_use, shim_bin,
             shim_bin_len, args->verbose, &guest_initialized, &boot) < 0)
         goto fail;

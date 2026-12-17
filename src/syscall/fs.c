@@ -635,9 +635,37 @@ void dir_stream_release(void *ds_ptr)
     }
 }
 
+/* The stamp of a copy of the image: @name as it is, or the image's name when
+ * @name is NULL, so that the copy reads back as the image. Not for O_PATH,
+ * where fstat looks the stamp up again and the image's path may be gone, not
+ * for a /proc name, which would make the file look like procfs, and not for a
+ * name that does not fit: the copy is then left unstamped.
+ */
+static bool image_copy_stamp(const char *name,
+                             int type,
+                             char *out,
+                             size_t outsz)
+{
+    char image[LINUX_PATH_MAX];
+    if (type == FD_PATH)
+        return false;
+    if (!name) {
+        if (!proc_elf_path_snapshot(image, sizeof(image)))
+            return false;
+        name = image;
+    }
+    return strncmp(name, "/proc/", 6) != 0 &&
+           str_copy_trunc(out, name, outsz) < outsz;
+}
+
 /* spec is the description this fd inherits from, or NULL for a fresh one. Only
  * the magic-link open passes one: it implements the open as a dup, so the host
  * flags are shared with the source and must not be probed or changed.
+ *
+ * The slot is stamped with the virtual path resolve_virtual_path derives from
+ * virtual_path. A copy of the image (image_copy for a new description, spec's
+ * for an alias) is stamped as image_copy_stamp says instead; an alias of one
+ * passes its source's stamp as virtual_path.
  *
  * Takes ownership of host_fd unconditionally: every failure path below closes
  * it, so callers hand the descriptor over and never close it themselves. A
@@ -651,6 +679,7 @@ static int fd_alloc_opened_host(int host_fd,
                                 int min_guest_fd,
                                 void (*cleanup)(int),
                                 const char *virtual_path,
+                                bool image_copy,
                                 const fd_alias_spec_t *spec)
 {
     dir_stream_t *ds = NULL;
@@ -693,8 +722,12 @@ static int fd_alloc_opened_host(int host_fd,
      * string work and must not run inside the critical section.
      */
     char proc_path_buf[FD_VIRTUAL_PATH_MAX];
-    bool have_proc_path = resolve_virtual_path(virtual_path, proc_path_buf,
-                                               sizeof(proc_path_buf));
+    bool have_proc_path =
+        (spec ? spec->image_copy : image_copy)
+            ? image_copy_stamp(spec ? virtual_path : NULL, type, proc_path_buf,
+                               sizeof(proc_path_buf))
+            : resolve_virtual_path(virtual_path, proc_path_buf,
+                                   sizeof(proc_path_buf));
 
     /* Publish linux_flags, proc_path, and the urandom bitmap bit atomically
      * with respect to the slot's identity. The allocator drops fd_lock before
@@ -724,9 +757,11 @@ static int fd_alloc_opened_host(int host_fd,
          * describe the magic link rather than the file behind it:
          * /proc/self/fd/N is a per-process procfs name whatever it points at.
          */
-        if (!spec)
+        if (!spec) {
             fd_table[guest_fd].path_poll_capable =
                 path_intercept_poll_capable(virtual_path);
+            fd_table[guest_fd].image_copy = image_copy;
+        }
         bool readable_urandom =
             type == FD_URANDOM &&
             (linux_flags & LINUX_O_ACCMODE) != LINUX_O_WRONLY;
@@ -886,7 +921,7 @@ int64_t sys_openat_path(guest_t *g,
             return linux_errno();
         }
         int guest_fd = fd_alloc_opened_host(host_fd, type, linux_flags, -1,
-                                            NULL, NULL, NULL);
+                                            NULL, NULL, false, NULL);
         if (guest_fd < 0)
             return linux_errno();
         return guest_fd;
@@ -916,8 +951,9 @@ int64_t sys_openat_path(guest_t *g,
             fuse_open_path(g, tx.intercept_path, linux_flags, mode);
         if (fuse_fd != INT64_MIN)
             return fuse_fd;
-        int intercepted =
-            proc_intercept_open(g, tx.intercept_path, linux_flags, mode);
+        bool image_copy = false;
+        int intercepted = proc_intercept_open(g, tx.intercept_path, linux_flags,
+                                              mode, &image_copy);
         if (intercepted >= 0) {
             /* Got a host fd from the intercept. Device nodes (/dev/...) use
              * fd_alloc() for POSIX lowest-fd semantics because busybox sh
@@ -996,9 +1032,10 @@ int64_t sys_openat_path(guest_t *g,
                 stamp = (aliased && alias_src.proc_path[0] != '\0')
                             ? alias_src.proc_path
                             : NULL;
-            int guest_fd = fd_alloc_opened_host(
-                intercepted, type, linux_flags, min_guest_fd,
-                fd_cleanup_for_type(type), stamp, aliased ? &spec : NULL);
+            int guest_fd =
+                fd_alloc_opened_host(intercepted, type, linux_flags,
+                                     min_guest_fd, fd_cleanup_for_type(type),
+                                     stamp, image_copy, aliased ? &spec : NULL);
             if (guest_fd < 0)
                 return linux_errno();
             return guest_fd;
@@ -1022,7 +1059,7 @@ int64_t sys_openat_path(guest_t *g,
             return linux_errno();
         }
         int guest_fd = fd_alloc_opened_host(host_fd, type, linux_flags, -1,
-                                            NULL, NULL, NULL);
+                                            NULL, NULL, false, NULL);
         if (guest_fd < 0)
             return linux_errno();
         return guest_fd;
@@ -1064,8 +1101,8 @@ int64_t sys_openat_path(guest_t *g,
         close_keep_errno(host_fd);
         return linux_errno();
     }
-    int guest_fd =
-        fd_alloc_opened_host(host_fd, type, linux_flags, -1, NULL, NULL, NULL);
+    int guest_fd = fd_alloc_opened_host(host_fd, type, linux_flags, -1, NULL,
+                                        NULL, false, NULL);
     if (guest_fd < 0)
         return linux_errno();
     return guest_fd;
@@ -1219,6 +1256,7 @@ int64_t sys_close(int fd)
          */
         proc_pty_forget_host_fd(host_fd);
         chown_overlay_clear_closed_unlinked_fd(host_fd);
+        proc_image_note_close(host_fd);
         if (close(host_fd) < 0)
             return linux_errno();
         return 0;
@@ -2769,8 +2807,8 @@ int64_t sys_chdir(guest_t *g, uint64_t path_gva)
     const char *virt =
         proc_virtual_dir_path(tx.guest_path, proc_virt, sizeof(proc_virt));
     if (virt) {
-        int host_fd =
-            proc_intercept_open(g, tx.intercept_path, LINUX_O_DIRECTORY, 0);
+        int host_fd = proc_intercept_open(g, tx.intercept_path,
+                                          LINUX_O_DIRECTORY, 0, NULL);
         if (host_fd < 0)
             return linux_errno();
         int chdir_rc = fchdir(host_fd);
@@ -2845,8 +2883,8 @@ int64_t sys_chdir(guest_t *g, uint64_t path_gva)
         if (stat_rc == 0 && !S_ISDIR(st.st_mode))
             return -LINUX_ENOTDIR;
 
-        int host_fd =
-            proc_intercept_open(g, tx.intercept_path, LINUX_O_DIRECTORY, 0);
+        int host_fd = proc_intercept_open(g, tx.intercept_path,
+                                          LINUX_O_DIRECTORY, 0, NULL);
         if (host_fd >= 0) {
             char virt_buf[LINUX_PATH_MAX];
             const char *virt_path = tx.intercept_path;

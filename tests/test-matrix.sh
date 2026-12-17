@@ -941,6 +941,8 @@ run_unit_tests()
     test_rc "$runner" "test-flock" 0 "$bindir/test-flock"
     test_rc "$runner" "test-ofd-lock" 0 "$bindir/test-ofd-lock"
     test_rc "$runner" "test-fd-pin-lock" 0 "$bindir/test-fd-pin-lock"
+    test_check "$runner" "test-exe-record-lock" "0 failed" \
+        "$bindir/test-exe-record-lock"
     test_rc "$runner" "test-times" 0 "$bindir/test-times"
     test_rc "$runner" "test-syscall-smoke" 0 "$bindir/test-syscall-smoke"
     test_rc "$runner" "test-process-vm" 0 "$bindir/test-process-vm"
@@ -1014,6 +1016,8 @@ run_unit_tests()
     test_rc "$runner" "test-threaded-exec-worker" 0 \
         "$bindir/test-threaded-exec" worker
     test_rc "$runner" "test-exec-handoff" 0 "$bindir/test-exec-handoff"
+    test_check "$runner" "test-execveat-name" "0 failed" \
+        "$bindir/test-execveat-name"
     test_rc "$runner" "test-pipe-steal" 0 "$bindir/test-pipe-steal"
     test_check "$runner" "test-fcntl-flags" "0 failed" "$bindir/test-fcntl-flags"
     test_rc "$runner" "test-mprotect-mt" 0 "$bindir/test-mprotect-mt"

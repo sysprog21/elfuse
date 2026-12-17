@@ -723,9 +723,10 @@ the backing file and sends the snapshot fd over `SCM_RIGHTS`:
   clone with zero data copy.
 - The IPC header sets `has_shm = 1` and `num_regions = 0`, skipping memory
   serialization entirely.
-- Child calls `guest_init_from_shm()` instead of `guest_init()`, and must
-  restore `g->ttbr0` from the IPC header -- `guest_init_from_shm` zeroes
-  the struct, and without `ttbr0` page-table walks fail for all high VAs.
+- Child calls `guest_map_shm()` and `guest_create_shm_vm()` instead of
+  `guest_init()`, and must restore `g->ttbr0` from the IPC header:
+  `guest_map_shm` zeroes the struct, and without `ttbr0` page-table walks
+  fail for all high VAs.
 - `MAP_SHARED|MAP_ANONYMOUS` regions are promoted to a memfd-style
   overlay before fork (`mmap_fork_prepare_anon_shared_locked`) and
   reattached in the child via SCM_RIGHTS (`mmap_fork_restore_overlays`) so

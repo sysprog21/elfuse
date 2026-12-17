@@ -415,7 +415,7 @@ int fork_child_main(int ipc_fd,
     proc_set_session(hdr.sid, hdr.pgid);
 
     /* Validate header layout fields before any size-derived arithmetic.
-     * guest_init / guest_init_from_shm derive interp_base, mmap_limit, and the
+     * guest_init / guest_map_shm derive interp_base, mmap_limit, and the
      * high-IPA infra reserve from these inputs; underflow on tiny or malformed
      * values would place pt_pool_base and friends near UINT64_MAX, which then
      * feeds unchecked host-buffer offsets in pt_alloc_page and pt_at. Reject
@@ -459,9 +459,41 @@ int fork_child_main(int ipc_fd,
             close(ipc_fd);
             return 1;
         }
-        if (guest_init_from_shm(&g, shm_fd, hdr.guest_size, hdr.ipa_bits,
-                                hdr.shm_is_clone != 0) < 0) {
-            log_error("fork-child: guest_init_from_shm failed");
+
+        /* ELFUSE_FORK_MAP_DELAY_US=N, a test-only knob, holds a child that maps
+         * the live fd N microseconds before it maps, N from 1 to 999999.
+         * tests/test-fork-live-fd-ack drives it.
+         */
+        const char *delay = getenv("ELFUSE_FORK_MAP_DELAY_US");
+        long long delay_us = delay ? strtoll(delay, NULL, 10) : 0;
+        if (!hdr.shm_is_clone && delay_us > 0 && delay_us < 1000000) {
+            log_debug(
+                "fork-child: holding %lld us before mapping the live fd "
+                "of pid %d",
+                delay_us, (int) getppid());
+            usleep((useconds_t) delay_us);
+        }
+
+        if (guest_map_shm(&g, shm_fd, hdr.guest_size, hdr.ipa_bits,
+                          hdr.shm_is_clone != 0) < 0) {
+            log_error("fork-child: guest_map_shm failed");
+            close(ipc_fd);
+            return 1;
+        }
+
+        /* The parent waits for this byte before it writes to its live file
+         * again (fork_prepare_shm_snapshot, path 2), so it goes out before the
+         * VM bring-up, which the parent's wait would otherwise include.
+         */
+        uint8_t mapped = 1;
+        if (!hdr.shm_is_clone && fork_ipc_write_all(ipc_fd, &mapped, 1) < 0) {
+            log_error("fork-child: failed to acknowledge the shm mapping");
+            guest_unmap_shm(&g);
+            close(ipc_fd);
+            return 1;
+        }
+        if (guest_create_shm_vm(&g) < 0) {
+            log_error("fork-child: guest_create_shm_vm failed");
             close(ipc_fd);
             return 1;
         }
@@ -1610,6 +1642,22 @@ static void clone_close_channels(const int sock_fds[2],
         close(vfork_notify_fds[1]);
 }
 
+/* The value of ELFUSE_FORK_IPC_BUF, read once; 0 when unset or not from 1 to
+ * INT_MAX.
+ */
+static int fork_ipc_buf_bytes(void)
+{
+    static _Atomic int cached = -1; /* -1 = unread */
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v < 0) {
+        const char *env = getenv("ELFUSE_FORK_IPC_BUF");
+        long long n = env ? strtoll(env, NULL, 10) : 0;
+        v = (n > 0 && n <= INT_MAX) ? (int) n : 0;
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
+    }
+    return v;
+}
+
 /* Open the control channel to the fork-child (and, for CLONE_VFORK, the pipe
  * that tells the parent the child has exec'd or exited). Both ends of each are
  * returned in the caller's arrays, with the unused vfork pipe left at -1. On
@@ -1648,6 +1696,20 @@ static int clone_open_channels(bool is_vfork,
         close(sock_fds[1]);
         return -LINUX_ENOMEM;
     }
+
+    /* ELFUSE_FORK_IPC_BUF=N, a test-only knob, asks for N-byte socket buffers.
+     * A fork payload that fits does not wait for the child to read it, and with
+     * the default 8 KiB the child reads the rest only after it maps.
+     * tests/test-fork-live-fd-ack drives it.
+     */
+    int ipc_buf = fork_ipc_buf_bytes();
+    if (ipc_buf > 0 &&
+        setsockopt(sock_fds[0], SOL_SOCKET, SO_SNDBUF, &ipc_buf,
+                   sizeof(ipc_buf)) == 0 &&
+        setsockopt(sock_fds[1], SOL_SOCKET, SO_RCVBUF, &ipc_buf,
+                   sizeof(ipc_buf)) == 0)
+        log_debug("clone: pid %d set its fork socket buffers to %d bytes",
+                  (int) getpid(), ipc_buf);
     if (is_vfork && pipe(vfork_notify_fds) < 0) {
         log_error("clone: vfork notify pipe failed: %s", strerror(errno));
         close(sock_fds[0]);
@@ -1730,6 +1792,7 @@ static int clone_spawn_child(const char *self_path,
  */
 static int fork_sync_overlays_to_shm(const guest_t *g)
 {
+    uint64_t copied = 0;
     for (int i = 0; i < g->nregions; i++) {
         const guest_region_t *r = &g->regions[i];
         if (!r->overlay_active)
@@ -1742,7 +1805,16 @@ static int fork_sync_overlays_to_shm(const guest_t *g)
                       (long long) err);
             return -1;
         }
+        copied += r->end - r->start;
     }
+
+    /* tests/test-fork-live-fd-ack looks for this line after the same pid sent
+     * its live slab fd.
+     */
+    if (copied)
+        log_debug(
+            "clone: pid %d copied 0x%llx overlay bytes into its slab file",
+            (int) getpid(), (unsigned long long) copied);
     return 0;
 }
 
@@ -1751,7 +1823,7 @@ static int fork_sync_overlays_to_shm(const guest_t *g)
  * (a Rosetta one falls back to region copy) and then has tracked memory that
  * guest_reset would punch. Failing every clone does not give that state,
  * because a fork child then has no slab file at all.
- * tests/test-fork-live-fd-exec drives it.
+ * tests/test-fork-live-fd-exec and tests/test-fork-live-fd-ack drive it.
  */
 static bool fork_clone_fault_nested(const guest_t *g)
 {
@@ -1784,8 +1856,13 @@ static bool fork_clone_fault_nested(const guest_t *g)
  *      later writes never reach the child's backing.
  *   2. The live g->shm_fd. The parent keeps writing to this file, but macOS
  *      keeps the bytes the child's mapping started with, also in pages the
- *      child has not touched. Not used for Rosetta, whose forks failed on this
- *      path for a cause that is not known.
+ *      child has not touched. The child acknowledges that mapping with one
+ *      byte, and the forking thread waits for it before it sends anything
+ *      else, so none of that thread's later writes lands before the mapping
+ *      exists. A sibling the quiesce timed out on can still write until then,
+ *      as it can before the clone on path 1; either way its write lands inside
+ *      the fork call. Not used for Rosetta, whose forks failed on this path for
+ *      a cause that is not known.
  *
  * Rosetta therefore requires path 1 and falls back to region copy if
  * fclonefileat fails; native guests accept path 2 so a non-APFS /tmp does not
@@ -2212,11 +2289,13 @@ int64_t sys_clone(hv_vcpu_t vcpu,
      * copy, or close a backing fd before it is sent. Everything taken beneath
      * it (fd_lock, pty_keepalive_lock, elf_path_lock, sysroot_lock, sig_lock,
      * sigchld_pub_lock) follows mmap_lock in the order in syscall/internal.h.
-     * The IPC writes under it cannot deadlock: the child only reads until
-     * admission, and a child that dies turns the next write into EPIPE
-     * (SO_NOSIGPIPE above). The cost lands on a straggler waiting in
-     * pthread_mutex_lock for the whole send, where no teardown wake reaches it,
-     * so an exit_group join during a slow fork can time out on it.
+     * The IPC under it cannot deadlock: until admission the child only reads,
+     * except for the one byte that acknowledges a live-fd mapping, which it
+     * sends before its VM bring-up. A child that dies turns the next write into
+     * EPIPE (SO_NOSIGPIPE above) and the wait for that byte into EOF. The cost
+     * lands on a straggler waiting in pthread_mutex_lock for the whole send,
+     * where no teardown wake reaches it, so an exit_group join during a slow
+     * fork can time out on it.
      *
      * The prepare call below converts MAP_SHARED|MAP_ANONYMOUS regions with no
      * backing fd into memfd-backed overlays that the child re-installs from the
@@ -2249,20 +2328,38 @@ int64_t sys_clone(hv_vcpu_t vcpu,
      */
     if (use_shm) {
         int fd_to_send = (snapshot_shm_fd >= 0) ? snapshot_shm_fd : g->shm_fd;
+        bool live_fd = (fd_to_send == g->shm_fd);
+
+        /* The child maps the live file MAP_PRIVATE. macOS keeps the bytes such
+         * a mapping started with when this process writes to the file, so
+         * memset is safe in guest_reset. A hole is not: it zeroes the pages the
+         * mapping has not copied. Set before the send, since the flag only ever
+         * moves to the safe side.
+         */
+        if (live_fd) {
+            g->slab_no_punch = true;
+            log_debug("clone: pid %d sends its live slab fd, punching off",
+                      (int) getpid());
+        }
         if (fork_ipc_send_fds(ipc_sock, &fd_to_send, 1) < 0) {
             log_error("clone: failed to send shm fd");
             goto fail_snapshot;
         }
 
-        /* The child maps the live file MAP_PRIVATE. macOS keeps the bytes such
-         * a mapping started with when this process writes to the file, so
-         * memset is safe in guest_reset. A hole is not: it zeroes the pages the
-         * mapping has not copied.
+        /* A write to the live file before the child maps it would reach the
+         * child's snapshot, so this thread waits for the child's byte saying it
+         * has. The wait has no deadline, and neither have the sends after it,
+         * which hold mmap_lock too: with the default 8 KiB socket buffers the
+         * region payload below waits for the child to read it, which the child
+         * does only after it maps. A child that stalls before mapping would
+         * hold this thread in that send without this wait, so a deadline here
+         * alone would only move the stall.
          */
-        if (fd_to_send == g->shm_fd) {
-            g->slab_no_punch = true;
-            log_debug("clone: pid %d sends its live slab fd, punching off",
-                      (int) getpid());
+        uint8_t mapped = 0;
+        if (live_fd &&
+            (fork_ipc_read_all(ipc_sock, &mapped, 1) < 0 || mapped != 1)) {
+            log_error("clone: child did not map the live shm fd");
+            goto fail_snapshot;
         }
     }
 

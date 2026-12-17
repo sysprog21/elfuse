@@ -649,11 +649,11 @@ int guest_init(guest_t *g, uint64_t size, uint32_t ipa_bits)
     return 0;
 }
 
-int guest_init_from_shm(guest_t *g,
-                        int shm_fd,
-                        uint64_t size,
-                        uint32_t ipa_bits,
-                        bool retain_shared)
+int guest_map_shm(guest_t *g,
+                  int shm_fd,
+                  uint64_t size,
+                  uint32_t ipa_bits,
+                  bool retain_shared)
 {
     uint64_t t0;
 
@@ -712,13 +712,30 @@ int guest_init_from_shm(guest_t *g,
     } else {
         close(shm_fd); /* MAP_PRIVATE mapping keeps the pages alive */
     }
+    return 0;
+}
+
+void guest_unmap_shm(guest_t *g)
+{
+    munmap(g->host_base, g->guest_size);
+    g->host_base = NULL;
+    if (g->shm_fd >= 0) {
+        close(g->shm_fd);
+        g->shm_fd = -1;
+    }
+}
+
+int guest_create_shm_vm(guest_t *g)
+{
+    uint64_t size = g->guest_size;
+    uint64_t t0;
 
     /* Create HVF VM with the same IPA width as the parent */
     hv_return_t ret = HV_ERROR;
     t0 = startup_trace_now_ns();
     for (int attempt = 0; attempt < 30; attempt++) {
         hv_vm_config_t config = hv_vm_config_create();
-        hv_vm_config_set_ipa_size(config, ipa_bits);
+        hv_vm_config_set_ipa_size(config, g->ipa_bits);
         ret = hv_vm_create(config);
         os_release(config);
         if (ret == HV_SUCCESS)
@@ -728,12 +745,7 @@ int guest_init_from_shm(guest_t *g,
     startup_trace_step("hv_vm_create_shm", t0);
     if (ret != HV_SUCCESS) {
         log_error("guest: hv_vm_create (shm) failed: %d", (int) ret);
-        munmap(g->host_base, size);
-        g->host_base = NULL;
-        if (g->shm_fd >= 0) {
-            close(g->shm_fd);
-            g->shm_fd = -1;
-        }
+        guest_unmap_shm(g);
         return -1;
     }
 
@@ -744,12 +756,7 @@ int guest_init_from_shm(guest_t *g,
     if (ret != HV_SUCCESS) {
         log_error("guest: hv_vm_map (shm) failed: %d", (int) ret);
         hv_vm_destroy();
-        munmap(g->host_base, size);
-        g->host_base = NULL;
-        if (g->shm_fd >= 0) {
-            close(g->shm_fd);
-            g->shm_fd = -1;
-        }
+        guest_unmap_shm(g);
         return -1;
     }
 
@@ -763,7 +770,7 @@ int guest_init_from_shm(guest_t *g,
     log_debug(
         "guest: CoW fork: mapped %llu GiB from shm "
         "(ipa=%u bits)",
-        (unsigned long long) (size / (1024ULL * 1024 * 1024)), ipa_bits);
+        (unsigned long long) (size / (1024ULL * 1024 * 1024)), g->ipa_bits);
 
     return 0;
 }

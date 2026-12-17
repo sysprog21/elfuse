@@ -941,22 +941,30 @@ static inline bool guest_addr_in_infra(const guest_t *g, uint64_t addr)
  */
 int guest_init(guest_t *g, uint64_t size, uint32_t ipa_bits);
 
-/* Initialize guest from a shared memory fd (CoW fork path). Creates the HVF VM
- * and maps the fd to the hypervisor. The child gets an instant CoW snapshot of
- * the parent's guest memory without copying.
+/* Initialize guest from a shared memory fd (CoW fork path), in two steps:
+ * guest_map_shm sets up the layout and maps the fd, guest_create_shm_vm then
+ * creates the HVF VM and maps the memory into it. The child gets an instant CoW
+ * snapshot of the parent's guest memory without copying. The split lets the
+ * fork child tell the parent the mapping exists before the VM bring-up, which
+ * retries for up to 15 s.
  *
  * retain_shared selects the mapping: when true, shm_fd is an independent APFS
  * clone, so it is mapped MAP_SHARED and retained in g->shm_fd (guest_destroy
  * closes it) so the child can fclonefileat it for nested CoW fork. When false,
  * shm_fd may be the parent's live fd, so it is mapped MAP_PRIVATE and closed
- * after mapping. This function takes ownership of shm_fd on every path.
- * Returns 0 on success, -1 on failure.
+ * after mapping. guest_map_shm takes ownership of shm_fd on every path. Both
+ * return 0 on success, -1 on failure; guest_create_shm_vm releases the mapping
+ * on failure, and guest_unmap_shm releases it for a caller that stops between
+ * the two. Releasing unmaps host_base and closes a retained g->shm_fd, so the
+ * caller closes neither.
  */
-int guest_init_from_shm(guest_t *g,
-                        int shm_fd,
-                        uint64_t size,
-                        uint32_t ipa_bits,
-                        bool retain_shared);
+int guest_map_shm(guest_t *g,
+                  int shm_fd,
+                  uint64_t size,
+                  uint32_t ipa_bits,
+                  bool retain_shared);
+int guest_create_shm_vm(guest_t *g);
+void guest_unmap_shm(guest_t *g);
 
 /* Tear down VM and free guest memory. The caller has already destroyed every
  * vCPU, which is what launch_destroy_guest in core/launch.h does before calling

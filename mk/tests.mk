@@ -51,8 +51,8 @@ ELFUSE_HOST_NOFILE_MIN ?= $(shell bash "$(CURDIR)/tests/test-config.sh" --host-n
         test-usbdev-ioctl-departed \
         test-dir-fd-budget-union \
         test-dir-backing-drain-error test-dir-union-fd-reuse \
-        test-fstatfs-fd-identity test-fork-live-fd-exec test-exec-punch \
-        test-slab-punch-fault \
+        test-fstatfs-fd-identity test-fork-live-fd-exec test-fork-live-fd-ack \
+        test-exec-punch test-slab-punch-fault \
         test-fuse-open-lock \
         test-sigchld-late-drain \
         test-sigchld-exit-race test-sigchld-exit-fallback \
@@ -311,6 +311,7 @@ $(call run-lane,test-dir-backing-drain-error,a lost union listing is reported no
 $(call run-lane,test-dir-union-fd-reuse,a union walk answers for the directory it pinned)
 $(call run-lane,test-fstatfs-fd-identity,fstatfs answers for the descriptor it pinned)
 $(call run-lane,test-fork-live-fd-exec,a grandchild on the live slab file survives an execve)
+$(call run-lane,test-fork-live-fd-ack,a grandchild on the live slab file misses later writes)
 $(call run-lane,test-exec-punch,execve in a fork child punches its inherited slab)
 $(call run-lane,test-slab-punch-fault,a failed slab punch falls back to memset)
 $(call run-lane,test-fuse-open-lock,a FUSE open returns its slot and keeps the lock order)
@@ -2156,6 +2157,44 @@ test-fork-live-fd-exec: $(ELFUSE_BIN) $(TEST_DIR)/test-fork-live-fd-exec
 		s && index($$0, "guest_reset: pid " p " punched") { bad = 1 } \
 		END { exit bad }' "$$tmpdir/trace" || { \
 		echo "pid $$p punched after sending its live slab fd"; exit 1; }
+## A grandchild on its parent's live slab file misses that parent's later writes
+# ELFUSE_FORK_CLONE_FAULT makes the second fork send the live slab file,
+# ELFUSE_FORK_MAP_DELAY_US holds the grandchild 300 ms before it maps the file,
+# and ELFUSE_FORK_IPC_BUF lets the fork payload, 32 to 64 KiB, fit in the
+# socket. Without the buffer, the parent waits for the grandchild to read the
+# payload, which it does after it maps, so the lane would pass without the wait
+# for the mapping. The second case needs a fork that copies file overlay bytes
+# into the slab file after an earlier fork sent it. The greps fail the lane when
+# a hook or that copy did not take effect for the fork that sends its live slab
+# file or the child that maps it. The hook needs a clone, so the lane skips when
+# /tmp is not on APFS.
+test-fork-live-fd-ack: $(ELFUSE_BIN) $(TEST_DIR)/test-fork-live-fd-ack
+	@if ! bash tests/tmp-on-apfs.sh; then \
+		printf "$(YELLOW)SKIP$(RESET) %s (/tmp is not on APFS)\n" test-fork-live-fd-ack; \
+		exit 0; fi; \
+	$(SYSROOT_SCRATCH); \
+	ELFUSE_FORK_CLONE_FAULT=nested ELFUSE_FORK_MAP_DELAY_US=300000 \
+	ELFUSE_FORK_IPC_BUF=262144 $(ELFUSE_BIN) --verbose \
+		$(TEST_DIR)/test-fork-live-fd-ack 2> "$$tmpdir/trace" || { \
+		rc=$$?; tail -n 100 "$$tmpdir/trace" >&2; exit $$rc; }; \
+	grep -q "failing a nested clone for a test" "$$tmpdir/trace" || { \
+		echo "the nested fork was not reached with a clone"; \
+		exit 1; }; \
+	p=$$(sed -n 's/.*clone: pid \([0-9]*\) sends its live slab fd.*/\1/p' \
+		"$$tmpdir/trace" | head -n 1); \
+	[ -n "$$p" ] || { echo "no fork sent its live slab fd"; exit 1; }; \
+	grep -q "clone: pid $$p set its fork socket buffers to" "$$tmpdir/trace" || { \
+		echo "pid $$p did not enlarge its fork socket buffers"; exit 1; }; \
+	grep -q "fork-child: holding .* before mapping the live fd of pid $$p$$" \
+		"$$tmpdir/trace" || { \
+		echo "the child on pid $$p's live fd was not held"; exit 1; }; \
+	awk '/clone: pid [0-9]+ sends its live slab fd/ { \
+		for (i = 1; i < NF; i++) if ($$i == "pid") sent[$$(i + 1)] = 1 } \
+		/clone: pid [0-9]+ copied .* overlay bytes/ { \
+		for (i = 1; i < NF; i++) if ($$i == "pid" && sent[$$(i + 1)]) ok = 1 } \
+		END { exit !ok }' "$$tmpdir/trace" || { \
+		echo "no fork copied overlay bytes after sending its live slab fd"; \
+		exit 1; }
 ## execve in a fork child punches the slab it inherited
 # test-exec-fresh-memory also passes when guest_reset zeroes with memset, so the
 # lane checks the trace: at least two host processes, one for each of its execs
@@ -2163,9 +2202,12 @@ test-fork-live-fd-exec: $(ELFUSE_BIN) $(TEST_DIR)/test-fork-live-fd-exec
 # mapping (MAP_MIB) in their tracked regions, none punched less, as when it
 # punched only untracked memory (the page-table pool, the shim, the Rosetta
 # kbuf) or only a small region, and no punch fell back to memset. A fork child
-# inherits a slab only from a clone, so this needs /tmp on APFS.
+# inherits a slab only from a clone, so the lane skips when /tmp is not on APFS.
 test-exec-punch: $(ELFUSE_BIN) $(TEST_DIR)/test-exec-fresh-memory
-	@$(SYSROOT_SCRATCH); \
+	@if ! bash tests/tmp-on-apfs.sh; then \
+		printf "$(YELLOW)SKIP$(RESET) %s (/tmp is not on APFS)\n" test-exec-punch; \
+		exit 0; fi; \
+	$(SYSROOT_SCRATCH); \
 	$(ELFUSE_BIN) --verbose $(TEST_DIR)/test-exec-fresh-memory \
 		2> "$$tmpdir/trace" || { \
 		rc=$$?; tail -n 100 "$$tmpdir/trace" >&2; exit $$rc; }; \

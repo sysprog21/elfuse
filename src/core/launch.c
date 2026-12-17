@@ -180,12 +180,29 @@ int elfuse_launch(const launch_args_t *args)
     if (args->has_creds)
         proc_set_initial_ids(args->uid, args->gid);
 
+    /* Bring-up looks up the loader by its guest path, which a case-folding
+     * sysroot can store escaped, and names the image and the loader in
+     * /proc/self/exe and the maps lines by their decoded guest paths. Both work
+     * only while the mode is set, so it is set before bring-up. Bring-up's
+     * proc_init() clears it, so it is set again after.
+     */
+    bool casefold = false;
+    if (args->sysroot) {
+        bool case_sensitive = true;
+        bool case_preserving = true;
+        if (sysroot_probe_case_sensitivity(args->sysroot, &case_sensitive,
+                                           &case_preserving) == 0)
+            casefold = case_preserving && !case_sensitive;
+    }
+    proc_set_sysroot_casefold(casefold);
+
     if (guest_bootstrap_prepare(
             &g, args->elf_path, elf_host_temp, elf_guest_path,
             args->started_as ? args->started_as : elf_guest_path, args->sysroot,
             args->guest_argc, args->guest_argv, envp_use, shim_bin,
             shim_bin_len, args->verbose, &guest_initialized, &boot) < 0)
         goto fail;
+    proc_set_sysroot_casefold(casefold);
 
     /* A FUSE-materialized temp has been loaded; drop it once the guest has its
      * own mapping, unless Rosetta still needs the reopenable host path.
@@ -206,20 +223,8 @@ int elfuse_launch(const launch_args_t *args)
         goto fail;
     }
 
-    if (args->sysroot) {
-        bool case_sensitive = true;
-        bool case_preserving = true;
-        if (sysroot_probe_case_sensitivity(args->sysroot, &case_sensitive,
-                                           &case_preserving) == 0)
-            proc_set_sysroot_casefold(case_preserving && !case_sensitive);
-        else
-            proc_set_sysroot_casefold(false);
-    } else {
-        proc_set_sysroot_casefold(false);
-    }
-
-    /* Placed after the casefold probe so path_translate_at() sees the sysroot's
-     * real case behavior.
+    /* Placed after bring-up has set the case-fold mode again, so
+     * path_translate_at() sees the sysroot's real case behavior.
      */
     if (args->cwd_guest && args->cwd_guest[0] != '\0') {
         path_translation_t tx;

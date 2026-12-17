@@ -110,6 +110,9 @@ case "$ELFUSE" in
     *) ELFUSE="$REPO_ROOT/$ELFUSE" ;;
 esac
 
+# shellcheck source=tests/lib/futex-host.sh
+source "$SCRIPT_DIR/lib/futex-host.sh"
+
 case "$TESTDIR" in
     /*) TESTDIR_ABS="$TESTDIR" ;;
     *) TESTDIR_ABS="$REPO_ROOT/$TESTDIR" ;;

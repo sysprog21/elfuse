@@ -180,8 +180,9 @@
 /* Per-bucket futex waiter counts, one uint32 per hash bucket of the table in
  * runtime/futex.c. The shim's wake fast path reads one of these to answer a
  * FUTEX_WAKE that has nobody to wake: a zero count for the bucket a uaddr
- * hashes to proves no waiter is parked on that address, and the syscall's whole
- * result is then 0.
+ * hashes to proves no waiter of this process is parked on that address, and for
+ * a wake with FUTEX_PRIVATE_FLAG, which reaches no other process, the syscall's
+ * whole result is then 0.
  *
  * A count rather than the one-bit-per-slot the urandom bitmap uses, because
  * waiters nest: two threads on one bucket must not let the first to leave clear

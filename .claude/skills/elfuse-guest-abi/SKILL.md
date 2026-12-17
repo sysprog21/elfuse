@@ -219,13 +219,13 @@ urandom ring, and an attention bitmask
 `src/core/shim-globals.h` is the list). This governs the inline fast paths
 only: the identity calls, getpgid(0) and getsid(0), read on a urandom fd,
 getrandom, a futex wait whose word moves during the EL1 spin (answered EAGAIN,
-or EFAULT when the word cannot be read), and a futex wake whose bucket holds
-no waiter (answered 0). gettid needs no slot: it reads CONTEXTIDR_EL1, which
-the host sets to the tid per vCPU. Every other syscall forwards as HVC #5, and
-so does a fast-path call the shim cannot settle: attention raised, the fd not
-in the urandom bitmap, the ring short, a futex word that still matches, a
-bucket with a waiter. The dispatch and bail labels in `src/core/shim.S` are
-the full list.
+or EFAULT when the word cannot be read), and a futex wake that carries
+FUTEX_PRIVATE_FLAG and whose bucket holds no waiter (answered 0). gettid needs
+no slot: it reads CONTEXTIDR_EL1, which the host sets to the tid per vCPU.
+Every other syscall forwards as HVC #5, and so does a fast-path call the shim
+cannot settle: attention raised, the fd not in the urandom bitmap, the ring
+short, a futex word that still matches, a bucket with a waiter. The dispatch
+and bail labels in `src/core/shim.S` are the full list.
 
 Four things keep EL0 out of it, and a change that weakens any one of them is a
 guest-readable host cache:

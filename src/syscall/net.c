@@ -1635,6 +1635,35 @@ int64_t sys_getsockopt(guest_t *g,
         return 0;
     }
 
+    /* SO_DOMAIN and SO_PROTOCOL: sk_getsockopt copies out at most an int and
+     * reports the length it copied.
+     */
+    if (level == LINUX_SOL_SOCKET &&
+        (optname == LINUX_SO_DOMAIN || optname == LINUX_SO_PROTOCOL)) {
+        host_fd_ref_t ident_ref;
+        int64_t ident_err = host_fd_ref_open_io(fd, &ident_ref);
+        if (ident_err < 0)
+            return ident_err;
+        int domain = 0, protocol = 0;
+        if (!socket_host_identity(ident_ref.fd, &domain, &protocol))
+            ident_err = linux_errno();
+        host_fd_ref_close(&ident_ref);
+        if (ident_err < 0)
+            return ident_err;
+        if ((int32_t) guest_optlen < 0)
+            return -LINUX_EINVAL;
+
+        int value = optname == LINUX_SO_DOMAIN ? domain : protocol;
+        uint32_t out_len =
+            sockopt_write_len((uint32_t) sizeof(value), guest_optlen);
+        if (out_len > 0 &&
+            guest_write_small(g, optval_gva, &value, out_len) < 0)
+            return -LINUX_EFAULT;
+        if (guest_write_small(g, optlen_gva, &out_len, sizeof(out_len)) < 0)
+            return -LINUX_EFAULT;
+        return 0;
+    }
+
     if (level == LINUX_IPPROTO_IP &&
         (optname == LINUX_IP_MTU_DISCOVER || optname == LINUX_IP_RECVERR)) {
         if (!net_socket_fd_is_valid(fd))

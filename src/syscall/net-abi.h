@@ -8,6 +8,7 @@
 #pragma once
 
 #include <netinet/in.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <sys/socket.h>
 
@@ -18,6 +19,21 @@ int translate_small_int_sockopt(int level,
                                 int *mac_level,
                                 int *mac_optname);
 int translate_af_to_mac(int linux_af);
+
+/* The Linux address family and the protocol number of a host socket, for
+ * SO_DOMAIN and SO_PROTOCOL: macOS has neither option. Asked of the host
+ * socket, not of the per-fd option cache, because the cache does not follow a
+ * socket through fork or SCM_RIGHTS. The host reports the protocol a socket
+ * created with 0 was given (IPPROTO_TCP, IPPROTO_UDP), as Linux does, and the
+ * protocol numbers are the same on both systems. XNU's socreate_internal keeps
+ * the protocol of the protosw entry it matched, though, not the one asked for,
+ * so a raw socket whose protocol has no entry of its own (socket(AF_INET,
+ * SOCK_RAW, 253), host root only) reads 0 where Linux reports 253.
+ *
+ * Returns false with errno set (ENOTSOCK when host_fd is not a socket).
+ */
+bool socket_host_identity(int host_fd, int *linux_domain, int *protocol);
+
 int linux_to_mac_sockaddr(const void *linux_sa,
                           uint32_t linux_len,
                           struct sockaddr_storage *mac_sa);

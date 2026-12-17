@@ -5,11 +5,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include <errno.h>
+#include <libproc.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <stdint.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <unistd.h>
 
 #include "syscall/net.h"
 #include "syscall/net-abi.h"
@@ -201,6 +204,22 @@ static int translate_af_to_linux(int mac_af)
     default:
         return mac_af;
     }
+}
+
+bool socket_host_identity(int host_fd, int *linux_domain, int *protocol)
+{
+    struct socket_fdinfo si;
+    errno = 0;
+    int n = proc_pidfdinfo(getpid(), host_fd, PROC_PIDFDSOCKETINFO, &si,
+                           sizeof(si));
+    if (n < (int) sizeof(si)) {
+        if (n > 0 || errno == 0)
+            errno = EIO;
+        return false;
+    }
+    *linux_domain = translate_af_to_linux(si.psi.soi_family);
+    *protocol = si.psi.soi_protocol;
+    return true;
 }
 
 int linux_to_mac_sockaddr(const void *linux_sa,

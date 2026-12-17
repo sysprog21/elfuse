@@ -972,10 +972,14 @@ test-sysroot-root: $(ELFUSE_BIN) $(BUILD_DIR)/test-sysroot-root
 # /proc/self/fd/0, the program re-execs itself through /proc/self/exe after fd 0
 # was reused. Without a sysroot the image starts through the /tmp link and reports
 # the resolved path; it runs from a short directory, because a maps line holds
-# 63 bytes of the path. With the musl rootfs, a dynamic guest started through a
+# 63 bytes of the path. On a case-folding volume a host link to an escaped name
+# stands in for a guest path that startup cannot look up yet: the image is named
+# by the decoded path. With the musl rootfs, a dynamic guest started through a
 # symlink, directly and through execve, also checks that maps names the file the
 # link resolves to and the loader, and that every path in it is a file in the
-# sysroot, not a link and not a host path.
+# sysroot, not a link and not a host path. On a case-folding volume a copy of
+# its busybox asks for /LIB/ld-musl-aarch64.so.1, stored escaped, which has to
+# be found and named by that path.
 ## /proc/self/maps and /proc/self/exe name the image by its guest path
 test-sysroot-maps-exe: $(ELFUSE_BIN) $(BUILD_DIR)/test-sysroot-maps-exe
 	@$(SYSROOT_SCRATCH); \
@@ -1012,6 +1016,15 @@ test-sysroot-maps-exe: $(ELFUSE_BIN) $(BUILD_DIR)/test-sysroot-maps-exe
 	mkdir "$$short/sub"; \
 	(cd "$$short/sub" && "$$elfuse" --sysroot "$$tmpdir" ../maps-exe "$$bin" \
 	    ../sub/../maps-exe); \
+	touch "$$tmpdir/fold"; \
+	if [ -e "$$tmpdir/FOLD" ]; then \
+		hex=$$(printf Maps | od -An -tx1 | tr -d ' \n'); \
+		cp "$$bin" "$$tmpdir/bin/.ef=$$hex"; \
+		ln -s ".ef=$$hex" "$$tmpdir/bin/upper"; \
+		"$$elfuse" --sysroot "$$tmpdir" /bin/upper /bin/Maps; \
+	else \
+		printf "$(YELLOW)SKIP$(RESET) escaped name (case-sensitive volume)\n"; \
+	fi; \
 	root="$(SYSROOT_DIR)"; \
 	if [ -z "$$root" ] || [ ! -f "$$root/lib/ld-musl-aarch64.so.1" ] || \
 	    [ ! -L "$$root/bin/cat" ]; then \
@@ -1033,7 +1046,18 @@ test-sysroot-maps-exe: $(ELFUSE_BIN) $(BUILD_DIR)/test-sysroot-maps-exe
 			fi; \
 		done; \
 		echo "$$start: maps names $$image and the loader, all files in the sysroot"; \
-	done
+	done; \
+	[ -e "$$tmpdir/FOLD" ] || exit 0; \
+	lib=$$(printf LIB | od -An -tx1 | tr -d ' \n'); \
+	mkdir "$$tmpdir/.ef=$$lib"; \
+	cp "$$root/lib/ld-musl-aarch64.so.1" "$$tmpdir/.ef=$$lib/"; \
+	perl -0777 -pe 's{/lib/(ld-musl-aarch64\.so\.1\0)}{/LIB/$$1}' \
+	    "$$root/bin/busybox" > "$$tmpdir/bin/busybox"; \
+	chmod +x "$$tmpdir/bin/busybox"; \
+	"$$elfuse" --sysroot "$$tmpdir" /bin/busybox cat /proc/self/maps | \
+		grep -q ' /LIB/ld-musl-aarch64.so.1$$' || \
+		{ echo "escaped loader: not loaded or not named by its path"; exit 1; }; \
+	echo "escaped loader: found and named /LIB/ld-musl-aarch64.so.1"
 
 # The guest replaces its own program file with a symlink that climbs out of the
 # sysroot to another program. Opening /proc/self/exe and running it must reach

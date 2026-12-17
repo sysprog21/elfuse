@@ -24,6 +24,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <sys/types.h>
 
 /* The guest slab and the shim_data block are plain byte-addressed mappings
  * whose layout the guest ABI fixes, so the words the host and the guest both
@@ -271,8 +272,17 @@ typedef struct {
     int flags;         /* LINUX_MAP_* flags (for /proc/self/maps display) */
     uint64_t offset;   /* File offset (for /proc/self/maps display) */
     int backing_fd;    /* Duplicated host fd for file-backed mappings, or -1 */
+    dev_t backing_dev; /* st_dev and st_ino of backing_fd, recorded when */
+    ino_t backing_ino; /* it is attached; backing_ino 0: fstat failed */
     bool shared;       /* MAP_SHARED (writes should propagate) */
     bool noreserve;    /* MAP_NORESERVE: PTEs deferred until fault */
+    bool accounted;    /* Private file mapping without MAP_NORESERVE that is
+                        * or has been writable. Linux charges such a mapping
+                        * when mprotect first makes it writable and keeps the
+                        * charge (VM_ACCOUNT, mprotect_fixup in
+                        * mm/mprotect.c), so it never merges again with a
+                        * neighbor that was not.
+                        */
     bool backing_ro;   /* MAP_SHARED region whose backing_fd was opened
                         * without write access, so its Linux max_prot is
                         * capped to PROT_READ. sys_mprotect must reject any
@@ -590,6 +600,13 @@ typedef struct {
      * doubts, so it binds this image rather than the process.
      */
     bool regions_tracker_stale;
+
+    /* Set while a caller re-adds regions and stamps their metadata after each
+     * add, so each stamp lands on the piece it was taken from. No merge runs
+     * while it is set, guest_region_merge_range included: the caller clears it
+     * and then calls guest_region_merge_range.
+     */
+    bool regions_merge_deferred;
 
     /* HVF stage-2 segment list: the union of segments[0..n_segments) covers the
      * live IPA range that is currently hv_vm_map'd to HVF. Sorted by ipa.
@@ -1397,7 +1414,10 @@ int guest_region_add_ex_owned_gpa(guest_t *g,
                                   int owned_backing_fd,
                                   bool inherited_at_fork,
                                   uint64_t vma_id);
-/* guest_region_add_ex_owned_gpa, for a region that carries @shm_attach. */
+
+/* guest_region_add_ex_owned_gpa, for a region that carries @shm_attach. A true
+ * @accounted keeps a charge the memory took before it was re-added.
+ */
 int guest_region_add_attach_gpa(guest_t *g,
                                 uint64_t start,
                                 uint64_t end,
@@ -1409,7 +1429,8 @@ int guest_region_add_attach_gpa(guest_t *g,
                                 int owned_backing_fd,
                                 bool inherited_at_fork,
                                 uint64_t vma_id,
-                                uint64_t shm_attach);
+                                uint64_t shm_attach,
+                                bool accounted);
 
 /* Re-seed the logical-VMA allocator and the shm attach serial from a restored
  * region snapshot. Fork IPC restores regions by value, so next_vma_id and
@@ -1471,8 +1492,23 @@ bool guest_region_range_prot_uniform(const guest_t *g,
                                      uint64_t end,
                                      int prot);
 
+/* Merge every mergeable pair of regions that touches [start, end). */
+void guest_region_merge_range(guest_t *g, uint64_t start, uint64_t end);
+
 /* Whether two host descriptors name one file (same st_dev and st_ino). */
 bool guest_backing_same_file(int fd_a, int fd_b);
+
+/* Store @fd (owned, or -1) as @r's backing descriptor and record its file's
+ * st_dev and st_ino. Every store of a descriptor that is not a copy of the
+ * region's own goes through here; a split or the fork IPC copies the struct,
+ * identity included.
+ */
+void guest_region_set_backing(guest_region_t *r, int fd);
+
+/* Whether two regions are backed by one file, from the identity recorded by
+ * guest_region_set_backing.
+ */
+bool guest_regions_same_file(const guest_region_t *a, const guest_region_t *b);
 
 /* True if any tracked region overlapping [start, end) is MAP_NORESERVE. Callers
  * must run page-table maintenance for such ranges even when prot already

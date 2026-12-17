@@ -956,6 +956,8 @@ run_unit_tests()
         "$bindir/test-cntvct-thread"
     test_check "$runner" "test-futex-requeue-latency" "0 failed" \
         "$bindir/test-futex-requeue-latency"
+    test_check "$runner" "test-mprotect-merge" "0 failed" \
+        "$bindir/test-mprotect-merge"
     test_check "$runner" "test-futex-requeue-race" "0 failed" \
         "$bindir/test-futex-requeue-race"
     test_check "$runner" "test-simd-clone" "0 failed" "$bindir/test-simd-clone"

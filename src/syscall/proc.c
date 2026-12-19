@@ -92,6 +92,14 @@ static proc_entry_t *proc_table = proc_table_initial;
 static size_t proc_table_capacity = PROC_TABLE_INITIAL_CAPACITY;
 static pthread_mutex_t pid_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t autoreap_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* How many slots have consume_failed set. Changed under pid_lock where the flag
+ * flips; proc_retry_consumes reads it without the lock to skip its table scan
+ * when there is nothing to retry. Relaxed: a stale 0 only leaves the retry to
+ * the next import.
+ */
+static _Atomic unsigned consume_failed_count;
+
 static pthread_cond_t pid_cond =
     PTHREAD_COND_INITIALIZER; /* Signaled on child exit */
 
@@ -149,13 +157,24 @@ static int lifecycle_publish_child(pid_t host_pid,
                                    int64_t pgid);
 static void lifecycle_update_pgid(int64_t guest_pid, int64_t pgid);
 static void lifecycle_import_children(void);
-static bool lifecycle_query_exit(int64_t guest_pid,
-                                 int *status,
-                                 pid_t *host_pid,
-                                 int64_t *pgid,
-                                 struct rusage *rusage,
-                                 bool *rusage_valid);
-static void lifecycle_consume(int64_t guest_pid);
+
+/* NO_EXIT: no entry, one that has not exited, or a file that is damaged or of
+ * another LIFECYCLE_VERSION, which no later query can read either. UNREADABLE:
+ * the open or load failed, and a later query can work.
+ */
+typedef enum {
+    LIFECYCLE_NO_EXIT,
+    LIFECYCLE_EXITED,
+    LIFECYCLE_UNREADABLE,
+} lifecycle_query_t;
+static lifecycle_query_t lifecycle_query_exit(int64_t guest_pid,
+                                              int *status,
+                                              pid_t *host_pid,
+                                              int64_t *pgid,
+                                              struct rusage *rusage,
+                                              bool *rusage_valid);
+static bool lifecycle_consume(int64_t guest_pid);
+static void lifecycle_cancel(int64_t guest_pid);
 static void lifecycle_ack_reparent(int64_t guest_pid, int64_t ppid);
 static bool lifecycle_reparent_complete(int64_t guest_pid, int64_t ppid);
 static int proc_send_reparent(pid_t host_pid,
@@ -174,6 +193,7 @@ void proc_init(void)
     proc_table = proc_table_initial;
     proc_table_capacity = PROC_TABLE_INITIAL_CAPACITY;
     memset(proc_table_initial, 0, sizeof(proc_table_initial));
+    atomic_store_explicit(&consume_failed_count, 0, memory_order_relaxed);
     proc_state_init();
     thread_init();
     futex_init();
@@ -273,7 +293,7 @@ static proc_entry_t *proc_find_free_entry(void)
          * exit.
          */
         if (proc_table[i].active || proc_table[i].reserved ||
-            proc_table[i].host_reap_pending)
+            proc_table[i].host_reap_pending || proc_table[i].consume_pending)
             any_live = true;
         else if (!free_entry)
             free_entry = &proc_table[i];
@@ -350,6 +370,99 @@ static proc_entry_t *proc_find_guest_entry(int64_t guest_pid_val)
             return &proc_table[i];
     }
     return NULL;
+}
+
+/* Hides @entry from waits and returns its guest PID for proc_consume_released,
+ * which the caller calls after it drops pid_lock. consume_pending keeps the
+ * slot from a fork until then, so proc_process_exit can still tell that this
+ * process has taken the child.
+ */
+static int64_t proc_release_slot_locked(proc_entry_t *entry)
+{
+    entry->active = false;
+    entry->consume_pending = true;
+    return entry->guest_pid;
+}
+
+/* Consumes @guest_pid_val's registry entry, then frees the slot that
+ * proc_release_slot_locked kept. Takes the registry lock, then pid_lock, so the
+ * caller holds neither.
+ *
+ * When lifecycle_consume fails, the entry can still be there, so the slot keeps
+ * consume_pending, or the next import would bring the child back for a second
+ * wait to report, and proc_retry_consumes tries again.
+ *
+ * Returns whether the slot is free.
+ */
+static bool proc_consume_released(int64_t guest_pid_val)
+{
+    bool consumed = lifecycle_consume(guest_pid_val);
+    pthread_mutex_lock(&pid_lock);
+    for (size_t i = 0; i < proc_table_capacity; i++) {
+        if (proc_table[i].consume_pending &&
+            proc_table[i].guest_pid == guest_pid_val) {
+            /* The count follows the flag: a slot that failed before can come
+             * here again without passing proc_retry_consumes.
+             */
+            bool was_failed = proc_table[i].consume_failed;
+            proc_table[i].consume_pending = !consumed;
+            proc_table[i].consume_failed = !consumed;
+            if (!consumed && !was_failed)
+                atomic_fetch_add_explicit(&consume_failed_count, 1,
+                                          memory_order_relaxed);
+            else if (consumed && was_failed)
+                atomic_fetch_sub_explicit(&consume_failed_count, 1,
+                                          memory_order_relaxed);
+            break;
+        }
+    }
+    pthread_mutex_unlock(&pid_lock);
+
+    static _Atomic bool warned;
+    if (!consumed &&
+        !atomic_exchange_explicit(&warned, true, memory_order_relaxed))
+        log_warn(
+            "cannot remove reaped child %lld from the process registry; "
+            "the next wait tries again (reported once)",
+            (long long) guest_pid_val);
+    return consumed;
+}
+
+/* Tries the consumes that failed before once more, up to the first that fails
+ * again: the others need the same registry file, so each call makes at most one
+ * failing attempt. The caller holds neither the registry lock nor pid_lock.
+ */
+static void proc_retry_consumes(void)
+{
+    if (atomic_load_explicit(&consume_failed_count, memory_order_relaxed) == 0)
+        return;
+    pthread_mutex_lock(&pid_lock);
+    for (size_t i = 0; i < proc_table_capacity; i++) {
+        if (!proc_table[i].consume_failed)
+            continue;
+        int64_t guest_pid_val = proc_table[i].guest_pid;
+        proc_table[i].consume_failed = false;
+        atomic_fetch_sub_explicit(&consume_failed_count, 1,
+                                  memory_order_relaxed);
+        pthread_mutex_unlock(&pid_lock);
+        if (!proc_consume_released(guest_pid_val))
+            return;
+        pthread_mutex_lock(&pid_lock);
+    }
+    pthread_mutex_unlock(&pid_lock);
+}
+
+/* Whether a wait or auto-reap here has taken @guest_pid_val and not yet
+ * consumed its registry entry. Caller holds pid_lock.
+ */
+static bool proc_consume_pending_locked(int64_t guest_pid_val)
+{
+    for (size_t i = 0; i < proc_table_capacity; i++) {
+        if (proc_table[i].consume_pending &&
+            proc_table[i].guest_pid == guest_pid_val)
+            return true;
+    }
+    return false;
 }
 
 static proc_entry_t *proc_find_reserved_guest_entry(int64_t guest_pid_val)
@@ -563,7 +676,7 @@ void proc_cancel_child(int64_t guest_pid_val)
         memset(entry, 0, sizeof(*entry));
     pthread_cond_broadcast(&pid_cond);
     pthread_mutex_unlock(&pid_lock);
-    lifecycle_consume(guest_pid_val);
+    lifecycle_cancel(guest_pid_val);
 }
 
 void proc_mark_child_exited(pid_t host_pid, int status)
@@ -577,7 +690,8 @@ void proc_mark_child_exited(pid_t host_pid, int status)
 
     if (gpid > 0) {
         int guest_status = status;
-        if (lifecycle_query_exit(gpid, &guest_status, NULL, NULL, NULL, NULL))
+        if (lifecycle_query_exit(gpid, &guest_status, NULL, NULL, NULL, NULL) ==
+            LIFECYCLE_EXITED)
             status = guest_status;
     }
 
@@ -614,18 +728,24 @@ static bool signal_transport_path(char *out, size_t out_size, pid_t host_pid)
 }
 
 /* Per-process file, mapped shared, whose word says whether a SIGCHLD generated
- * now would be discarded, by an exit (bit 0) or by a kill (bit 1), and how many
- * times rt_sigaction has dropped pending SIGCHLD (the rest; see
- * signal_sigchld_republish). An exiting child maps its parent's copy and
- * decides at the exit, as a kill of SIGCHLD from another process does for its
- * target; the parent decides only for records left undecided. The namespace and
- * guest pid guard against a stale file whose host pid was recycled; both are
- * set before the first store to the word. One word, so a reader never pairs a
- * count with another call's flag. It is lock-free (core/guest.h asserts it), so
- * the reader's acquire load in its own mapping pairs with the release store
- * here.
+ * now would be discarded, by an exit (bit 0) or by a kill (bit 1), whether an
+ * exit would also reap the child (bit 2), and how many times rt_sigaction has
+ * dropped pending SIGCHLD (the rest; see signal_sigchld_republish). An exiting
+ * child maps its parent's copy and decides at the exit, as a kill of SIGCHLD
+ * from another process does for its target; the parent decides only for records
+ * left undecided. The magic names this layout, so that an elfuse built with
+ * another one, still running after a rebuild, does not read these bits as its
+ * own: a reader of this layout checks it, and one that predates it finds the
+ * magic where it looks for the namespace. The namespace and guest pid guard
+ * against a stale file whose host pid was recycled. All three are set before
+ * the first store to the word. One word, so a reader never pairs a count with
+ * another call's flag. It is lock-free (core/guest.h asserts it), so the
+ * reader's acquire load in its own mapping pairs with the release store here.
  */
+#define SIGCHLD_STATE_MAGIC 0x454C4643484C4402ULL /* "ELFCHLD" and layout 2 */
+
 typedef struct {
+    uint64_t magic;
     uint64_t ns;
     int64_t guest_pid;
     _Atomic uint64_t word;
@@ -689,6 +809,7 @@ bool proc_publish_sigchld_state(uint64_t word)
         /* Fixed for this process's life: a fork child sets its namespace before
          * its first publish, and exec keeps both.
          */
+        sigchld_state->magic = SIGCHLD_STATE_MAGIC;
         sigchld_state->ns = absock_get_namespace_id();
         sigchld_state->guest_pid = proc_get_pid();
     }
@@ -699,13 +820,15 @@ bool proc_publish_sigchld_state(uint64_t word)
 /* A SIGCHLD decided from the target's word at generation. */
 typedef struct {
     bool discarded;
+    bool autoreaps; /* by the exit rule only */
     uint64_t drops;
 } sigchld_decision_t;
 
 /* Decide a SIGCHLD to @guest_pid at @host_pid from the word it published, by
  * the kill rule when @by_kill, else by the exit rule. False when the word
- * cannot be read, which leaves the decision to the receiver. The size check
- * comes first because a load past the end of a shorter file raises SIGBUS.
+ * cannot be read or another layout wrote it, which leaves the decision to the
+ * receiver. The size check comes first because a load past the end of a shorter
+ * file raises SIGBUS.
  */
 static bool sigchld_decide(pid_t host_pid,
                            int64_t guest_pid,
@@ -726,12 +849,14 @@ static bool sigchld_decide(pid_t host_pid,
     if (map == MAP_FAILED)
         return false;
     uint64_t w = atomic_load_explicit(&map->word, memory_order_acquire);
-    bool ok =
-        map->ns == absock_get_namespace_id() && map->guest_pid == guest_pid;
+    bool ok = map->magic == SIGCHLD_STATE_MAGIC &&
+              map->ns == absock_get_namespace_id() &&
+              map->guest_pid == guest_pid;
     munmap(map, sizeof(*map));
     if (ok) {
         out->discarded = (w >> (by_kill ? 1 : 0)) & 1;
-        out->drops = w >> 2;
+        out->autoreaps = !by_kill && ((w >> 2) & 1);
+        out->drops = w >> 3;
     }
     return ok;
 }
@@ -748,7 +873,7 @@ static bool process_registry_path(char *out, size_t out_size)
  * protected by flock so unrelated signal/group readers stay simple.
  */
 #define LIFECYCLE_MAGIC 0x454C464CU /* "ELFL" */
-#define LIFECYCLE_VERSION 5
+#define LIFECYCLE_VERSION 6
 #define LIFECYCLE_INITIAL_CAPACITY 8U
 
 typedef struct {
@@ -760,6 +885,13 @@ typedef struct {
     bool exited;
     bool reparent_pending;
     bool rusage_valid;
+
+    /* Set when this child exits, or when it is handed to a new parent after its
+     * exit: that parent's SIGCHLD action reaps it then (do_notify_parent's
+     * autoreap). Such a child is never handed on; see
+     * lifecycle_hand_off_children.
+     */
+    bool parent_autoreaps;
     int exit_status;
     struct rusage rusage;
 } lifecycle_entry_t;
@@ -811,6 +943,13 @@ static lifecycle_registry_t *lifecycle_registry_empty(void)
     return registry;
 }
 
+/* Returns NULL with errno EBADMSG when the file is damaged, as a writer that
+ * died part-way through its save leaves it, with EPROTO when an elfuse of
+ * another LIFECYCLE_VERSION wrote it (a rebuild while processes of the old
+ * build still run), or with another errno when the load itself failed. Only
+ * EBADMSG means nothing in the file can be saved. No load repairs a damaged
+ * file.
+ */
 static lifecycle_registry_t *lifecycle_load_locked(int fd)
 {
     struct stat st;
@@ -819,16 +958,24 @@ static lifecycle_registry_t *lifecycle_load_locked(int fd)
         return NULL;
     if (st.st_size == 0)
         return lifecycle_registry_empty();
-    if (st.st_size < (off_t) LIFECYCLE_HEADER_SIZE ||
-        lseek(fd, 0, SEEK_SET) != 0 ||
-        read_all(fd, &header, LIFECYCLE_HEADER_SIZE, true) < 0 ||
-        header.magic != LIFECYCLE_MAGIC || header.version != LIFECYCLE_VERSION)
+    if (st.st_size >= (off_t) LIFECYCLE_HEADER_SIZE &&
+        (lseek(fd, 0, SEEK_SET) != 0 ||
+         read_all(fd, &header, LIFECYCLE_HEADER_SIZE, true) < 0))
         return NULL;
 
-    size_t disk_size;
-    if (!lifecycle_registry_size(header.count, &disk_size) ||
-        disk_size > (size_t) LLONG_MAX || st.st_size != (off_t) disk_size)
+    /* A file shorter than the header leaves header.magic 0. */
+    if (header.magic == LIFECYCLE_MAGIC &&
+        header.version != LIFECYCLE_VERSION) {
+        errno = EPROTO;
         return NULL;
+    }
+    size_t disk_size;
+    if (header.magic != LIFECYCLE_MAGIC ||
+        !lifecycle_registry_size(header.count, &disk_size) ||
+        disk_size > (size_t) LLONG_MAX || st.st_size != (off_t) disk_size) {
+        errno = EBADMSG;
+        return NULL;
+    }
 
     uint32_t capacity = header.count > LIFECYCLE_INITIAL_CAPACITY
                             ? header.count
@@ -926,13 +1073,40 @@ static void lifecycle_unlock_close(int fd)
     close(fd);
 }
 
+/* Set by proc_process_exit, under the registry flock, once it has saved this
+ * process's exit record. From then on the adopter owns this process's entries,
+ * and a write from a thread still running here could only undo the handoff: a
+ * publish would bring the reaped pid back as live, a consume would delete a
+ * child the adopter waits for, and a save cut short by the process exit would
+ * leave the registry empty. The store releases and lifecycle_open_for_update
+ * acquires.
+ */
+static _Atomic bool lifecycle_exit_recorded;
+
+/* lifecycle_open_locked for a write on this process's behalf; -1 once its exit
+ * record is saved. lifecycle_publish_child and lifecycle_cancel keep the plain
+ * open: they finish or undo a fork that the exit has already handed to the
+ * adopter. A worker still in one of them when thread_join_workers gives up on
+ * it can still have its save cut short by the process exit.
+ */
+static int lifecycle_open_for_update(char *path, size_t path_size)
+{
+    int fd = lifecycle_open_locked(path, path_size);
+    if (fd >= 0 &&
+        atomic_load_explicit(&lifecycle_exit_recorded, memory_order_acquire)) {
+        lifecycle_unlock_close(fd);
+        return -1;
+    }
+    return fd;
+}
+
 static int lifecycle_reserve_child(int64_t guest_pid,
                                    int64_t ppid,
                                    int64_t pgid)
 {
     int result = -1;
     char path[PATH_MAX];
-    int fd = lifecycle_open_locked(path, sizeof(path));
+    int fd = lifecycle_open_for_update(path, sizeof(path));
     if (fd < 0)
         return -1;
     lifecycle_registry_t *registry = lifecycle_load_locked(fd);
@@ -990,7 +1164,7 @@ static int lifecycle_publish_child(pid_t host_pid,
 static void lifecycle_publish_self(void)
 {
     char path[PATH_MAX];
-    int fd = lifecycle_open_locked(path, sizeof(path));
+    int fd = lifecycle_open_for_update(path, sizeof(path));
     if (fd < 0)
         return;
     lifecycle_registry_t *registry = lifecycle_load_locked(fd);
@@ -1020,7 +1194,7 @@ static void lifecycle_publish_self(void)
 static void lifecycle_update_pgid(int64_t guest_pid, int64_t pgid)
 {
     char path[PATH_MAX];
-    int fd = lifecycle_open_locked(path, sizeof(path));
+    int fd = lifecycle_open_for_update(path, sizeof(path));
     if (fd < 0)
         return;
     lifecycle_registry_t *registry = lifecycle_load_locked(fd);
@@ -1035,19 +1209,22 @@ static void lifecycle_update_pgid(int64_t guest_pid, int64_t pgid)
     lifecycle_unlock_close(fd);
 }
 
-static bool lifecycle_query_exit(int64_t guest_pid,
-                                 int *status,
-                                 pid_t *host_pid,
-                                 int64_t *pgid,
-                                 struct rusage *rusage,
-                                 bool *rusage_valid)
+/* Sets the outputs whenever @guest_pid has an entry, exited or not. */
+static lifecycle_query_t lifecycle_query_exit(int64_t guest_pid,
+                                              int *status,
+                                              pid_t *host_pid,
+                                              int64_t *pgid,
+                                              struct rusage *rusage,
+                                              bool *rusage_valid)
 {
-    bool exited = false;
+    lifecycle_query_t result = LIFECYCLE_NO_EXIT;
     char path[PATH_MAX];
     int fd = lifecycle_open_locked(path, sizeof(path));
     if (fd < 0)
-        return false;
+        return LIFECYCLE_UNREADABLE;
     lifecycle_registry_t *registry = lifecycle_load_locked(fd);
+    if (!registry && errno != EBADMSG && errno != EPROTO)
+        result = LIFECYCLE_UNREADABLE;
     if (registry) {
         lifecycle_entry_t *entry = lifecycle_find_guest(registry, guest_pid);
         if (entry) {
@@ -1061,47 +1238,81 @@ static bool lifecycle_query_exit(int64_t guest_pid,
                 *rusage = entry->rusage;
             if (rusage_valid)
                 *rusage_valid = entry->rusage_valid;
-            exited = entry->exited;
+            if (entry->exited)
+                result = LIFECYCLE_EXITED;
         }
         free(registry);
     }
     lifecycle_unlock_close(fd);
-    return exited;
+    return result;
 }
 
 static int lifecycle_guest_terminal_status(int64_t guest_pid, int host_status)
 {
     int guest_status = host_status;
-    if (lifecycle_query_exit(guest_pid, &guest_status, NULL, NULL, NULL, NULL))
+    if (lifecycle_query_exit(guest_pid, &guest_status, NULL, NULL, NULL,
+                             NULL) == LIFECYCLE_EXITED)
         return guest_status;
     return host_status;
 }
 
-static void lifecycle_consume(int64_t guest_pid)
+/* Returns false when the entry may still be there for a later import to read:
+ * the save failed, or the load did for lack of memory or on a read error. A
+ * damaged file, or one of another LIFECYCLE_VERSION, counts as removed, because
+ * no import can read the child back from it and a retry would fail at every
+ * wait.
+ */
+static bool lifecycle_remove_close(int fd, int64_t guest_pid)
 {
-    char path[PATH_MAX];
-    int fd = lifecycle_open_locked(path, sizeof(path));
-    if (fd < 0)
-        return;
     lifecycle_registry_t *registry = lifecycle_load_locked(fd);
+    bool removed = registry || errno == EBADMSG || errno == EPROTO;
     if (registry) {
         for (uint32_t i = 0; i < registry->count; i++) {
             if (registry->entries[i].guest_pid != guest_pid)
                 continue;
             registry->entries[i] = registry->entries[registry->count - 1];
             registry->count--;
-            (void) lifecycle_save_locked(fd, registry);
+            removed = lifecycle_save_locked(fd, registry) == 0;
             break;
         }
         free(registry);
     }
     lifecycle_unlock_close(fd);
+    return removed;
+}
+
+/* Returns false when the registry could not be opened, loaded or saved, so the
+ * entry is still to be removed. Once the exit record is saved there is nothing
+ * left to do: the adopter owns the entry, or the reparent loop has removed it.
+ */
+static bool lifecycle_consume(int64_t guest_pid)
+{
+    char path[PATH_MAX];
+    int fd = lifecycle_open_for_update(path, sizeof(path));
+    if (fd < 0)
+        return atomic_load_explicit(&lifecycle_exit_recorded,
+                                    memory_order_acquire);
+    return lifecycle_remove_close(fd, guest_pid);
+}
+
+/* lifecycle_consume for a fork that failed after its reservation, even once the
+ * exit record has handed the child to the adopter. Before proc_register_child
+ * the guest cannot see that child, so its entry goes as if the fork never ran.
+ * A failure after it, in clone_create_pidfd or the admission write in
+ * forkipc.c, removes a child that an adopter may already hold and wait for.
+ */
+static void lifecycle_cancel(int64_t guest_pid)
+{
+    char path[PATH_MAX];
+    int fd = lifecycle_open_locked(path, sizeof(path));
+    if (fd >= 0)
+        (void) lifecycle_remove_close(fd, guest_pid);
 }
 
 static void lifecycle_ack_reparent(int64_t guest_pid, int64_t ppid)
 {
     char path[PATH_MAX];
-    int fd = lifecycle_open_locked(path, sizeof(path));
+    int fd = lifecycle_open_for_update(path, sizeof(path));
     if (fd < 0)
         return;
     lifecycle_registry_t *registry = lifecycle_load_locked(fd);
@@ -1193,6 +1404,12 @@ static void proc_register_adopted_local(const lifecycle_entry_t *source)
         return;
     }
 
+    /* A wait here has taken this child and not yet consumed its entry. */
+    if (proc_consume_pending_locked(source->guest_pid)) {
+        pthread_mutex_unlock(&pid_lock);
+        return;
+    }
+
     /* A direct child is visible in the lifecycle registry before its local
      * admission transaction commits. The registry's host PID may already have
      * been published while the local slot is still reserved, so checking only
@@ -1239,6 +1456,8 @@ static void proc_register_adopted_local(const lifecycle_entry_t *source)
 
 static void lifecycle_import_children(void)
 {
+    proc_retry_consumes();
+
     char path[PATH_MAX];
     int fd = lifecycle_open_locked(path, sizeof(path));
     if (fd < 0)
@@ -1685,14 +1904,59 @@ int proc_send_guest_signal(pid_t host_pid, int64_t target_guest_pid, int signum)
     return send_guest_signal(host_pid, target_guest_pid, signum, true);
 }
 
-/* The leading decimal number of environment variable @name, as microseconds; 0
- * unless it is from 1 to 999999. Test-only delays read it.
+/* Hands this process's children in @registry to @adopter_pid, copying each one
+ * handed on into @reparented when that is not NULL, and returns how many it
+ * copied. The caller holds the registry lock; this takes pid_lock.
+ *
+ * A child that exited while this process reaped children at their exit
+ * (parent_autoreaps) is removed instead: Linux reaped it then, so no adopter
+ * may see it, however far this process's own auto-reap had come. Its host
+ * zombie, if any, goes to launchd with this process.
+ *
+ * A wait or auto-reap on a worker thread releases the child's slot under
+ * pid_lock and consumes its entry after the unlock, which the exit record makes
+ * refuse. A child it has taken is removed here instead, adopter or not, or the
+ * adopter would report it a second time and the entry would outlive it. The
+ * entry's exited flag is not tested: only the child's own exit sets it, and a
+ * child the host killed has none. One walk of the table finds those children,
+ * since a slot is consume_pending only between the release and the consume.
  */
-static useconds_t test_delay_us(const char *name)
+static uint32_t lifecycle_hand_off_children(lifecycle_registry_t *registry,
+                                            int64_t self_pid,
+                                            int64_t adopter_pid,
+                                            lifecycle_entry_t *reparented)
 {
-    const char *env = getenv(name);
-    long long n = env ? strtoll(env, NULL, 10) : 0;
-    return (n > 0 && n < 1000000) ? (useconds_t) n : 0;
+    pthread_mutex_lock(&pid_lock);
+    for (size_t i = 0; i < proc_table_capacity; i++) {
+        if (!proc_table[i].consume_pending)
+            continue;
+        lifecycle_entry_t *child =
+            lifecycle_find_guest(registry, proc_table[i].guest_pid);
+        if (child && child->guest_pid != self_pid && child->ppid == self_pid)
+            *child = registry->entries[--registry->count];
+    }
+    pthread_mutex_unlock(&pid_lock);
+
+    for (uint32_t i = 0; i < registry->count;) {
+        lifecycle_entry_t *child = &registry->entries[i];
+        if (child->guest_pid != self_pid && child->ppid == self_pid &&
+            child->exited && child->parent_autoreaps)
+            *child = registry->entries[--registry->count];
+        else
+            i++;
+    }
+
+    uint32_t nreparented = 0;
+    for (uint32_t i = 0; i < registry->count && adopter_pid > 0 && reparented;
+         i++) {
+        lifecycle_entry_t *child = &registry->entries[i];
+        if (child->guest_pid == self_pid || child->ppid != self_pid)
+            continue;
+        child->ppid = adopter_pid;
+        child->reparent_pending = !child->exited;
+        reparented[nreparented++] = *child;
+    }
+    return nreparented;
 }
 
 void proc_process_exit(int wait_status)
@@ -1775,17 +2039,10 @@ void proc_process_exit(int wait_status)
 
     lifecycle_entry_t *reparented =
         calloc(registry->count ? registry->count : 1, sizeof(*reparented));
-    uint32_t nreparented = 0;
-    if (adopter_pid > 0 && reparented) {
-        for (uint32_t i = 0; i < registry->count; i++) {
-            lifecycle_entry_t *child = &registry->entries[i];
-            if (child->guest_pid == self_pid || child->ppid != self_pid)
-                continue;
-            child->ppid = adopter_pid;
-            child->reparent_pending = !child->exited;
-            reparented[nreparented++] = *child;
-        }
-    }
+
+    uint32_t nreparented = lifecycle_hand_off_children(registry, self_pid,
+                                                       adopter_pid, reparented);
+    self = lifecycle_find_guest(registry, self_pid); /* may have moved */
 
     pid_t parent_host_pid = -1;
     int64_t parent_guest_pid = self->ppid;
@@ -1810,15 +2067,32 @@ void proc_process_exit(int wait_status)
     bool parent_read = sigchld_decide(parent_host_pid, parent_guest_pid, false,
                                       &parent_decision);
 
+    /* Record whether each parent reaps the child now, as do_notify_parent
+     * decides at this exit and reparent_leader (kernel/exit.c) for a child that
+     * had already exited, so that parent's own exit, which may come before its
+     * auto-reap has run, drops the child instead of handing it on.
+     */
+    self->parent_autoreaps = parent_read && parent_decision.autoreaps;
+    for (uint32_t i = 0; reparented && i < nreparented; i++) {
+        lifecycle_entry_t *child =
+            reparented[i].exited
+                ? lifecycle_find_guest(registry, reparented[i].guest_pid)
+                : NULL;
+        if (child)
+            child->parent_autoreaps =
+                adopter_read && adopter_decision.autoreaps;
+    }
+
     /* ELFUSE_SIGCHLD_DECIDE_DELAY_US=N holds this exit N microseconds between
      * the flag file reads and the appends, so a test can change the parent's
      * SIGCHLD action in between. tests/test-sigchld-after-wait drives it.
      */
-    useconds_t decide_delay = test_delay_us("ELFUSE_SIGCHLD_DECIDE_DELAY_US");
-    if (decide_delay)
-        usleep(decide_delay);
+    static _Atomic long decide_delay = -1;
+    test_delay("ELFUSE_SIGCHLD_DECIDE_DELAY_US", &decide_delay);
 
-    (void) lifecycle_save_locked(fd, registry);
+    if (lifecycle_save_locked(fd, registry) == 0)
+        atomic_store_explicit(&lifecycle_exit_recorded, true,
+                              memory_order_release);
     free(registry);
 
     /* Append the SIGCHLD records before releasing the lifecycle registry lock:
@@ -2195,11 +2469,11 @@ int64_t sys_ptrace(guest_t *g,
          * canceled-exit handler consumes it once it has established the vCPU is
          * at EL0.
          *
-         * Attention goes up before the kick, the same order
-         * shim_globals_raise_attention uses and for the same reason: a fast
-         * path that has already tested it must not be the one that decides. It
-         * is what stops a tracee interrupted at EL1 from ERETing to EL0 and
-         * computing indefinitely with the stop still owed.
+         * Attention goes up before the kick, the same order attention_raise
+         * uses and for the same reason: a fast path that has already tested it
+         * must not be the one that decides. It is what stops a tracee
+         * interrupted at EL1 from ERETing to EL0 and computing indefinitely
+         * with the stop still owed.
          *
          * Bring-up keeps its own arm of this: a vCPU with no published handle
          * cannot be kicked, and the worker self-kicks at publish. Both run
@@ -2299,42 +2573,6 @@ int write_rusage_to_guest(guest_t *g, uint64_t gva, const struct rusage *ru)
     return guest_write_small(g, gva, &lru, sizeof(lru));
 }
 
-/* Deactivate the wait4 process-table entry for @host_pid, iff one still exists
- * AND still belongs to @expect_guest_pid. Looks the entry up by host_pid rather
- * than taking a slot index: callers release pid_lock across the host wait4
- * call, and proc_table itself can be freed and replaced with the small static
- * initial buffer in that window (proc_find_free_entry shrinks it back once
- * every entry is idle, which a sibling reaper finishing during this call's own
- * unlocked wait4 can trigger). A slot index captured before the unlock is not
- * just possibly stale, as the host_pid re-check already accounted for: it can
- * be out of bounds for the table proc_table now points to. Looking up by
- * host_pid sidesteps that regardless of how proc_table_capacity has moved.
- *
- * host_pid alone is not enough to identify the right entry, though: the host OS
- * can reuse a pid number the moment wait4 reaps it, so a second guest fork
- * admitted on another thread during this same unlocked window can land a brand
- * new, unrelated child in a table slot under the exact pid this call is trying
- * to deactivate. Hence the lookup on the pair, whose guest_pid half is what the
- * caller captured from the SAME entry before releasing the lock; see
- * proc_find_host_guest_entry for why the pair has to be one scan rather than a
- * check bolted onto a host_pid hit.
- */
-static void proc_deactivate_slot_if_matches(pid_t host_pid,
-                                            int64_t expect_guest_pid)
-{
-    int64_t guest_pid = -1;
-    pthread_mutex_lock(&pid_lock);
-    proc_entry_t *entry =
-        proc_find_host_guest_entry(host_pid, expect_guest_pid);
-    if (entry) {
-        guest_pid = entry->guest_pid;
-        entry->active = false;
-    }
-    pthread_mutex_unlock(&pid_lock);
-    if (guest_pid > 0)
-        lifecycle_consume(guest_pid);
-}
-
 static bool proc_refresh_external_child(int64_t guest_pid)
 {
     int status = 0;
@@ -2342,14 +2580,59 @@ static bool proc_refresh_external_child(int64_t guest_pid)
     int64_t pgid = 0;
     struct rusage rusage;
     bool rusage_valid = false;
-    bool exited = lifecycle_query_exit(guest_pid, &status, &host_pid, &pgid,
-                                       &rusage, &rusage_valid);
-    if (!exited)
+
+    /* The import copied these, so they stand when the registry has lost the
+     * child's entry.
+     */
+    pthread_mutex_lock(&pid_lock);
+    proc_entry_t *known = proc_find_guest_entry(guest_pid);
+    if (known && !known->host_waitable) {
+        host_pid = known->host_pid;
+        pgid = known->pgid;
+    }
+    pthread_mutex_unlock(&pid_lock);
+
+    lifecycle_query_t query = lifecycle_query_exit(
+        guest_pid, &status, &host_pid, &pgid, &rusage, &rusage_valid);
+
+    /* Only proc_process_exit sets a child's registry entry exited, so a child
+     * the host killed never does. Once its host process is gone, report it
+     * killed by SIGKILL, whichever signal the host sent: this process is not
+     * its host parent and cannot read its host status. The second query catches
+     * an exit recorded just before the host process went. When that query
+     * cannot read the registry, the next poll asks again.
+     *
+     * The same report stands for a child whose real status is lost: elfuse
+     * crashed in it, its bring-up in fork_child_main failed, or it exited but
+     * proc_process_exit could not open, load or save the registry, which can
+     * leave the file damaged or without the child's entry. Its exit cannot
+     * leave a mark for that last case, since the mark would go into the same
+     * file. The log line says the status is not the child's own.
+     *
+     * When the host has given the PID to another process, kill does not fail
+     * with ESRCH and the child still looks alive, so a wait for it does not
+     * end; the registry keeps no start time to tell the two apart, as the
+     * process-group registry does with start_us.
+     */
+    bool synthesized = false;
+    if (query != LIFECYCLE_EXITED && host_pid > 0 && kill(host_pid, 0) < 0 &&
+        errno == ESRCH) {
+        query = lifecycle_query_exit(guest_pid, &status, &host_pid, &pgid,
+                                     &rusage, &rusage_valid);
+        if (query == LIFECYCLE_NO_EXIT) {
+            status = LINUX_SIGKILL;
+            rusage_valid = false;
+            synthesized = true;
+        }
+    }
+    if (query != LIFECYCLE_EXITED && !synthesized)
         return false;
 
     pthread_mutex_lock(&pid_lock);
     proc_entry_t *entry = proc_find_guest_entry(guest_pid);
+    bool first_report = false;
     if (entry && !entry->host_waitable) {
+        first_report = !entry->exited;
         entry->host_pid = host_pid;
         entry->pgid = pgid;
         entry->exited = true;
@@ -2359,6 +2642,11 @@ static bool proc_refresh_external_child(int64_t guest_pid)
         pthread_cond_broadcast(&pid_cond);
     }
     pthread_mutex_unlock(&pid_lock);
+    if (synthesized && first_report)
+        log_warn(
+            "adopted child %lld left no exit record and its host process %d is "
+            "gone; reporting it killed by SIGKILL",
+            (long long) guest_pid, (int) host_pid);
     proc_pidfd_notify_exit(guest_pid);
     return true;
 }
@@ -2368,6 +2656,104 @@ static void proc_account_entry_locked(proc_entry_t *entry)
     if (entry->rusage_valid && !entry->rusage_accounted) {
         proc_children_cpu_add(&entry->rusage);
         entry->rusage_accounted = true;
+    }
+}
+
+/* wait4 with WNOHANG, retried on EINTR. */
+static pid_t host_wait4_nohang(pid_t host_pid, struct rusage *ru)
+{
+    int status;
+    pid_t ret;
+    do {
+        ret = wait4(host_pid, &status, WNOHANG, ru);
+    } while (ret < 0 && errno == EINTR);
+    return ret;
+}
+
+/* Releases @entry's slot once a host wait has reaped its process or found it
+ * gone (ECHILD). The deferred reap claim goes too: the host can give that pid
+ * to a new fork child, whose status proc_deferred_reap_poll would then take.
+ * Caller holds pid_lock.
+ */
+static int64_t proc_release_reaped_locked(proc_entry_t *entry)
+{
+    entry->host_reap_pending = false;
+    return proc_release_slot_locked(entry);
+}
+
+/* Reaps an exited child's host process, waiting for it when @block as
+ * autoreap_children does, and consumes the child's registry entry.
+ *
+ * The host reap and the slot release share one pid_lock hold, so the reparent
+ * loop in proc_process_exit finds the child either not yet reaped or with
+ * consume_pending set, never reaped with its slot still active, which it would
+ * hand to the adopter.
+ *
+ * Returns @host_pid, 0 when the host process still runs and !@block or a stop
+ * (thread_stop_requested) ends the wait, or when its host wait4 fails with
+ * neither EINTR nor ECHILD, or -1 when another thread has reaped it (ECHILD),
+ * or has released its entry and no host wait runs.
+ */
+static pid_t autoreap_host_child(pid_t host_pid,
+                                 int64_t guest_pid,
+                                 struct rusage *ru,
+                                 bool block)
+{
+    for (;;) {
+        /* host_pid was read with pid_lock dropped. Only an entry that still
+         * pairs it with guest_pid, found in this hold, shows no other wait has
+         * taken it and the host has not given the pid to a new child.
+         */
+        pthread_mutex_lock(&pid_lock);
+        proc_entry_t *entry = proc_find_host_guest_entry(host_pid, guest_pid);
+        if (!entry) {
+            pthread_mutex_unlock(&pid_lock);
+            return -1;
+        }
+
+        /* An exited slot without host_reap_pending has had its host process
+         * reaped, or proc_deferred_reap_poll has claimed it and calls wait4
+         * with pid_lock dropped. Either way a second wait4 here could reap
+         * whatever process the host gives that pid next, so the slot goes
+         * without one. Otherwise this takes the same claim for the wait4, and
+         * gives it back while the process still runs.
+         */
+        if (entry->exited && !entry->host_reap_pending) {
+            proc_release_reaped_locked(entry);
+            pthread_mutex_unlock(&pid_lock);
+            proc_consume_released(guest_pid);
+            return -1;
+        }
+        bool claimed = entry->host_reap_pending;
+        entry->host_reap_pending = false;
+        pid_t ret = host_wait4_nohang(host_pid, ru);
+        bool failed = ret < 0 && errno != ECHILD;
+        bool reaped = ret != 0 && !failed;
+        if (reaped)
+            proc_release_reaped_locked(entry);
+        else
+            entry->host_reap_pending = claimed;
+
+        /* The wait for a running host process stays in this pid_lock hold and
+         * goes back to the paired lookup: a host wait with the lock dropped
+         * could find the pid reaped by another wait and given to a new child,
+         * and block on that child with autoreap_lock held. Nothing signals
+         * pid_cond when a host process ends, so the timeout is the poll
+         * interval; 10 ms keeps a child through its reparent handshake (up to
+         * 50 ms) from adding much to the rt_sigaction or signal drain that
+         * waits.
+         */
+        bool again = ret == 0 && block && !thread_stop_requested();
+        if (again) {
+            struct timespec ts;
+            timespec_deadline_in_ms(&ts, 10);
+            pthread_cond_timedwait(&pid_cond, &pid_lock, &ts);
+        }
+        pthread_mutex_unlock(&pid_lock);
+        if (reaped)
+            proc_consume_released(guest_pid);
+        if (!again)
+            return reaped ? ret : 0;
     }
 }
 
@@ -2411,35 +2797,34 @@ static void autoreap_children(bool block)
         bool host_waitable = proc_table[i].host_waitable;
         pthread_mutex_unlock(&pid_lock);
 
-        if (!lifecycle_query_exit(guest_pid, NULL, NULL, NULL, NULL, NULL))
-            continue;
-
+        /* An adopted child the host killed leaves no exit record, so its entry
+         * is asked the way a wait asks it: proc_refresh_external_child also
+         * takes a gone host process as an exit, and notifies its pidfds.
+         */
         if (!host_waitable) {
+            if (!proc_refresh_external_child(guest_pid))
+                continue;
             pthread_mutex_lock(&pid_lock);
             proc_entry_t *entry = proc_find_guest_entry(guest_pid);
             if (entry && !entry->host_waitable)
-                entry->active = false;
+                proc_release_slot_locked(entry);
             pthread_mutex_unlock(&pid_lock);
-            lifecycle_consume(guest_pid);
-            proc_pidfd_notify_exit(guest_pid);
+            proc_consume_released(guest_pid);
             continue;
         }
 
-        int status = 0;
+        if (lifecycle_query_exit(guest_pid, NULL, NULL, NULL, NULL, NULL) !=
+            LIFECYCLE_EXITED)
+            continue;
+
+        /* On ECHILD a concurrent consuming wait won the host reap. The
+         * disposition still makes this child non-waitable to subsequent guest
+         * waits, so its slot is released all the same.
+         */
         struct rusage ru;
-        pid_t ret;
-        do {
-            ret = wait4(host_pid, &status, block ? 0 : WNOHANG, &ru);
-        } while (ret < 0 && errno == EINTR);
-        if (ret == host_pid) {
+        if (autoreap_host_child(host_pid, guest_pid, &ru, block) == host_pid) {
             proc_children_cpu_add(&ru);
             proc_pidfd_notify_exit(guest_pid);
-            proc_deactivate_slot_if_matches(host_pid, guest_pid);
-        } else if (ret < 0 && errno == ECHILD) {
-            /* A concurrent consuming wait won the host reap. The disposition
-             * still makes this child non-waitable to subsequent guest waits.
-             */
-            proc_deactivate_slot_if_matches(host_pid, guest_pid);
         }
     }
 
@@ -2480,11 +2865,10 @@ static int64_t proc_wait_autoreap_children(int pid, int options)
                 continue;
             found = true;
             if (proc_table[i].exited) {
-                int64_t guest_pid = proc_table[i].guest_pid;
                 proc_account_entry_locked(&proc_table[i]);
-                proc_table[i].active = false;
+                int64_t guest_pid = proc_release_slot_locked(&proc_table[i]);
                 pthread_mutex_unlock(&pid_lock);
-                lifecycle_consume(guest_pid);
+                proc_consume_released(guest_pid);
                 pthread_mutex_lock(&pid_lock);
                 continue;
             }
@@ -2497,9 +2881,9 @@ static int64_t proc_wait_autoreap_children(int pid, int options)
                 proc_entry_t *entry = proc_find_guest_entry(guest_pid);
                 if (exited && entry && entry->exited) {
                     proc_account_entry_locked(entry);
-                    entry->active = false;
+                    proc_release_slot_locked(entry);
                     pthread_mutex_unlock(&pid_lock);
-                    lifecycle_consume(guest_pid);
+                    proc_consume_released(guest_pid);
                     pthread_mutex_lock(&pid_lock);
                 } else if (entry) {
                     still_active = true;
@@ -2507,53 +2891,27 @@ static int64_t proc_wait_autoreap_children(int pid, int options)
                 continue;
             }
 
-            pid_t host_pid = proc_table[i].host_pid;
-            int64_t guest_pid = proc_table[i].guest_pid;
-            pthread_mutex_unlock(&pid_lock);
-            int status = 0;
+            /* Reap and release in one pid_lock hold, as autoreap_host_child
+             * does. ECHILD means the host process is gone while the slot is
+             * still active and not exited: clone_wait_vfork_child reaps it
+             * without pid_lock and marks the slot exited after, and a waitid
+             * with WNOWAIT marks it after translating the status. A child whose
+             * exit the table already had took the exited branch above. The
+             * registry entry has to go in both cases, or this process's exit
+             * hands a reaped child to the adopter.
+             */
             struct rusage ru;
-            pid_t ret = wait4(host_pid, &status, WNOHANG, &ru);
-            pthread_mutex_lock(&pid_lock);
-            if (ret == host_pid) {
-                proc_children_cpu_add(&ru);
-
-                /* Paired lookup: the host OS can reuse host_pid the moment
-                 * wait4 reaps it, so a second guest fork admitted on another
-                 * thread during this unlocked window could otherwise match an
-                 * unrelated child that landed under this same host_pid.
-                 */
-                proc_entry_t *entry =
-                    proc_find_host_guest_entry(host_pid, guest_pid);
-                if (entry)
-                    entry->active = false;
-                pthread_mutex_unlock(&pid_lock);
-                lifecycle_consume(guest_pid);
-                pthread_mutex_lock(&pid_lock);
-            } else if (ret == 0) {
+            pid_t ret = host_wait4_nohang(proc_table[i].host_pid, &ru);
+            if (ret == 0 || (ret < 0 && errno != ECHILD)) {
                 still_active = true;
-            } else {
-                /* ret < 0, in practice ECHILD: the host child is gone. It can
-                 * be gone because proc_deferred_reap_poll() took it from the
-                 * watchdog tick, which reaches a single-threaded guest parked
-                 * here and not only one racing a second guest thread. When the
-                 * registry already carried the exit, the entry holds the status
-                 * and the rusage, so finish it the way the ret == host_pid
-                 * branch does: deactivating alone drops the child's time from
-                 * RUSAGE_CHILDREN and leaves the lifecycle row to be imported
-                 * again.
-                 */
-                proc_entry_t *entry =
-                    proc_find_host_guest_entry(host_pid, guest_pid);
-                if (entry && entry->exited) {
-                    proc_account_entry_locked(entry);
-                    entry->active = false;
-                    pthread_mutex_unlock(&pid_lock);
-                    lifecycle_consume(guest_pid);
-                    pthread_mutex_lock(&pid_lock);
-                } else if (entry) {
-                    entry->active = false;
-                }
+                continue;
             }
+            int64_t guest_pid = proc_release_reaped_locked(&proc_table[i]);
+            pthread_mutex_unlock(&pid_lock);
+            if (ret > 0)
+                proc_children_cpu_add(&ru);
+            proc_consume_released(guest_pid);
+            pthread_mutex_lock(&pid_lock);
         }
         pthread_mutex_unlock(&pid_lock);
 
@@ -2643,17 +3001,44 @@ static void proc_deferred_reap_poll(void)
     pthread_mutex_unlock(&pid_lock);
 }
 
-/* Publish a wait4 report to the guest and release the slot.
+/* Polls @entry's host process with WNOHANG and, when the status is terminal,
+ * releases the slot in the same pid_lock hold, as autoreap_host_child does, so
+ * the reparent loop in proc_process_exit never finds a reaped child with its
+ * slot still active. A stop or continue report keeps the slot. Caller holds
+ * pid_lock.
+ *
+ * Returns the pid wait4 reported, 0 for a child still running, or -errno of the
+ * failed wait4, taken before anything else can change errno; sets *@released.
+ */
+static pid_t proc_host_wait_locked(proc_entry_t *entry,
+                                   int mac_options,
+                                   int *status,
+                                   struct rusage *ru,
+                                   bool *released)
+{
+    pid_t ret;
+    do {
+        ret = wait4(entry->host_pid, status, mac_options | WNOHANG, ru);
+    } while (ret < 0 && errno == EINTR);
+    if (ret < 0)
+        ret = -errno;
+    *released = ret > 0 && (WIFEXITED(*status) || WIFSIGNALED(*status));
+    if (*released)
+        proc_release_reaped_locked(entry);
+    return ret;
+}
+
+/* Publish a wait4 report to the guest, then consume the registry entry of a
+ * child whose slot proc_host_wait_locked @released.
  *
  * Returns the guest pid, or -LINUX_EFAULT when the guest buffers cannot be
- * written. The slot is deactivated on every path, since another thread may have
- * reaped it in the meantime.
+ * written.
  */
 static int64_t proc_publish_wait_report(guest_t *g,
-                                        pid_t host_pid,
                                         int64_t gpid,
                                         int status,
                                         const struct rusage *ru,
+                                        bool released,
                                         uint64_t status_gva,
                                         uint64_t rusage_gva)
 {
@@ -2671,7 +3056,7 @@ static int64_t proc_publish_wait_report(guest_t *g,
 
     /* Short-circuit order matters: a failed status write skips the rusage
      * write, as the two separate exits it replaces did. Child already reaped
-     * either way, so the slot is released before reporting EFAULT, which is
+     * either way, so its entry is consumed before reporting EFAULT, which is
      * what Linux returns here.
      */
     int32_t linux_status = status;
@@ -2680,13 +3065,14 @@ static int64_t proc_publish_wait_report(guest_t *g,
                                          sizeof(linux_status)) < 0) ||
         (rusage_gva && write_rusage_to_guest(g, rusage_gva, ru) < 0))
         rc = -LINUX_EFAULT;
-    proc_deactivate_slot_if_matches(host_pid, gpid);
+    if (released)
+        proc_consume_released(gpid);
     return rc;
 }
 
 /* Reap an entry already marked exited: account it, free the slot, and publish
  * status and rusage to the guest. The caller holds pid_lock; this releases it
- * before touching guest memory and never reacquires it, so every caller returns
+ * before touching guest memory and returns without it, so every caller returns
  * straight after.
  *
  * Returns the guest pid, or a negative Linux errno when the guest buffers
@@ -2702,9 +3088,15 @@ static int64_t proc_reap_exited_and_unlock(guest_t *g,
     struct rusage ru = entry->rusage;
     bool ru_valid = entry->rusage_valid;
     proc_account_entry_locked(entry);
-    entry->active = false;
+    proc_release_slot_locked(entry);
     pthread_mutex_unlock(&pid_lock);
-    lifecycle_consume(gpid);
+
+    /* ELFUSE_WAIT_CONSUME_DELAY_US=N, a test-only knob, holds the wait N
+     * microseconds between the slot release and the consume.
+     */
+    static _Atomic long consume_delay = -1;
+    test_delay("ELFUSE_WAIT_CONSUME_DELAY_US", &consume_delay);
+    proc_consume_released(gpid);
     if (status_gva && guest_write_small(g, status_gva, &linux_status,
                                         sizeof(linux_status)) < 0)
         return -LINUX_EFAULT;
@@ -2797,20 +3189,18 @@ static int64_t wait4_once(guest_t *g,
                     continue;
                 }
 
-                pid_t host_pid = proc_table[i].host_pid;
                 int64_t gpid = proc_table[i].guest_pid;
-                pthread_mutex_unlock(&pid_lock);
-
                 int status;
                 struct rusage ru;
-                pid_t ret =
-                    wait4(host_pid, &status, mac_options | WNOHANG, &ru);
+                bool released;
+                pid_t ret = proc_host_wait_locked(&proc_table[i], mac_options,
+                                                  &status, &ru, &released);
                 if (ret > 0) {
+                    pthread_mutex_unlock(&pid_lock);
                     return proc_publish_wait_report(
-                        g, host_pid, gpid, status, &ru, status_gva, rusage_gva);
+                        g, gpid, status, &ru, released, status_gva, rusage_gva);
                 }
                 /* ret == 0 (not exited) or ret < 0 (error): try next */
-                pthread_mutex_lock(&pid_lock);
             }
 
             if (!found_any_child) {
@@ -2882,70 +3272,72 @@ static int64_t wait4_once(guest_t *g,
 
             pid_t host_pid = proc_table[i].host_pid;
             int64_t gpid = proc_table[i].guest_pid;
-            pthread_mutex_unlock(&pid_lock);
-
             int status;
             struct rusage ru;
-            pid_t ret;
-            if (mac_options & WNOHANG) {
-                ret = wait4(host_pid, &status, mac_options, &ru);
-            } else {
-                /* A bare blocking wait4 has no re-check point: a worker parked
-                 * here past exit_group is invisible to thread_join_workers'
-                 * poll cap and touches guest memory (status/rusage writes
-                 * below) on an eventual delayed return, well after
-                 * guest_destroy may have unmapped it. Poll with WNOHANG under a
-                 * bounded retry instead, mirroring the pid==-1 loop above;
-                 * proc_mark_child_exited broadcasts pid_cond on every host
-                 * child exit.
+            bool released;
+            pid_t ret = proc_host_wait_locked(&proc_table[i], mac_options,
+                                              &status, &ru, &released);
+
+            /* A bare blocking wait4 has no re-check point: a worker parked here
+             * past exit_group is invisible to thread_join_workers' poll cap and
+             * touches guest memory (status/rusage writes below) on an eventual
+             * delayed return, well after guest_destroy may have unmapped it.
+             * Poll with WNOHANG under a bounded retry instead, mirroring the
+             * pid==-1 loop above; proc_mark_child_exited broadcasts pid_cond on
+             * every host child exit.
+             */
+            while (ret == 0 && !(mac_options & WNOHANG)) {
+                pthread_mutex_unlock(&pid_lock);
+                if (thread_stop_requested())
+                    return -LINUX_EINTR;
+                struct timespec ts;
+                timespec_deadline_in_ms(&ts, 100);
+
+                /* Import before the sleep as well as after it. A broadcast
+                 * landing between the poll above and the lock below finds
+                 * nobody parked and evaporates: pid_cond keeps no count. The
+                 * doorbell sets entry->exited under pid_lock before it
+                 * broadcasts, so re-reading the table inside the same critical
+                 * section the sleep releases is what closes that window. The
+                 * import itself stays outside the lock: it touches the registry
+                 * file, whose flock can block.
                  */
-                for (;;) {
-                    ret = wait4(host_pid, &status, mac_options | WNOHANG, &ru);
-                    if (ret != 0)
-                        break;
-                    if (thread_stop_requested())
-                        return -LINUX_EINTR;
-                    struct timespec ts;
-                    timespec_deadline_in_ms(&ts, 100);
-
-                    /* Import before the sleep as well as after it. The poll
-                     * above runs unlocked, so a broadcast landing between it
-                     * and the lock below finds nobody parked and evaporates:
-                     * pid_cond keeps no count. The doorbell sets entry->exited
-                     * under pid_lock before it broadcasts, so re-reading the
-                     * table inside the same critical section the sleep releases
-                     * is what closes that window. The import itself stays
-                     * outside the lock, like the poll: it touches the registry
-                     * file, and pid_lock holds only bounded table walks.
-                     */
-                    lifecycle_import_children();
-                    pthread_mutex_lock(&pid_lock);
-                    if (proc_guest_child_exited_locked(gpid)) {
-                        pthread_mutex_unlock(&pid_lock);
-                        return wait4_once(g, pid, status_gva, options,
-                                          rusage_gva);
-                    }
-                    pthread_cond_timedwait(&pid_cond, &pid_lock, &ts);
+                lifecycle_import_children();
+                pthread_mutex_lock(&pid_lock);
+                if (proc_guest_child_exited_locked(gpid)) {
                     pthread_mutex_unlock(&pid_lock);
-
-                    /* The SIGUSR2 reports the guest exit about a millisecond
-                     * before the child's host process becomes reapable, so the
-                     * poll above still says "running" when the wakeup arrives.
-                     * The registry carries the exit by then, so importing it
-                     * copies the status across and flags the host reap for
-                     * proc_deferred_reap_poll(), after which the table lookup
-                     * at the top of wait4_once answers without waiting for the
-                     * host process at all. Without this the wakeup is wasted
-                     * and the wait costs the full 100 ms timeout.
-                     */
-                    lifecycle_import_children();
-                    if (proc_guest_child_exited(gpid))
-                        return wait4_once(g, pid, status_gva, options,
-                                          rusage_gva);
+                    return wait4_once(g, pid, status_gva, options, rusage_gva);
                 }
+                pthread_cond_timedwait(&pid_cond, &pid_lock, &ts);
+                pthread_mutex_unlock(&pid_lock);
+
+                /* The SIGUSR2 reports the guest exit about a millisecond before
+                 * the child's host process becomes reapable, so the poll above
+                 * still says "running" when the wakeup arrives. The registry
+                 * carries the exit by then, so importing it copies the status
+                 * across and flags the host reap for proc_deferred_reap_poll(),
+                 * after which the table lookup at the top of wait4_once answers
+                 * without waiting for the host process at all. Without this the
+                 * wakeup is wasted and the wait costs the full 100 ms timeout.
+                 */
+                lifecycle_import_children();
+
+                /* The slot can be gone or reused by now: the table lookup at
+                 * the top of wait4_once answers then.
+                 */
+                pthread_mutex_lock(&pid_lock);
+                proc_entry_t *entry =
+                    proc_find_host_guest_entry(host_pid, gpid);
+                if (!entry || entry->exited) {
+                    pthread_mutex_unlock(&pid_lock);
+                    return wait4_once(g, pid, status_gva, options, rusage_gva);
+                }
+                ret = proc_host_wait_locked(entry, mac_options, &status, &ru,
+                                            &released);
             }
+            pthread_mutex_unlock(&pid_lock);
             if (ret > 0) {
-                return proc_publish_wait_report(g, host_pid, gpid, status, &ru,
+                return proc_publish_wait_report(g, gpid, status, &ru, released,
                                                 status_gva, rusage_gva);
             } else if (ret == 0) {
                 return 0; /* WNOHANG */
@@ -2959,7 +3351,7 @@ static int64_t wait4_once(guest_t *g,
              * the reap is flagged, so ask the table before reporting the host
              * errno; the re-entry answers from the lookup at the top.
              */
-            int wait_errno = errno;
+            int wait_errno = (int) -ret;
             if (wait_errno == ECHILD) {
                 lifecycle_import_children();
                 if (proc_guest_child_exited(gpid))
@@ -3086,6 +3478,7 @@ static int64_t waitid_once(guest_t *g,
             pid_t ret;
             int64_t entry_gpid = proc_table[i].guest_pid;
             int32_t gpid32 = (int32_t) entry_gpid;
+            int64_t consumed_gpid = -1;
 
             if (proc_table[i].exited) {
                 /* Already reaped (from CLONE_VFORK wait) */
@@ -3104,49 +3497,76 @@ static int64_t waitid_once(guest_t *g,
                 }
                 continue;
             } else {
-                pid_t host_pid = proc_table[i].host_pid;
-                pthread_mutex_unlock(&pid_lock);
+                /* Host wait4 necessarily consumes the host zombie, so it runs
+                 * under pid_lock with the slot update, as in
+                 * proc_host_wait_locked: the status and rusage go into the
+                 * table, so Linux WNOWAIT stays repeatable and a later
+                 * consuming wait can account and remove the child exactly once,
+                 * and a consuming wait releases the slot in the same hold, so
+                 * the reparent loop in proc_process_exit never finds a reaped
+                 * child with its slot still active. P_ALL must scan every
+                 * child, so a child still running (ret == 0), or one another
+                 * thread reaped first (ret < 0), is skipped.
+                 */
+                proc_entry_t *entry = &proc_table[i];
                 struct rusage ru;
-                ret = wait4(host_pid, &status, WNOHANG, &ru);
-                if (ret == 0) {
-                    /* This child hasn't exited yet; continue checking others
-                     * (P_ALL must scan all children).
-                     */
-                    pthread_mutex_lock(&pid_lock);
+                do {
+                    ret = wait4(entry->host_pid, &status, WNOHANG, &ru);
+                } while (ret < 0 && errno == EINTR);
+                if (ret <= 0)
                     continue;
+                bool keep = options & LINUX_WNOWAIT;
+                if (!keep) {
+                    entry->exited = true;
+                    entry->exit_status = status;
+                    entry->rusage = ru;
+                    entry->rusage_valid = true;
+                    proc_account_entry_locked(entry);
+                    consumed_gpid = proc_release_reaped_locked(entry);
                 }
-                if (ret < 0) {
-                    pthread_mutex_lock(&pid_lock);
-                    continue; /* Child may have been reaped concurrently */
-                }
+                pthread_mutex_unlock(&pid_lock);
                 status = lifecycle_guest_terminal_status(entry_gpid, status);
                 pthread_mutex_lock(&pid_lock);
 
-                /* Host wait4 necessarily consumes the host zombie. Preserve the
-                 * status/rusage in the guest process table so Linux WNOWAIT
-                 * remains repeatable and a later consuming wait can account and
-                 * remove it exactly once.
-                 *
-                 * Looked up by host_pid rather than indexed by the stale i:
-                 * pid_lock was released across the wait4 above, during which
-                 * proc_table can be freed and reassigned to the small initial
-                 * static buffer if every entry went idle in the meantime,
-                 * making a raw index captured before the unlock potentially out
-                 * of bounds for the table it now points to (see
-                 * proc_deactivate_slot_if_matches for the same hazard, found
-                 * and fixed there first). The entry_gpid half of the lookup
-                 * guards that function's other hazard: the host OS can reuse
-                 * host_pid the moment wait4 reaps it, so a second guest fork
-                 * admitted on another thread during this unlocked window can
-                 * land an unrelated child under this exact host_pid.
+                /* A kept slot is marked exited only now, with the translated
+                 * status: marked before the unlock, it would let another
+                 * thread's wait take the host status (a SIGSEGV as exit 139).
+                 * Looked up again, by the (host_pid, guest_pid) pair: the table
+                 * can have shrunk while pid_lock was dropped, and the host can
+                 * have given the pid to a new fork child (see
+                 * proc_find_host_guest_entry).
                  */
-                proc_entry_t *reaped =
-                    proc_find_host_guest_entry(host_pid, entry_gpid);
-                if (reaped) {
-                    reaped->exited = true;
-                    reaped->exit_status = status;
-                    reaped->rusage = ru;
-                    reaped->rusage_valid = true;
+                proc_entry_t *kept =
+                    keep ? proc_find_host_guest_entry(ret, entry_gpid) : NULL;
+                if (kept) {
+                    /* The wait4 above took the zombie, so nothing is left for
+                     * proc_deferred_reap_poll, which an import in the unlocked
+                     * window may have asked for.
+                     */
+                    kept->host_reap_pending = false;
+                    kept->exited = true;
+                    kept->exit_status = status;
+                    kept->rusage = ru;
+                    kept->rusage_valid = true;
+                    pthread_cond_broadcast(&pid_cond);
+                }
+            }
+
+            /* Keep the table entry when WNOWAIT is set. Looked up by host_pid
+             * (ret) rather than indexed by i, because the host-wait arm drops
+             * pid_lock for the registry query and a stale index can be out of
+             * bounds for a proc_table shrunk in the interim. That arm has
+             * already released a consumed slot, so only the "already reaped"
+             * arm, with ret set to that entry's host_pid, releases one here,
+             * before the siginfo write, so a write that fails still leaves the
+             * child reaped, as on Linux.
+             */
+            if (!(options & LINUX_WNOWAIT) && consumed_gpid < 0) {
+                proc_entry_t *consumed =
+                    proc_find_host_guest_entry(ret, entry_gpid);
+                if (consumed) {
+                    proc_account_entry_locked(consumed);
+                    consumed_gpid = proc_release_slot_locked(consumed);
                 }
             }
 
@@ -3177,37 +3597,20 @@ static int64_t waitid_once(guest_t *g,
                 memcpy(si + SIGINFO_OFF_UID, &uid, 4);
                 memcpy(si + SIGINFO_OFF_STATUS, &si_status, 4);
 
+                /* A released slot is consumed all the same: the child is
+                 * reaped, and Linux too fails with EFAULT only after the reap.
+                 */
                 if (guest_write_small(g, infop_gva, si, SIGINFO_SIZE) < 0) {
                     pthread_mutex_unlock(&pid_lock);
+                    if (consumed_gpid > 0)
+                        proc_consume_released(consumed_gpid);
                     return -LINUX_EFAULT;
-                }
-            }
-
-            /* Keep the table entry when WNOWAIT is set. Looked up by host_pid
-             * (ret) rather than indexed by i for the same reason as the
-             * reap-preservation block above: this path is reachable after the
-             * else-arm's unlock/relock around wait4, where a stale index can be
-             * out of bounds for a proc_table shrunk in the interim. The
-             * "already reaped" arm above also reaches here with ret set to that
-             * entry's host_pid, so the lookup is correct for both arms that
-             * fall through to this point. The entry_gpid half of the lookup
-             * guards the same host_pid-reuse hazard as the reap-preservation
-             * block above.
-             */
-            int64_t consumed_gpid = -1;
-            if (!(options & LINUX_WNOWAIT)) {
-                proc_entry_t *consumed =
-                    proc_find_host_guest_entry(ret, entry_gpid);
-                if (consumed) {
-                    consumed_gpid = consumed->guest_pid;
-                    proc_account_entry_locked(consumed);
-                    consumed->active = false;
                 }
             }
 
             pthread_mutex_unlock(&pid_lock);
             if (consumed_gpid > 0)
-                lifecycle_consume(consumed_gpid);
+                proc_consume_released(consumed_gpid);
             return 0; /* waitid returns 0 on success */
         }
 
@@ -3370,9 +3773,10 @@ static void drain_external_guest_signal(void);
  * record. tests/test-sigchld-after-wait drives it. N is the value's leading
  * decimal number; no effect unless it is from 1 to 999999.
  */
-static useconds_t signal_drain_delay(void)
+static void signal_drain_delay(void)
 {
-    return test_delay_us("ELFUSE_SIGNAL_DRAIN_DELAY_US");
+    static _Atomic long cached = -1;
+    test_delay("ELFUSE_SIGNAL_DRAIN_DELAY_US", &cached);
 }
 
 /* Dedicated sigwait consumer. SIGUSR2/SIGALRM are blocked on every other thread
@@ -3384,7 +3788,6 @@ static void *preempt_thread_main(void *arg)
 {
     (void) arg;
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
-    useconds_t drain_delay = signal_drain_delay();
 
     sigset_t wait_set;
     sigemptyset(&wait_set);
@@ -3396,8 +3799,7 @@ static void *preempt_thread_main(void *arg)
         if (sigwait(&wait_set, &sig) != 0)
             continue;
         if (sig == SIGUSR2) {
-            if (drain_delay)
-                usleep(drain_delay);
+            signal_drain_delay();
             atomic_store_explicit(&g_external_guest_signal, 1,
                                   memory_order_release);
             drain_external_guest_signal();
@@ -3414,9 +3816,10 @@ static void *preempt_thread_main(void *arg)
              * pthread_cond_timedwait, so taking the lock here means the
              * broadcast cannot land in the window between the two and be lost.
              * pid_lock is a leaf (see the lock-order block in
-             * syscall/internal.h) and every critical section under it is a
-             * bounded table walk, so this cannot invert an order or park the
-             * sigwait thread on someone else's blocking call.
+             * syscall/internal.h) and nothing blocks under it: the holders walk
+             * the table, and the auto-reap calls wait4 with WNOHANG. So this
+             * cannot invert an order or park the sigwait thread on someone
+             * else's blocking call.
              */
             pthread_mutex_lock(&pid_lock);
             pthread_cond_broadcast(&pid_cond);

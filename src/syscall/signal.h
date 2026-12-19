@@ -436,9 +436,12 @@ bool signal_attention_needed(void);
  * catches lifecycle bugs (multiple concurrent VMs in one process would violate
  * this invariant).
  *
- * Passing NULL clears the registration (used by signal_init for a defensive
- * reset; the attention setters become no-ops in that state, matching the
- * pre-registration behavior).
+ * Passing NULL clears the registration, so the attention setters leave the shim
+ * page alone, and returns once every writer that read the old pointer has
+ * finished writing it; launch_destroy_guest calls it before the unmap. That
+ * wait is a lock every writer holds while it writes, so a writer takes no lock
+ * between attention_writer_enter and attention_writer_leave, and the caller may
+ * hold any lock (see the lock order in syscall/internal.h).
  */
 void signal_set_shim_globals_guest(guest_t *g);
 

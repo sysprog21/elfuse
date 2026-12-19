@@ -55,7 +55,11 @@ ELFUSE_HOST_NOFILE_MIN ?= $(shell bash "$(CURDIR)/tests/test-config.sh" --host-n
         test-exec-punch test-slab-punch-fault \
         test-fuse-open-lock \
         test-sigchld-late-drain \
+        test-sigchld-autoreap-exit \
+        test-sigchld-wait-taken \
         test-sigchld-exit-race test-sigchld-exit-fallback \
+        test-sigchld-hostkill-ign test-teardown-signal \
+        test-teardown-sigio test-teardown-sigio-inflight \
         test-dir-union-alias test-dir-primary-read-error \
         test-getdents64-small-buf \
         test-sysroot-symlink-target \
@@ -315,9 +319,15 @@ $(call run-lane,test-fork-live-fd-ack,a grandchild on the live slab file misses 
 $(call run-lane,test-exec-punch,execve in a fork child punches its inherited slab)
 $(call run-lane,test-slab-punch-fault,a failed slab punch falls back to memset)
 $(call run-lane,test-fuse-open-lock,a FUSE open returns its slot and keeps the lock order)
-$(call run-lane,test-sigchld-late-drain,SIGCHLD decided at exit or kill survives a late drain)
+$(call run-lane,test-sigchld-late-drain,a late drain keeps SIGCHLD decisions and does not revive a reaped child)
+$(call run-lane,test-sigchld-autoreap-exit,an exiting parent that ignores SIGCHLD hands on no child it reaps)
+$(call run-lane,test-sigchld-wait-taken,an exit does not hand on a child that a thread's wait has taken)
 $(call run-lane,test-sigchld-exit-race,SIG_IGN or SIG_DFL during an exit drops its SIGCHLD)
 $(call run-lane,test-sigchld-exit-fallback,an exit without the registry decides its SIGCHLD)
+$(call run-lane,test-sigchld-hostkill-ign,an adopted child killed from the host under SIG_IGN is reaped)
+$(call run-lane,test-teardown-signal,a SIGKILL after the first process exits changes nothing)
+$(call run-lane,test-teardown-sigio,a SIGIO after the first process exits changes nothing)
+$(call run-lane,test-teardown-sigio-inflight,a teardown waits for a signal raise in flight)
 $(call run-lane,test-dir-union-alias,a dup shares one listing position and one union)
 $(call run-lane,test-dir-primary-read-error,a failed synthetic read is reported not ended)
 $(call run-lane,test-getdents64-small-buf,a getdents64 buffer too small for one entry)
@@ -2281,15 +2291,33 @@ test-fuse-open-lock: $(ELFUSE_BIN) $(TEST_DIR)/test-fuse-open-lock
 	$(ELFUSE_BIN) $(TEST_DIR)/test-fuse-open-lock slots
 	ELFUSE_FUSE_OPEN_LOCK_DELAY_US=200000 \
 		$(ELFUSE_BIN) $(TEST_DIR)/test-fuse-open-lock order
-## A SIGCHLD decided at the child's exit or at a kill survives a late drain
+## A SIGCHLD decided at the child's exit or at a kill survives a late drain, and
+## a reaped child stays reaped
 # ELFUSE_SIGNAL_DRAIN_DELAY_US keeps the record undrained until the test, 100
 # ms after the exit or the kill, installs its handler, or SIG_IGN or SIG_DFL,
-# or until its wait returns. Without the delay, a build that lacks the part a
-# case covers passes that case, except a build that never drops a pending
-# SIGCHLD.
+# or until its wait returns; in the reaped case it keeps the reparent record
+# undrained until the child exits, and in the ignored and orphan cases the
+# record of the child's SIGCHLD for a grandchild. Without the delay, a build
+# that lacks the part a case covers passes that case, except a build that
+# never drops a pending SIGCHLD.
 test-sigchld-late-drain: $(ELFUSE_BIN) $(TEST_DIR)/test-sigchld-after-wait
 	ELFUSE_SIGNAL_DRAIN_DELAY_US=250000 \
 		$(ELFUSE_BIN) $(TEST_DIR)/test-sigchld-after-wait late
+## An exiting parent that ignores SIGCHLD hands on no child it reaps, while the
+## auto-reap still waits for that child's host process
+# ELFUSE_TEARDOWN_DELAY_US keeps each host process 300 ms past its exit, so the
+# auto-reap that the parent's drain starts still waits for the child's host
+# process when the parent exits, 100 ms after the child's last write.
+test-sigchld-autoreap-exit: $(ELFUSE_BIN) $(TEST_DIR)/test-sigchld-after-wait
+	ELFUSE_TEARDOWN_DELAY_US=300000 \
+		$(ELFUSE_BIN) $(TEST_DIR)/test-sigchld-after-wait late ignored
+## An exit does not hand the adopter a child that a thread's wait has taken
+# ELFUSE_WAIT_CONSUME_DELAY_US holds the thread's wait 900 ms between releasing
+# the grandchild's slot and consuming its registry entry, so the child's poll,
+# fork and exit, from 300 ms after the grandchild's last write, land in between.
+test-sigchld-wait-taken: $(ELFUSE_BIN) $(TEST_DIR)/test-sigchld-after-wait
+	ELFUSE_WAIT_CONSUME_DELAY_US=900000 \
+		$(ELFUSE_BIN) $(TEST_DIR)/test-sigchld-after-wait taken
 ## SIG_IGN or SIG_DFL during a child's exit drops the SIGCHLD of that exit
 # ELFUSE_SIGCHLD_DECIDE_DELAY_US holds the exiting child between reading the
 # parent's flag file and appending its record, so the test's action change,
@@ -2298,12 +2326,85 @@ test-sigchld-late-drain: $(ELFUSE_BIN) $(TEST_DIR)/test-sigchld-after-wait
 test-sigchld-exit-race: $(ELFUSE_BIN) $(TEST_DIR)/test-sigchld-after-wait
 	ELFUSE_SIGCHLD_DECIDE_DELAY_US=300000 \
 		$(ELFUSE_BIN) $(TEST_DIR)/test-sigchld-after-wait exiting
+## An adopted child killed from the host under SIG_IGN is auto-reaped
+# The child X never writes an exit record, so only its gone host process shows
+# the exit. The host pids come from the host process tree before the middle
+# process exits and X is adopted; the lane then kills X with SIGKILL and waits
+# for its host process to go before the guest sets SIGCHLD back to SIG_DFL,
+# whose sweep has to reap X.
+test-sigchld-hostkill-ign: $(ELFUSE_BIN) $(TEST_DIR)/test-sigchld-after-wait
+	@tmp=$$(mktemp -d); \
+	trap 'exec 2>/dev/null; kill $$(jobs -rp); wait; rm -rf "$$tmp"' EXIT; \
+	fail() { printf "FAIL: %s\n" "$$1"; [ -s "$$tmp/out" ] && cat "$$tmp/out"; exit 1; }; \
+	await() { for i in $$(seq 1 100); do grep -q "$$1" "$$tmp/out" && return 0; sleep 0.1; done; fail "no $$1"; }; \
+	mkfifo "$$tmp/go"; \
+	$(ELFUSE_BIN) $(TEST_DIR)/test-sigchld-after-wait hostkill \
+	    < "$$tmp/go" > "$$tmp/out" & \
+	root=$$!; \
+	exec 4> "$$tmp/go"; \
+	await READY; \
+	middle=$$(pgrep -P "$$root"); \
+	x=$$(pgrep -P "$$middle"); \
+	[ -n "$$middle" ] && [ -n "$$x" ] || fail "host pids not found ($$root/$$middle/$$x)"; \
+	echo exit >&4; \
+	await ADOPTED; \
+	kill -KILL "$$x" || fail "kill $$x"; \
+	for i in $$(seq 1 100); do kill -0 "$$x" 2>/dev/null || break; sleep 0.05; done; \
+	echo killed >&4; \
+	exec 4>&-; \
+	wait $$root; \
+	rc=$$?; \
+	grep -v '^READY$$\|^ADOPTED$$' "$$tmp/out"; \
+	[ $$rc -eq 0 ] || fail "exit $$rc"
+
 ## An exit that cannot take the lifecycle registry decides its SIGCHLD too
 # ELFUSE_EXIT_SKIP_REGISTRY sends each exit's record without the registry, as
 # when it cannot be opened.
 test-sigchld-exit-fallback: $(ELFUSE_BIN) $(TEST_DIR)/test-sigchld-after-wait
 	ELFUSE_EXIT_SKIP_REGISTRY=1 \
 		$(ELFUSE_BIN) $(TEST_DIR)/test-sigchld-after-wait fallback
+# $(1): the mode of test-teardown-signal, $(2): the exit status of a run whose
+# signal arrived before the exit, as on a loaded host. Such a run ends without
+# reaching the teardown, so it runs again, up to 5 times, and the lane fails when
+# no run exits 0. ELFUSE_TEARDOWN_DELAY_US holds the teardown 800 ms after the
+# guest memory is unmapped, where the signals arrive. The run that exits 0 must
+# also have logged, under --verbose, that attention_raise skipped its shim-page
+# write, or no signal reached the teardown and the run proved nothing. The log
+# goes to $(BUILD_DIR)/teardown-signal-$(1).log.
+define teardown-signal-run
+@log=$(BUILD_DIR)/teardown-signal-$(1).log; \
+for attempt in 1 2 3 4 5; do \
+	rc=0; ELFUSE_TEARDOWN_DELAY_US=800000 $(ELFUSE_BIN) --verbose \
+		$(TEST_DIR)/test-teardown-signal $(1) 2>"$$log" || rc=$$?; \
+	[ $$rc = $(2) ] || break; \
+	echo "$@: the signal arrived before the exit, run $$attempt"; \
+done; \
+[ $$rc = 0 ] || { echo "$@: exit $$rc, expected 0"; exit 1; }; \
+grep -q 'shim page released, attention write skipped' "$$log" || \
+	{ echo "$@: no signal reached the teardown, see $$log"; exit 1; }
+endef
+## A signal that reaches the first process during its teardown is dropped
+# A build without the shim-globals clear raises the children's SIGKILLs there,
+# writes the unmapped shim page and dies of SIGSEGV or SIGBUS.
+test-teardown-signal: $(ELFUSE_BIN) $(TEST_DIR)/test-teardown-signal
+	$(call teardown-signal-run,kill,137)
+## A SIGIO from the O_ASYNC watcher during the teardown is dropped
+# The watcher raises the SIGIO itself, and a build without the clear dies here
+# the same way.
+test-teardown-sigio: $(ELFUSE_BIN) $(TEST_DIR)/test-teardown-signal
+	$(call teardown-signal-run,sigio,157)
+## A teardown waits for a signal raise that is about to write the shim page
+# ELFUSE_ATTENTION_DELAY_US holds the watcher 500 ms before that write, and the
+# process exits meanwhile. A build without the clear, or whose clear does not
+# wait for the raise, unmaps the page first and dies of SIGSEGV or SIGBUS while
+# ELFUSE_TEARDOWN_DELAY_US keeps the process there.
+test-teardown-sigio-inflight: $(ELFUSE_BIN) $(TEST_DIR)/test-teardown-signal
+	@log=$(BUILD_DIR)/teardown-signal-inflight.log; \
+	ELFUSE_ATTENTION_DELAY_US=500000 ELFUSE_TEARDOWN_DELAY_US=800000 \
+		$(ELFUSE_BIN) --verbose $(TEST_DIR)/test-teardown-signal inflight \
+		2>"$$log" || { echo "$@: exit $$?, expected 0"; exit 1; }; \
+	grep -q 'teardown waited for a shim-page write' "$$log" || \
+		{ echo "$@: the teardown did not wait for the write, see $$log"; exit 1; }
 ## A union directory fd must cost one host descriptor, like a plain one
 # The measurement only means something with the host limit at exactly what
 # elfuse asks for -- the same squeeze tests/manifest.txt puts on

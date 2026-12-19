@@ -835,6 +835,12 @@ void guest_destroy(guest_t *g)
     if (g->host_base) {
         munmap(g->host_base, g->guest_size);
         g->host_base = NULL;
+
+        /* ELFUSE_TEARDOWN_DELAY_US=N, a test-only knob, keeps the host process
+         * N microseconds past the unmap, as a slow teardown would.
+         */
+        static _Atomic long cached = -1;
+        test_delay("ELFUSE_TEARDOWN_DELAY_US", &cached);
     }
     for (int i = 0; i < g->nregions; i++) {
         if (g->regions[i].backing_fd >= 0) {

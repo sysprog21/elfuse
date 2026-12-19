@@ -557,9 +557,9 @@ getsid_fast:
  *
  * Attention is re-read every FUTEX_EL1_SPIN_ATTN_MASK+1 iterations rather than
  * only before the spin. A signal raises attention before it kicks the vCPU
- * (shim_globals_raise_attention), and the run loop declines to build a signal
- * frame while the vCPU sits at EL1, so a spin that ignored attention would hold
- * the delivery for its whole length.
+ * (attention_raise in syscall/signal.c), and the run loop declines to build a
+ * signal frame while the vCPU sits at EL1, so a spin that ignored attention
+ * would hold the delivery for its whole length.
  *
  * The shape decode reads only the saved SVC frame, so it runs before the
  * attention load. That ordering is what makes CB_ATTN_BAIL count only calls

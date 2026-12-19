@@ -33,7 +33,8 @@
 #include "runtime/thread.h"
 #include "syscall/path.h"
 #include "syscall/proc.h"
-#include "syscall/sys.h" /* sys_rlimit_cpu_stop */
+#include "syscall/signal.h" /* signal_set_shim_globals_guest */
+#include "syscall/sys.h"    /* sys_rlimit_cpu_stop */
 
 #include "debug/gdbstub.h"
 #include "debug/log.h"
@@ -117,6 +118,23 @@ void launch_destroy_guest(guest_t *g)
     g->vcpu_valid = false;
     g->vcpu = 0;
 
+    /* Every teardown that unmaps the guest passes here first. Clearing the
+     * shim-globals guest leaves every later signal raise without the shim page,
+     * whether a drain applies the record or the O_ASYNC watcher raises it, and
+     * returns once a raise that already holds the guest has finished. Until now
+     * a raise still sets the attention bit, which a worker that runs guest code
+     * during the join needs to find.
+     */
+    signal_set_shim_globals_guest(NULL);
+
+    /* The fd table writes the urandom bitmap in the shim page through its own
+     * guest pointer. No thread closes or opens a guest fd past this point, so
+     * the reset needs no writer count: only vCPU threads do, in a syscall, and
+     * a live one took the return above. The host threads that outlive the guest
+     * (signal drain, O_ASYNC watcher, pidfd monitor, USB event loop) read the
+     * fd table and change no slot.
+     */
+    shim_globals_reset_singleton();
     guest_destroy(g);
 }
 

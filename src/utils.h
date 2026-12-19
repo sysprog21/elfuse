@@ -21,6 +21,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -989,6 +990,31 @@ static inline uint64_t fnv1a64(const void *data, size_t len)
         h *= 1099511628211ULL;
     }
     return h;
+}
+
+/* Returns the leading decimal number of environment variable @name, in
+ * microseconds, when it is from 1 to 999999, else 0. Test-only delays use it.
+ * @cached is the caller's static, -1 until the first call has read the
+ * variable; that call runs getenv, which takes libc's environment lock.
+ */
+static inline long test_delay_us(const char *name, _Atomic long *cached)
+{
+    long us = atomic_load_explicit(cached, memory_order_relaxed);
+    if (us < 0) {
+        const char *env = getenv(name);
+        long long n = env ? strtoll(env, NULL, 10) : 0;
+        us = (n > 0 && n < 1000000) ? (long) n : 0;
+        atomic_store_explicit(cached, us, memory_order_relaxed);
+    }
+    return us;
+}
+
+/* Sleeps for test_delay_us(@name, @cached) microseconds. */
+static inline void test_delay(const char *name, _Atomic long *cached)
+{
+    long us = test_delay_us(name, cached);
+    if (us > 0)
+        usleep((useconds_t) us);
 }
 
 /* Compiler attribute wrappers.

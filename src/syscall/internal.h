@@ -100,7 +100,8 @@
  *                                     pidfd_lock
  *   lifecycle registry lock (syscall/proc.c): a flock; holds pid_lock
  *                                     beneath it through
- *                                     lifecycle_import_children.
+ *                                     lifecycle_import_children and in
+ *                                     proc_process_exit's reparent loop.
  *                                     proc_process_exit holds it while it
  *                                     appends to the parent's and the
  *                                     adopter's transport, so a transport
@@ -116,7 +117,9 @@
  *                                     proc_get_cwd, and sysroot_lock through
  *                                     the proc_cwd_refresh that runs with
  *                                     cwd_lock dropped
- *   pid_lock     (syscall/proc.c):    process table / wait state
+ *   pid_lock     (syscall/proc.c):    process table / wait state; the
+ *                                     auto-reap and the guest waits also call
+ *                                     wait4 with WNOHANG under it
  *   sigchld_pub_lock (syscall/signal.c): publishes the sigchld flag file
  *                                     word; taken under sig_lock, under
  *                                     mmap_lock by sys_clone's
@@ -186,6 +189,11 @@
  * either list can log while held. It sits below the whole order rather than
  * beside the rest of the leaves, and it acquires nothing itself, so it closes
  * no cycle.
+ *
+ * The attention writer count in syscall/signal.c is not a mutex, but
+ * signal_set_shim_globals_guest(NULL) spins until it is zero, so it is a lock
+ * too, and a leaf: a writer takes no lock between attention_writer_enter and
+ * attention_writer_leave, which lets the clear wait with any lock held.
  *
  * pt_lock, thread_lock, sfd_lock, pid_lock and pidfd_lock are leaves today too.
  * They stay in the ordered list because each is named as an inner lock above,

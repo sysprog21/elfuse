@@ -964,7 +964,12 @@ run_unit_tests()
 
     printf "\nGuard page / mmap edge cases\n"
     test_check "$runner" "test-guard-page" "PASS" "$bindir/test-guard-page"
-    test_rc "$runner" "test-mmap-hint" 0 "$bindir/test-mmap-hint"
+    ELFUSE_SPARSE_ZERO=0 test_rc "$runner" "test-mmap-hint" 0 "$bindir/test-mmap-hint"
+    if [ "$runner" = "run_elfuse" ]; then
+        ELFUSE_SPARSE_ZERO=1 test_rc "$runner" "test-mmap-hint-sparse" 0 "$bindir/test-mmap-hint"
+        run_summary_suite "test-mmap-sparse-residency" \
+            python3 "$REPO_ROOT/tests/test-mmap-sparse.py" "$ELFUSE" "$bindir/test-mmap-hint" || true
+    fi
 
     test_rc "$runner" "test-mmap-sigbus-efault" 0 "$bindir/test-mmap-sigbus-efault"
     test_check "$runner" "test-brk-stack" "0 failed" "$bindir/test-brk-stack"
@@ -1655,9 +1660,13 @@ run_suite()
 #
 # Both went up by twenty for test-sigchld-after-wait, its fifteen late cases,
 # its three exiting cases and its fallback case, run one per call. No fixture,
-# not in either skip list. 275 and 250, observed here at 338 and 312.
+# not in either skip list. 275 and 250, observed here at 338 and 312. Sparse
+# remapping adds one unconditional elfuse-aarch64 case. The second case checks
+# residency only after a successful /tmp punch, so the floor rises by one. An M5
+# run with glibc guests observed 334 passes, 7 failures also seen on the base
+# revision, and 10 skips. Both new cases passed.
 EXPECTED_BASELINES=(
-    "elfuse-aarch64|275|0"
+    "elfuse-aarch64|276|0"
     "qemu-aarch64|250|0"
     "elfuse-x86_64:apple-m1-m2|79|0"
     "elfuse-x86_64:apple-m3-plus|79|0"

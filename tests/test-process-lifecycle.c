@@ -13,6 +13,7 @@
  *   WAIT-01 WNOHANG does not consume a running child
  *   WAIT-02 WNOWAIT can be repeated before a consuming wait
  *   WAIT-03..06 waitid groups/auto-reap, signal status, and admission races
+ *   WAIT-07 wait4 rejects each option bit it does not define
  *   Z-01..06 zombie retention, no-zombie dispositions, and SIGCHLD timing
  *   O-01..03 orphan adoption by PID 1 and a child subreaper
  *   O-04..05 reserved for separate parent-death/job-control follow-ups
@@ -727,6 +728,58 @@ static void test_concurrent_wait_during_fork_admission(void)
             (void) waitpid(child, NULL, 0);
         }
         FAIL("fork admission created a missing or duplicate wait record");
+        return;
+    }
+    PASS();
+}
+
+static void test_wait4_option_bits(void)
+{
+    TEST("WAIT-07 wait4 rejects undefined options");
+    const unsigned int valid = WNOHANG | WUNTRACED | WCONTINUED |
+                               (unsigned int) __WNOTHREAD |
+                               (unsigned int) __WALL | (unsigned int) __WCLONE;
+
+    pid_t child = fork();
+    if (child == 0)
+        _exit(42);
+    if (child < 0) {
+        FAIL("fork failed");
+        return;
+    }
+
+    /* Make the child reapable, so an accepted option would consume it. */
+    siginfo_t info;
+    int ready = waitid_wnowait_until_ready(child, &info) == 0;
+
+    unsigned int accepted = 0;
+    for (int bit = 0; bit < 32; bit++) {
+        unsigned int option = 1U << bit;
+        if (option & valid)
+            continue;
+        errno = 0;
+        if (syscall(SYS_wait4, child, NULL, option, NULL) != -1 ||
+            errno != EINVAL)
+            accepted |= option;
+    }
+    int kept = child_exited_cleanly(child, 42);
+
+    /* With no child left, a valid option reaches the ECHILD answer. */
+    unsigned int refused = 0;
+    for (int bit = 0; bit < 32; bit++) {
+        unsigned int option = 1U << bit;
+        if (!(option & valid))
+            continue;
+        errno = 0;
+        if (syscall(SYS_wait4, child, NULL, option, NULL) != -1 ||
+            errno != ECHILD)
+            refused |= option;
+    }
+
+    if (!ready || accepted || !kept || refused) {
+        printf("[WAIT-07 ready=%d accepted=0x%x kept=%d refused=0x%x] ", ready,
+               accepted, kept, refused);
+        FAIL("wait4 option check differs from Linux");
         return;
     }
     PASS();
@@ -1541,6 +1594,7 @@ int main(void)
     test_waitid_pgid_autoreap();
     test_signal_wait_status();
     test_concurrent_wait_during_fork_admission();
+    test_wait4_option_bits();
     test_delayed_zombie_reap();
     test_reverse_zombie_reap();
     test_zombie_table_pressure();

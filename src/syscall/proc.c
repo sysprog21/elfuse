@@ -2715,6 +2715,11 @@ static int64_t proc_reap_exited_and_unlock(guest_t *g,
     return gpid;
 }
 
+/* Options kernel_wait4 accepts: WNOHANG, WUNTRACED, WCONTINUED, __WNOTHREAD,
+ * __WALL, __WCLONE.
+ */
+#define LINUX_WAIT4_OPTIONS 0xE000000BU
+
 static int64_t wait4_once(guest_t *g,
                           int pid,
                           uint64_t status_gva,
@@ -3265,8 +3270,9 @@ static int64_t waitid_once(guest_t *g,
  * the transport. Draining it before the return queues the signal while the wait
  * is still in progress, so a handler runs before the wait returns, as on Linux.
  * wait4 reaps before it writes status and rusage, so its EFAULT return drains
- * too. Under auto-reap a wait reports no child, so every return drains, and the
- * drain does not wait for an exited child's host process.
+ * too. Under auto-reap a wait reports no child, so every return from wait4_once
+ * drains, and the drain does not wait for an exited child's host process. A
+ * wait4 refused for its options looks at no child and does not drain.
  */
 int64_t sys_wait4(guest_t *g,
                   int pid,
@@ -3274,6 +3280,12 @@ int64_t sys_wait4(guest_t *g,
                   int options,
                   uint64_t rusage_gva)
 {
+    /* kernel_wait4 checks the options before it looks for a child. WEXITED is
+     * one it refuses: only waitid takes it.
+     */
+    if ((uint32_t) options & ~LINUX_WAIT4_OPTIONS)
+        return -LINUX_EINVAL;
+
     int64_t rc = wait4_once(g, pid, status_gva, options, rusage_gva);
     if (rc > 0 || rc == -LINUX_EFAULT || signal_sigchld_autoreap())
         proc_drain_signal_transport(false);

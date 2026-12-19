@@ -178,6 +178,22 @@ size_t rosettad_snapshot_caps_binary_path(char *out_buf, size_t out_size)
                                     out_size);
 }
 
+/* ELFUSE_ROSETTA_KBUF_MARK, a test-only knob read once: when set, 64 KiB at the
+ * start, the middle and the end of the kbuf are filled with 0xa5, since Rosetta
+ * leaves nothing there that a later image could find. The end span catches a
+ * reset that clears the kbuf short. tests/test-rosetta-kbuf-exec drives it.
+ */
+static bool rosetta_kbuf_mark(void)
+{
+    static _Atomic int cached = -1; /* -1 = unread */
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v < 0) {
+        v = getenv("ELFUSE_ROSETTA_KBUF_MARK") != NULL;
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
+    }
+    return v;
+}
+
 int rosetta_prepare(guest_t *g,
                     const char *binary_path,
                     mem_region_t *regions,
@@ -294,6 +310,15 @@ int rosetta_prepare(guest_t *g,
             return -1;
         }
 
+        if (rosetta_kbuf_mark()) {
+            static const uint64_t at[] = {0, KBUF_SIZE / 2,
+                                          KBUF_SIZE - 0x10000};
+            for (size_t i = 0; i < sizeof(at) / sizeof(at[0]); i++)
+                memset((uint8_t *) g->kbuf_base + at[i], 0xa5, 0x10000);
+            log_debug("rosetta: marked the kbuf at 0x%llx",
+                      (unsigned long long) g->kbuf_gpa);
+        }
+
         g->rosetta_guest_base = guest_base;
         g->rosetta_va_base = va_base;
         g->rosetta_size = size;
@@ -310,8 +335,9 @@ int rosetta_prepare(guest_t *g,
         }
     } else {
         /* execve re-entry. The placement (guest_base, va_base, kbuf_gpa)
-         * survived guest_reset; the PT pool was zeroed so the TTBR1 tree must
-         * be rebuilt. Segments get reloaded in place.
+         * survived guest_reset, which zeroed the kbuf and the PT pool. The
+         * TTBR1 tree lived in that pool, so it must be rebuilt. Segments get
+         * reloaded in place.
          */
         guest_base = g->rosetta_guest_base;
         uint64_t infra_lo, infra_hi;
@@ -322,8 +348,6 @@ int rosetta_prepare(guest_t *g,
             log_error("rosetta: re-entry elf_map_segments failed");
             return -1;
         }
-        if (g->kbuf_base)
-            memset(g->kbuf_base, 0, KBUF_SIZE);
         if (guest_init_kbuf(g, g->kbuf_gpa) < 0) {
             log_error("rosetta: re-entry guest_init_kbuf failed");
             return -1;

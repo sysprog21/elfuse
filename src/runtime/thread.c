@@ -978,8 +978,9 @@ bool thread_quiesce_siblings(void)
     /* Wait until all siblings have blocked on the barrier. Use a bounded wait:
      * siblings in long-running host syscalls (poll, read, accept) may not reach
      * the barrier check promptly since hv_vcpus_exit only affects threads
-     * inside hv_vcpu_run. After the timeout, proceed with the snapshot; the
-     * sibling is blocked in a host syscall and not mutating guest memory.
+     * inside hv_vcpu_run. After the timeout, proceed with the snapshot. Such a
+     * sibling is blocked in a host syscall, where it can still write guest
+     * memory: a host read() stores straight into the guest buffer.
      */
     pthread_mutex_lock(&thread_lock);
     if (fork_quiesced_count < fork_target_count) {

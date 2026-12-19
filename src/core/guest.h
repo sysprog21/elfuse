@@ -457,6 +457,18 @@ typedef struct {
 typedef struct {
     void *host_base; /* Host pointer to allocated guest memory */
     int shm_fd; /* File fd backing host_base for CoW fork (-1 if MAP_ANON) */
+    /* Never punch holes in shm_fd. Set in two cases: a fork child was handed
+     * the file itself, not a clone, so a hole would zero the pages the child
+     * has not copied; or a punch failed with ENOTTY, ENOTSUP or EOPNOTSUPP,
+     * from a file system that cannot punch. Stays set across execve.
+     */
+    bool slab_no_punch;
+
+    /* The slab is still the clone inherited from a CoW fork, so guest_reset
+     * punches its tracked memory. That is cheaper than memset for the inherited
+     * pages, but not for those this process wrote. Cleared by guest_reset.
+     */
+    bool slab_inherited;
 
     uint64_t guest_size; /* Total size (determined by IPA capacity) */
     uint64_t ipa_base;   /* IPA base for hv_vm_map (GUEST_IPA_BASE) */
@@ -929,22 +941,30 @@ static inline bool guest_addr_in_infra(const guest_t *g, uint64_t addr)
  */
 int guest_init(guest_t *g, uint64_t size, uint32_t ipa_bits);
 
-/* Initialize guest from a shared memory fd (CoW fork path). Creates the HVF VM
- * and maps the fd to the hypervisor. The child gets an instant CoW snapshot of
- * the parent's guest memory without copying.
+/* Initialize guest from a shared memory fd (CoW fork path), in two steps:
+ * guest_map_shm sets up the layout and maps the fd, guest_create_shm_vm then
+ * creates the HVF VM and maps the memory into it. The child gets an instant CoW
+ * snapshot of the parent's guest memory without copying. The split lets the
+ * fork child tell the parent the mapping exists before the VM bring-up, which
+ * retries for up to 15 s.
  *
  * retain_shared selects the mapping: when true, shm_fd is an independent APFS
  * clone, so it is mapped MAP_SHARED and retained in g->shm_fd (guest_destroy
  * closes it) so the child can fclonefileat it for nested CoW fork. When false,
  * shm_fd may be the parent's live fd, so it is mapped MAP_PRIVATE and closed
- * after mapping. This function takes ownership of shm_fd on every path.
- * Returns 0 on success, -1 on failure.
+ * after mapping. guest_map_shm takes ownership of shm_fd on every path. Both
+ * return 0 on success, -1 on failure; guest_create_shm_vm releases the mapping
+ * on failure, and guest_unmap_shm releases it for a caller that stops between
+ * the two. Releasing unmaps host_base and closes a retained g->shm_fd, so the
+ * caller closes neither.
  */
-int guest_init_from_shm(guest_t *g,
-                        int shm_fd,
-                        uint64_t size,
-                        uint32_t ipa_bits,
-                        bool retain_shared);
+int guest_map_shm(guest_t *g,
+                  int shm_fd,
+                  uint64_t size,
+                  uint32_t ipa_bits,
+                  bool retain_shared);
+int guest_create_shm_vm(guest_t *g);
+void guest_unmap_shm(guest_t *g);
 
 /* Tear down VM and free guest memory. The caller has already destroyed every
  * vCPU, which is what launch_destroy_guest in core/launch.h does before calling
@@ -1278,9 +1298,12 @@ int guest_invalidate_ptes(guest_t *g, uint64_t start, uint64_t end);
  */
 int guest_update_perms(guest_t *g, uint64_t start, uint64_t end, int perms);
 
-/* Reset guest memory for execve. Zeros ELF, brk, stack, mmap regions and resets
- * page table pool, brk, and mmap allocation state. Preserves the host_base
- * mapping and VM/vCPU handles.
+/* Reset guest memory for execve. Zeros the ELF, brk, stack and mmap regions,
+ * the page table pool, the shim and the Rosetta kbuf, and resets brk and mmap
+ * allocation state. The kbuf, and everything else when the slab is an inherited
+ * clone, is zeroed with holes when shm_fd is open and slab_no_punch is clear;
+ * all other cases use memset. Preserves the host_base mapping and VM/vCPU
+ * handles.
  */
 void guest_reset(guest_t *g);
 

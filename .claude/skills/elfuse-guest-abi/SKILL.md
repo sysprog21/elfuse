@@ -280,8 +280,15 @@ violate:
 - The child must restore `g->ttbr0` from the IPC header.
 
 The fast path takes an APFS `fclonefileat` snapshot and passes the fd via
-SCM_RIGHTS; the child maps it MAP_PRIVATE. The snapshot decouples parent and
-child even before the child remaps.
+SCM_RIGHTS; the child maps the clone MAP_SHARED and keeps the fd for its own
+forks. The snapshot decouples parent and child even before the child maps it.
+Only the live-fd fallback is mapped MAP_PRIVATE. After sending the live fd the
+parent must not punch holes in the file, because a hole zeroes the pages that
+mapping has not copied; `memset` and other writes do not reach it. Writes made
+before the child maps would, so the child sends one byte once it has mapped the
+file, before its VM bring-up, and `sys_clone` waits for it right after sending
+the fd. That orders the forking thread's own writes; a sibling the quiesce
+timed out on can still write until the child maps.
 
 ## Rosetta hosting
 
@@ -297,9 +304,8 @@ mappings and register state, and the ways it breaks are mapping-shaped.
   side. kbuf is always RW; nothing executable is installed there.
 - Fork still attempts the APFS snapshot under Rosetta, but its fallback is
   different: a native guest can send the live `shm_fd` when the snapshot
-  fails, and Rosetta cannot, so it drops to the region-copy path. The reason
-  is the one from the fork section above, that HVF caches host VA to PA at
-  map time.
+  fails, and Rosetta cannot, so it drops to the region-copy path. Its
+  forks failed on the live fd, for a cause that is not known.
 - For dynamic x86_64 guests the host deliberately does not load segments or
   the interpreter. The translator reads PT_INTERP itself and mmaps the loader
   out of `--sysroot` through ordinary guest syscalls.

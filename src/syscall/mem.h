@@ -113,12 +113,12 @@ int mmap_fork_restore_overlays(guest_t *g,
                                const uint64_t *parent_ovl_end);
 
 /* Undo every live MAP_SHARED host overlay before execve resets the address
- * space. guest_reset zeroes each tracked region by writing through its host VA,
- * and an overlay still installed there is the backing file's own page cache, so
+ * space. Where guest_reset zeroes a tracked region by writing through its host
+ * VA, an overlay still installed there is the backing file's own page cache, so
  * those zeroes reach the file: a guest that mmaps a file MAP_SHARED and execs
- * truncates its contents to zero on the host. Removing the overlay first
- * restores plain slab backing, which is also what the new image needs, since an
- * overlay left in place would hand it a host file at that VA.
+ * truncates its contents to zero on the host. Where it punches the slab file
+ * instead, the overlay would keep showing the host file. Removing the overlay
+ * first restores plain slab backing, which both need.
  *
  * Caller holds mmap_lock.
  *

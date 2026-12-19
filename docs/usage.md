@@ -188,8 +188,10 @@ Notes:
 
 - `--gdb` is rejected for x86_64 guests: the stub serves the aarch64
   view Rosetta produces, not the original x86_64 architectural state.
-- The CoW fork fast path is disabled for Rosetta because HVF caches
-  the host VA-to-PA mapping at `hv_vm_map` time.
+- When the guest memory file cannot be cloned, for example because
+  `/tmp` is not on APFS, `fork` in an x86_64 guest copies the used
+  memory region by region and is slower. An aarch64 guest does not need
+  that copy.
 - Two Rosetta-internal divergences are documented and not papered
   over: `SA_RESETHAND` is shadowed by Rosetta's own signal-handler
   state, and `clone(..., CLONE_SETTLS, tls=0, ...)` can hang.

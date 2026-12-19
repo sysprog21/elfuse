@@ -170,7 +170,8 @@ What they do:
 - `make test-rosetta-all`: Rosetta-specific x86_64 acceptance scripts
   (`test-rosetta-cli`, `test-rosetta-failure-modes`,
   `test-rosetta-statics`, `test-rosetta-alpine`,
-  `test-rosetta-audit`, `test-rosetta-jit`, `test-rosetta-glibc`)
+  `test-rosetta-audit`, `test-rosetta-jit`, `test-rosetta-glibc`,
+  `test-rosetta-kbuf-exec`)
 - `make test-sysroot-name-soak`: minutes of threaded and forked churn over
   one case-colliding name set (`SECS=N` overrides the default 120). Excluded
   from `check` for its runtime; a pass is only the absence of a reproducer,
@@ -598,8 +599,17 @@ msync and mremap suites in its final result.
   original segment in `AT_PHDR` and `dl_iterate_phdr`. Under Rosetta these
   interfaces expose the staged segment's aligned start and enlarged memory
   size. Rosetta loads the interpreter named by `PT_INTERP` directly.
+
   An interpreter can still fail at startup if it has a writable `PT_LOAD`
   with zero file bytes that starts partway through a guest page.
+
+- `tests/test-rosetta-kbuf-exec.c` (3), run by `make test-rosetta-kbuf-exec`
+  from an x86_64 BusyBox shell through `execve`, reports that the old kbuf's
+  first, middle and last 64 KiB read zeros: the native image maps each span at
+  the old image's kbuf address and finds none of the bytes that
+  `ELFUSE_ROSETTA_KBUF_MARK` wrote there. Rosetta itself leaves the kbuf
+  empty, so without the mark the test passes even when `guest_reset` does not
+  clear the kbuf.
 
 The baseline requires at least 79 passes and zero failures.
 
@@ -672,10 +682,15 @@ environment hook, read once and with no effect at all when unset:
 | `ELFUSE_DIR_UNION_BACKING_DELAY_US=N` | widens the window between pinning a directory stream and looking its backing up | `test-dir-union-fd-reuse` |
 | `ELFUSE_EXIT_SKIP_REGISTRY=1` | sends each exit's SIGCHLD record without the lifecycle registry, as when it cannot be opened | `test-sigchld-exit-fallback` |
 | `ELFUSE_FD_IDENTITY_WINDOW_US=N` | widens the window between reading a descriptor's stamp and pinning its host fd | `test-fstatfs-fd-identity` |
+| `ELFUSE_FORK_CLONE_FAULT=nested` | fails the slab clone, as on a file system without clones, when a fork child that has not called `execve` forks, so a native grandchild maps that child's live slab file (a Rosetta one gets a region copy) | `test-fork-live-fd-exec`, `test-fork-live-fd-ack` |
+| `ELFUSE_FORK_IPC_BUF=N` | asks for N-byte fork socket buffers, so a fork payload that fits does not wait for the child to read it | `test-fork-live-fd-ack` |
+| `ELFUSE_FORK_MAP_DELAY_US=N` | holds a fork child that maps its parent's live slab file N microseconds before it maps, N from 1 to 999999 | `test-fork-live-fd-ack` |
 | `ELFUSE_FORK_REGION_COPY=1` | makes `fork` send guest memory to the child range by range through the fork socket, as when the shared memory file cannot be created | `test-highbase-image` |
 | `ELFUSE_FUSE_OPEN_LOCK_DELAY_US=N` | holds a FUSE open inside its session lock after the descriptor is allocated, where a concurrent lookup waits on that lock with `fuse_lock` held | `test-fuse-open-lock` |
+| `ELFUSE_ROSETTA_KBUF_MARK=1` | fills 64 KiB at the start, the middle and the end of the Rosetta kbuf with `0xa5` when Rosetta is set up, since Rosetta leaves nothing there that a later image could find | `test-rosetta-kbuf-exec` |
 | `ELFUSE_SIGCHLD_DECIDE_DELAY_US=N` | holds an exiting child N microseconds between reading its parent's and adopter's flag files and appending its SIGCHLD records, N parsed as for `ELFUSE_SIGNAL_DRAIN_DELAY_US` | `test-sigchld-exit-race` |
 | `ELFUSE_SIGNAL_DRAIN_DELAY_US=N` | holds each drain of the signal transport that a SIGUSR2 starts for N microseconds, N being the value's leading decimal number (no effect unless it is from 1 to 999999), as if the sender's SIGUSR2 arrived late | `test-sigchld-late-drain` |
+| `ELFUSE_SLAB_PUNCH_FAULT=enotty\|eopnotsupp\|einval` | fails every hole punch that resets the slab with `ENOTTY`, `EOPNOTSUPP` or `EINVAL`, so the reset zeroes with `memset` instead | `test-slab-punch-fault` |
 | `ELFUSE_USBDEV_OPEN_FAULT=info\|blob\|pipe` | fails one step of a usbdevfs open: the model lookup or the descriptor copy with `ENOMEM`, the readiness pipe with `ENFILE` | `test-usbdev-faults` |
 | `ELFUSE_USBDEV_PUBLISH_DELAY_US=N` | widens the window between `fd_alloc` publishing a usbdevfs fd and the side table binding it, where a close finds no entry | `test-usbdev-faults` |
 | `ELFUSE_USBDEV_RETIRE_DELAY_US=N` | widens the window between the side table binding a usbdevfs fd and the open's recheck, where a close can reap the entry and a sibling open can take its slot | `test-usbdev-faults` |
@@ -702,6 +717,10 @@ The lanes these drive:
 | `test-dir-union-alias` | every route to a second fd on one description shares one position and one union state |
 | `test-dir-fd-budget-union` | a union directory fd costs one host descriptor, like a plain one |
 | `test-fstatfs-fd-identity` | `fstatfs` answers for the descriptor it pinned, not for the fd number |
+| `test-fork-live-fd-exec` | a grandchild that maps its parent's live slab file keeps its memory when that parent calls `execve`; the lane is skipped when `/tmp` is not on APFS, and fails when the hook did not fire, when no fork logged that it turned punching off before sending its live slab file, or when that process logged a punch afterwards |
+| `test-fork-live-fd-ack` | a grandchild that maps its parent's live slab file misses a write that parent makes as soon as `fork` returns, with the grandchild held before it maps, and misses the file overlay bytes a later `fork` of that parent copies into the file with `pwrite`; the lane is skipped when `/tmp` is not on APFS, and fails when the clone hook did not fire or no fork copied overlay bytes after sending its live slab file |
+| `test-exec-punch` | `execve` in a fork child punches the slab it inherited rather than zeroing it with `memset`, which `test-exec-fresh-memory` cannot tell apart; the lane is skipped when `/tmp` is not on APFS, reads the `--verbose` trace, and fails unless the host processes of both of the test's execs punched at least the test's 128 MiB mapping in their tracked regions, when a process punched less, such as only untracked memory (the page-table pool, the shim, the Rosetta kbuf) or one small region, or when a punch fell back to `memset` |
+| `test-slab-punch-fault` | a failed hole punch in the reset leaves the new image no old bytes: with `ENOTTY` or `EOPNOTSUPP` each process logs one failure and stops punching, with `EINVAL` it fails every range and warns once; the lane is skipped when `/tmp` is not on APFS, and fails unless both of the test's execs reached the fallback |
 | `test-fuse-open-lock` | a full FUSE file-slot table reports ENFILE before anything reaches the daemon, every failed open releases what it took, and an open and a lookup on one mount do not deadlock |
 | `test-sigchld-late-drain` | a SIGCHLD that the parent discards at the child's exit stays discarded when the parent installs a handler before it drains the record: with nothing before the exit, after an `SA_RESETHAND` run, the exit of a thread that blocked SIGCHLD, the reap of a `CLONE_VM` child that blocked it, and for an adopted child that had already exited; a SIGCHLD kept pending under a handler with SIGCHLD blocked stays dropped when `SIG_IGN` or `SIG_DFL` replaces the handler while the child's record is still undrained, and a SIGCHLD kept pending under `SIG_DFL` with SIGCHLD blocked, which the parent's unblock discards, does not reach a handler installed after a further `SIG_DFL` while the record is still undrained; a SIGCHLD that another process sent with `kill` stays dropped after `SIG_DFL`, and one sent with `kill` under `SIG_DFL` with SIGCHLD unblocked does not reach a handler installed after it (the sender decides it from the flag file, by the rule for a `kill`); a SIGCHLD sent with `kill` to a fork child that has not yet changed its SIGCHLD action or mask, which has no flag file to decide from, stays dropped after the child installs `SIG_IGN` (`rt_sigaction` drains the record first); a kept SIGCHLD is pending when `waitpid` or `waitid` returns the child (the wait drains the record); and under `SIG_IGN` a `waitpid` with `WNOHANG` does not wait for another live child while an exited child's host process is still in its reparent handshake, whether the wait's own drain reads that child's record or a drain that another child's SIGUSR2 started |
 | `test-sigchld-exit-race` | a SIGCHLD stays dropped when the parent changes the action after the child has read the parent's flag file but before it has appended its record: `SIG_IGN` or `SIG_DFL` over a handler with SIGCHLD blocked, or an unblock and `SIG_DFL` over `SIG_DFL` with SIGCHLD blocked (the record carries the count of drops the child read, and the drain discards it because the `SIG_IGN` or `SIG_DFL` has raised the count since) |

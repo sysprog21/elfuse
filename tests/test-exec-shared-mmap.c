@@ -6,11 +6,13 @@
  *
  * Linux drops the whole mm on execve, so a MAP_SHARED file mapping the old
  * image held is simply unmapped and the file keeps its bytes. elfuse recycles
- * one address space instead: guest_reset zeroes each tracked region by writing
- * through its host VA, and for an overlaid region that host VA is the backing
- * file's own page cache. Without mmap_exec_drop_overlays running first, those
- * zeroes reach the file, and a guest that maps a file MAP_SHARED and execs
- * truncates its contents to zero on the host.
+ * one address space instead, and guest_reset zeroes each tracked region in one
+ * of two ways. A process that filled its own memory writes through the region's
+ * host VA, and for an overlaid region that is the backing file's own page
+ * cache: without mmap_exec_drop_overlays running first, those zeroes reach the
+ * file. A fork child punches the slab file, and an overlay left in place would
+ * still show the host file there. The checks run once in each, the fork child
+ * first.
  *
  * Checked in the image after the exec: the file still holds what the pre-exec
  * image wrote, writes into a fresh anonymous mapping at the address the shared
@@ -123,9 +125,10 @@ static int stage2(const char *path,
     /* The hint is where the old image's shared mapping was. The region table is
      * empty again after the reset, so elfuse honors it, and an overlay left
      * installed would still be bound to that host VA underneath. Reading zero
-     * there proves nothing on its own (the reset zeroes the file too, through
-     * the very overlay this is looking for), so write a pattern and go back to
-     * the file: the new image's private memory must not reach it.
+     * there proves nothing on its own (outside a fork child the reset zeroes
+     * the file too, through the very overlay this is looking for), so write a
+     * pattern and go back to the file: the new image's private memory must not
+     * reach it.
      */
     TEST("vacated range does not write through");
     char *p = mmap((void *) (uintptr_t) shared_addr, MAP_LEN,
@@ -259,6 +262,19 @@ int main(int argc, char **argv)
     if (argc >= 7 && !strcmp(argv[1], "stage2"))
         return stage2(argv[6], strtoull(argv[2], NULL, 0), atoi(argv[3]),
                       atoi(argv[4]), (pid_t) atoi(argv[5]));
+
+    pid_t pid = fork();
+    if (pid < 0)
+        die("fork");
+    if (pid == 0)
+        return stage1(argv[0]);
+    int status;
+    if (waitpid(pid, &status, 0) != pid)
+        die("waitpid");
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        printf("test-exec-shared-mmap: failed in a fork child\n");
+        return 1;
+    }
 
     return stage1(argv[0]);
 }

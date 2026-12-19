@@ -93,7 +93,7 @@ static size_t host_page_size_cached(void)
  * set to the end of the allocation. munmap/mremap rewinds the hint when a lower
  * address is freed. Stored in guest_t so multiple guest instances in one
  * process (test harnesses, future multi-VM use) cannot cross-pollute each
- * other's allocator state. Reset to 0 by guest_init, guest_init_from_shm (via
+ * other's allocator state. Reset to 0 by guest_init, guest_map_shm (via
  * memset), and guest_reset.
  */
 

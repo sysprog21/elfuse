@@ -2013,6 +2013,7 @@ void guest_reset(guest_t *g)
     g->mmap_rx_end = MMAP_RX_INITIAL_END;
     g->mmap_below_image = (guest_span_t) {0};
     g->mmap_above_image = (guest_span_t) {0};
+    g->mmap_above_limit = (guest_span_t) {0};
     g->mmap_rw_gap_hint = 0;
     g->mmap_rx_gap_hint = 0;
     g->ttbr0 = 0;
@@ -2024,6 +2025,25 @@ void guest_reset(guest_t *g)
 }
 
 /* Used region enumeration. */
+
+/* Append what lies of @span at or above @floor to @out, unless that is empty or
+ * @out already holds @max regions.
+ *
+ * Returns the new region count.
+ */
+static int append_span(used_region_t *out,
+                       int n,
+                       int max,
+                       const guest_span_t *span,
+                       uint64_t floor)
+{
+    uint64_t start = span->start > floor ? span->start : floor;
+    if (n >= max || span->end <= start)
+        return n;
+    out[n].offset = start;
+    out[n].size = span->end - start;
+    return n + 1;
+}
 
 int guest_get_used_regions(const guest_t *g,
                            unsigned int shim_size,
@@ -2070,20 +2090,11 @@ int guest_get_used_regions(const guest_t *g,
      * image. The span above the image starts at the break at the earliest,
      * since the ELF + brk range above already covers what lies below it.
      */
-    const guest_span_t *below = &g->mmap_below_image;
-    if (n < max && below->end > below->start) {
-        out[n].offset = below->start;
-        out[n].size = below->end - below->start;
-        n++;
-    }
-    const guest_span_t *above = &g->mmap_above_image;
-    uint64_t above_start =
-        above->start > g->brk_current ? above->start : g->brk_current;
-    if (n < max && above->end > above_start) {
-        out[n].offset = above_start;
-        out[n].size = above->end - above_start;
-        n++;
-    }
+    n = append_span(out, n, max, &g->mmap_below_image, 0);
+    n = append_span(out, n, max, &g->mmap_above_image, g->brk_current);
+
+    /* Fixed mappings above mmap_limit, which [MMAP_BASE, mmap_next) misses. */
+    n = append_span(out, n, max, &g->mmap_above_limit, g->mmap_next);
 
     /* Stack (dynamic position, stored in guest_t) */
     if (n < max) {

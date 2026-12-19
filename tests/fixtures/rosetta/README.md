@@ -13,6 +13,11 @@ Rosetta x86_64 test fixtures vendored for self-contained matrix coverage.
 - `x86_64-rosetta-mremap`
   - static x86_64 Linux ELF built from `tests/x86_64-rosetta-mremap.c`
   - used by `tests/test-rosetta-mremap.sh`
+- `x86_64-rosetta-fixed-high`
+  - static x86_64 Linux ELF built from `tests/x86_64-rosetta-fixed-high.c`
+  - used by `tests/test-rosetta-fixed-high.sh`
+  - the command below reproduces it byte for byte on Ubuntu 24.04 with
+    `gcc-13` 13.3.0-6ubuntu2~24.04.1 and `libc6-dev` 2.39-0ubuntu8.9
 - `x86_64-glibc-rootfs.tar.gz`
   - minimal x86_64 glibc rootfs used by `tests/test-rosetta-glibc.sh`
   - contains `hello-dynamic`, `dlopen-probe`, `tls-probe`,
@@ -48,6 +53,7 @@ gcc -O2 -static -o x86_64-rosetta-tls0    tests/x86_64-rosetta-tls0.c
 gcc -O2 -static -o x86_64-rosetta-madvise tests/x86_64-rosetta-madvise.c
 gcc -O2 -static -o x86_64-rosetta-msync   tests/x86_64-rosetta-msync.c
 gcc -O2 -static -o x86_64-rosetta-mremap  tests/x86_64-rosetta-mremap.c
+gcc -O2 -static -s -o x86_64-rosetta-fixed-high tests/x86_64-rosetta-fixed-high.c
 # Stage the matching ld.so / libc.so.6 / libm.so.6 from the same host
 # into a rootfs/ tree alongside libgdtls.so under lib/x86_64-linux-gnu/,
 # then tar -czf x86_64-glibc-rootfs.tar.gz rootfs/.

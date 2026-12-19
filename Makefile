@@ -203,6 +203,14 @@ $(BUILD_DIR)/test-fork-ipc-protocol-host: \
 	@echo "  LD      $@"
 	$(Q)$(CC) $(CFLAGS) -o $@ $^
 
+## Build the used-region enumeration host test (native macOS binary)
+# Links the in-tree guest.o. No VM is created, so no HVF entitlement is needed;
+# the framework only resolves guest.o's hv_* references.
+$(BUILD_DIR)/test-used-regions-host: $(BUILD_DIR)/test-used-regions-host.o \
+		$(BUILD_DIR)/core/guest.o | $(BUILD_DIR)
+	@echo "  LD      $@"
+	$(Q)$(CC) $(CFLAGS) -o $@ $^ $(HVF_LDFLAGS)
+
 ## Build the vCPU run-loop hook API compile test (native macOS binary).
 $(BUILD_DIR)/test-vcpu-run-hooks-host: \
 		$(BUILD_DIR)/test-vcpu-run-hooks-host.o | $(BUILD_DIR)

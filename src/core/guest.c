@@ -2013,6 +2013,7 @@ void guest_reset(guest_t *g)
     g->mmap_rx_end = MMAP_RX_INITIAL_END;
     g->mmap_below_image = (guest_span_t) {0};
     g->mmap_above_image = (guest_span_t) {0};
+    g->mmap_above_limit = (guest_span_t) {0};
     g->mmap_rw_gap_hint = 0;
     g->mmap_rx_gap_hint = 0;
     g->ttbr0 = 0;
@@ -2082,6 +2083,16 @@ int guest_get_used_regions(const guest_t *g,
     if (n < max && above->end > above_start) {
         out[n].offset = above_start;
         out[n].size = above->end - above_start;
+        n++;
+    }
+
+    /* Fixed mappings above mmap_limit, which [MMAP_BASE, mmap_next) misses. */
+    const guest_span_t *above_limit = &g->mmap_above_limit;
+    uint64_t above_limit_start =
+        above_limit->start > g->mmap_next ? above_limit->start : g->mmap_next;
+    if (n < max && above_limit->end > above_limit_start) {
+        out[n].offset = above_limit_start;
+        out[n].size = above_limit->end - above_limit_start;
         n++;
     }
 

@@ -150,6 +150,15 @@ static int overlaps(uintptr_t lo, size_t len, uintptr_t start, uintptr_t end)
     return lo < end && lo + len > start;
 }
 
+/* The test matrix sets HIGHBASE_STACK_END in the elfuse lanes, where the high
+ * layout ends the stack at MMAP_BASE (8 GiB); Linux places the stack elsewhere.
+ */
+static int stack_end_ok(uintptr_t end)
+{
+    const char *check = getenv("HIGHBASE_STACK_END");
+    return !check || !*check || end == 0x200000000UL;
+}
+
 /* The [stack] line of /proc/self/maps, or 0 when there is none. */
 static int stack_range(uintptr_t *start, uintptr_t *end)
 {
@@ -168,6 +177,15 @@ static int stack_range(uintptr_t *start, uintptr_t *end)
     }
     fclose(f);
     return found;
+}
+
+static void test_stack_end(void)
+{
+    TEST("stack ends where the layout puts it");
+    uintptr_t stack_start, stack_end;
+    EXPECT_TRUE(
+        stack_range(&stack_start, &stack_end) && stack_end_ok(stack_end),
+        "stack does not end at 8 GiB");
 }
 
 /* 1 GiB, more than the space between the mmap RX area's start and the image, so
@@ -538,6 +556,49 @@ static void test_execve_low(const char *self)
     EXPECT_TRUE(exited_with(child, EXEC_STATUS), "execve chain failed");
 }
 
+/* Where the window elfuse takes high-VA backing from ends: 16 MiB below the end
+ * of [shim-data]. Linux has no such line, and any address will do there, so
+ * this falls back to the value of a 1 TiB elfuse guest.
+ */
+static uintptr_t backing_top(void)
+{
+    uintptr_t top = 0xfeff000000UL;
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (!f)
+        return top;
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long lo, hi;
+        if (strstr(line, "[shim-data]") &&
+            sscanf(line, "%lx-%lx", &lo, &hi) == 2)
+            top = hi - 0x1000000UL;
+    }
+    fclose(f);
+    return top;
+}
+
+/* A fixed page just under that window's end, above mmap_limit, which the copy
+ * has to send. Last, since a mark raised to it would make every later
+ * region-copy fork send nearly all of the guest's memory.
+ */
+static void test_fixed_near_backing_top(void)
+{
+    TEST("child keeps a fixed page under the high-VA backing window's end");
+    unsigned char *page =
+        mmap((void *) (backing_top() - 4096), 4096, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (page == MAP_FAILED) {
+        FAIL("MAP_FIXED_NOREPLACE under the window's end failed");
+        return;
+    }
+    memset(page, DATA_BYTE, 4096);
+    unsigned char want[4096];
+    memset(want, DATA_BYTE, sizeof(want));
+    EXPECT_TRUE(child_reads(page, want, sizeof(want)),
+                "child lost the fixed page");
+    munmap(page, 4096);
+}
+
 /* The image an execve started gets the layout the first one got: the heap after
  * the image, a break that grows into writable memory, the stack above it, and
  * the range at 0x400000 free.
@@ -554,7 +615,7 @@ static int exec_child_layout_ok(void)
     heap = grown;
     uintptr_t stack_start, stack_end;
     if (!image_intact() || !stack_range(&stack_start, &stack_end) ||
-        stack_start < (uintptr_t) sbrk(0))
+        stack_start < (uintptr_t) sbrk(0) || !stack_end_ok(stack_end))
         return 0;
     void *p = mmap((void *) 0x400000, LOW_HINT_LEN, PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -571,6 +632,7 @@ int main(int argc, char **argv)
     test_link_address();
     test_heap_above_image();
     test_heap();
+    test_stack_end();
 
     /* Before the executable mappings, which would raise the range every later
      * fork copies: about 1 GiB that stays, as the marks never shrink.
@@ -584,6 +646,7 @@ int main(int argc, char **argv)
     test_exec_mappings(argv[0]);
     test_exec_remap(argv[0]);
     test_grandchild();
+    test_fixed_near_backing_top();
 
     SUMMARY("test-highbase-image");
     return fails ? 1 : 0;

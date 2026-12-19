@@ -206,6 +206,8 @@ _Static_assert(THREAD_SLOT_KEPT(futex_park_cond),
                "futex_park_cond is cleared by the memset");
 _Static_assert(THREAD_SLOT_KEPT(futex_kick),
                "futex_kick is cleared by the memset");
+_Static_assert(THREAD_SLOT_KEPT(futex_park_word),
+               "futex_park_word is cleared by the memset");
 
 /* Clear a slot that thread_alloc is about to hand to a new thread.
  *

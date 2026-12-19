@@ -1124,8 +1124,13 @@ int fork_ipc_recv_process_state(int ipc_fd,
      * earlier fork. New mappings added in this process start unmarked through
      * guest_region_add_ex_owned[_gpa].
      */
-    for (int i = 0; i < g->nregions; i++)
+    for (int i = 0; i < g->nregions; i++) {
         g->regions[i].inherited_at_fork = true;
+        /* Release: pairs with futex_word_is_shared's acquire load. */
+        if (g->regions[i].shared)
+            atomic_store_explicit(&g->has_shared_region, true,
+                                  memory_order_release);
+    }
     guest_reseed_next_vma_id(g);
     g->regions_tracker_stale =
         (regions_tracker_stale != 0) || (num_guest_regions > recv_regions);

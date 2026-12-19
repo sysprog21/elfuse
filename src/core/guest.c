@@ -2527,6 +2527,10 @@ int guest_region_add_attach_gpa(guest_t *g,
     r->offset = offset;
     guest_region_set_backing(r, owned_backing_fd);
     r->shared = (flags & LINUX_MAP_SHARED) != 0;
+    /* Release: pairs with futex_word_is_shared's acquire load. */
+    if (r->shared)
+        atomic_store_explicit(&g->has_shared_region, true,
+                              memory_order_release);
     r->noreserve =
         (flags & LINUX_MAP_NORESERVE) && (flags & LINUX_MAP_ANONYMOUS);
     r->accounted =
@@ -2936,6 +2940,7 @@ static void guest_region_clear(guest_t *g)
         }
     }
     g->nregions = 0;
+    atomic_store_explicit(&g->has_shared_region, false, memory_order_release);
 
     /* The flag describes the table being discarded here, so it goes with it:
      * execve rebuilds a complete one, and carrying the doubt across meant a new

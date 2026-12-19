@@ -176,6 +176,9 @@ test-futex-wake-nowaiter
 [section] FUTEX_REQUEUE accounting
 test-futex-requeue-account
 
+[section] futex wake across processes
+test-shared-futex-wake
+
 [section] Robust futex tests
 test-robust-futex
 

@@ -134,7 +134,9 @@
  *                                     closes no cycle: a bucket lock holds only
  *                                     another bucket's and a futex_waitv group
  *                                     lock beneath it, and a signal is queued
- *                                     under neither
+ *                                     under neither. futex.c takes mmap_lock
+ *                                     only with no bucket lock held, in
+ *                                     futex_word_is_shared
  *   cwd_lock     (syscall/proc-state.c): cached guest cwd. A leaf on every
  *                                     path but one: proc_acquire_cwd_view
  *                                     returns still holding it, and both

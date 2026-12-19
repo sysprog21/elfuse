@@ -137,6 +137,7 @@ test-guard-page
 test-mmap-hint
 test-mmap-sigbus-efault
 test-brk-stack
+test-mprotect-merge # host_nofile=elfuse-minimum
 
 [section] mremap tests
 test-mremap

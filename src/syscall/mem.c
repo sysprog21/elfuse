@@ -115,6 +115,7 @@ typedef struct {
     uint64_t overlay_end;
     bool backing_ro;
     bool touched;
+    bool accounted;
     bool inherited_at_fork;
     char name[sizeof(((guest_region_t *) 0)->name)];
     uint64_t shm_attach;
@@ -337,13 +338,7 @@ static bool mremap_backings_match(const guest_region_t *a,
 {
     if (a->backing_fd < 0 || b->backing_fd < 0)
         return a->backing_fd < 0 && b->backing_fd < 0;
-    if (a->backing_fd == b->backing_fd)
-        return true;
-
-    struct stat sa, sb;
-    if (fstat(a->backing_fd, &sa) < 0 || fstat(b->backing_fd, &sb) < 0)
-        return false;
-    return sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+    return a->backing_fd == b->backing_fd || guest_regions_same_file(a, b);
 }
 
 typedef struct {
@@ -386,12 +381,16 @@ static int64_t finish_mremap(mremap_source_t *source, int64_t result)
  * records are still one VMA for mremap purposes. The stable vma_id proves that
  * provenance even after another fork changes inherited_at_fork on both records.
  * Reject any boundary with a different lineage so unrelated adjacent mappings
- * cannot be copied as one source.
+ * cannot be copied as one source. A charge boundary counts only below
+ * @charge_end, the end of the part the call grows or moves: an in-place shrink
+ * or a same-size call moves nothing, and an MREMAP_FIXED shrink drops its tail
+ * first, as Linux mremap_to does.
  */
 static int find_mremap_source(const guest_t *g,
                               uint64_t start,
                               uint64_t size,
                               bool collect_segments,
+                              uint64_t charge_end,
                               mremap_source_t *source)
 {
     uint64_t end = start + size;
@@ -421,6 +420,8 @@ static int find_mremap_source(const guest_t *g,
             if (previous->end != r->start || previous->prot != r->prot ||
                 previous->flags != r->flags || previous->shared != r->shared ||
                 previous->noreserve != r->noreserve ||
+                (r->start < charge_end &&
+                 previous->accounted != r->accounted) ||
                 previous->backing_ro != r->backing_ro ||
                 strcmp(previous->name, r->name) != 0 ||
                 !mremap_backings_match(previous, r))
@@ -520,6 +521,7 @@ typedef struct {
     int tail_backing_fd;
     char name[sizeof(((guest_region_t *) 0)->name)];
     uint64_t shm_attach;
+    bool accounted;
 } mremap_track_t;
 
 /* Release whatever descriptors the tracker still owns. Idempotent, so a failure
@@ -569,6 +571,7 @@ static bool mremap_track_init(mremap_track_t *track,
         return false;
     str_copy_trunc(track->name, src_reg->name, sizeof(track->name));
     track->shm_attach = src_reg->shm_attach;
+    track->accounted = src_reg->accounted;
 
     if (mremap_track_splits(track, new_size) && track->backing_fd >= 0) {
         track->tail_backing_fd = dup(track->backing_fd);
@@ -583,11 +586,11 @@ static bool mremap_track_init(mremap_track_t *track,
 /* Takes ownership of both tracker descriptors on entry, so every exit below,
  * including the failures, has already accounted for them.
  */
-static int add_mremap_region(guest_t *g,
-                             uint64_t start,
-                             uint64_t old_size,
-                             uint64_t new_size,
-                             mremap_track_t *track)
+static int add_mremap_region_unmerged(guest_t *g,
+                                      uint64_t start,
+                                      uint64_t old_size,
+                                      uint64_t new_size,
+                                      mremap_track_t *track)
 {
     int prot = track->prot;
     int flags = track->flags;
@@ -612,7 +615,8 @@ static int add_mremap_region(guest_t *g,
         }
         if (guest_region_add_attach_gpa(g, start, start + inherited_size, start,
                                         prot, flags, offset, name, backing_fd,
-                                        true, vma_id, track->shm_attach) < 0) {
+                                        true, vma_id, track->shm_attach,
+                                        track->accounted) < 0) {
             if (tail_backing_fd >= 0)
                 close(tail_backing_fd);
             return -1;
@@ -620,7 +624,8 @@ static int add_mremap_region(guest_t *g,
         if (guest_region_add_attach_gpa(
                 g, start + inherited_size, start + new_size,
                 start + inherited_size, prot, flags, offset + inherited_size,
-                name, tail_backing_fd, false, vma_id, track->shm_attach) < 0) {
+                name, tail_backing_fd, false, vma_id, track->shm_attach,
+                track->accounted) < 0) {
             guest_region_remove(g, start, start + inherited_size);
             return -1;
         }
@@ -632,7 +637,7 @@ static int add_mremap_region(guest_t *g,
     return guest_region_add_attach_gpa(
         g, start, start + new_size, start, prot, flags, offset, name,
         backing_fd, inherited_size == new_size && inherited_size > 0, vma_id,
-        track->shm_attach);
+        track->shm_attach, track->accounted);
 }
 
 static void region_clip_overlay(guest_region_t *r)
@@ -1850,6 +1855,42 @@ static void mark_mremap_source_overlay_metadata(guest_t *g,
     }
 }
 
+/* Track an mremap result and stamp it with the source's backing_ro and, for a
+ * range that stays in place (@in_place), the source's overlay ranges and its
+ * opened PROT_NONE pieces. No merge runs until all are stamped:
+ * mark_region_backing_ro and mark_overlay_metadata_range stamp whole regions,
+ * so a piece merged as it was added would pass its stamp to the neighbor it
+ * merged with, and a piece still without its stamp would not merge with
+ * neighbors that have it.
+ */
+static int add_mremap_region(guest_t *g,
+                             uint64_t start,
+                             uint64_t old_size,
+                             uint64_t new_size,
+                             mremap_track_t *track,
+                             bool backing_ro,
+                             const mremap_source_t *in_place)
+{
+    g->regions_merge_deferred = true;
+    int err = add_mremap_region_unmerged(g, start, old_size, new_size, track);
+    if (err >= 0) {
+        if (in_place)
+            mark_mremap_source_overlay_metadata(g, in_place);
+        if (backing_ro)
+            mark_region_backing_ro(g, start, start + new_size);
+        for (int i = 0; in_place && i < in_place->nsegments; i++) {
+            const mremap_source_segment_t *segment = &in_place->segments[i];
+            if (segment->touched && track->prot == LINUX_PROT_NONE)
+                mark_region_touched(g, segment->start, segment->end);
+        }
+    }
+    g->regions_merge_deferred = false;
+
+    if (err >= 0)
+        guest_region_merge_range(g, start, start + new_size);
+    return err;
+}
+
 /* Copy each source segment according to its own backing state. Live-overlay
  * bytes must be refreshed from the file after the overlay is removed; private
  * fork-grown bytes remain in the slab and must be copied from their GPA.
@@ -2037,6 +2078,7 @@ static int capture_region_snapshots(guest_t *g,
         snap->vma_id = r->vma_id;
         snap->prot = r->prot;
         snap->touched = r->touched;
+        snap->accounted = r->accounted;
         snap->flags = r->flags;
         snap->offset = r->offset;
         snap->backing_fd = -1;
@@ -2117,8 +2159,8 @@ static int restore_snapshot_overlays_in_place(guest_t *g,
 
 static bool snapshot_has_materialized_ptes(const region_snapshot_t *snap)
 {
-    return snap->prot != LINUX_PROT_NONE &&
-           (snap->flags & LINUX_MAP_NORESERVE) == 0;
+    const int lazy = LINUX_MAP_NORESERVE | LINUX_MAP_ANONYMOUS;
+    return snap->prot != LINUX_PROT_NONE && (snap->flags & lazy) != lazy;
 }
 
 static int restore_snapshot_page_tables(guest_t *g,
@@ -2166,7 +2208,9 @@ static int restore_snapshot_page_tables(guest_t *g,
     return 0;
 }
 
-static int restore_region_snapshots(guest_t *g, region_snapshot_t *snaps, int n)
+static int restore_region_snapshots_unmerged(guest_t *g,
+                                             region_snapshot_t *snaps,
+                                             int n)
 {
     for (int i = 0; i < n; i++) {
         region_snapshot_t *snap = &snaps[i];
@@ -2174,7 +2218,7 @@ static int restore_region_snapshots(guest_t *g, region_snapshot_t *snaps, int n)
                 g, snap->start, snap->end, snap->gpa_base, snap->prot,
                 snap->flags, snap->offset, snap->name[0] ? snap->name : NULL,
                 snap->backing_fd, snap->inherited_at_fork, snap->vma_id,
-                snap->shm_attach) < 0) {
+                snap->shm_attach, snap->accounted) < 0) {
             snap->backing_fd = -1;
             close_region_snapshots(snaps, n);
             return -LINUX_ENOMEM;
@@ -2225,6 +2269,25 @@ static int restore_region_snapshots(guest_t *g, region_snapshot_t *snaps, int n)
     }
 
     return 0;
+}
+
+/* Put the snapshots back as the table held them. Each piece goes back unmerged
+ * and gets its backing_ro, touched and overlay range before any merge runs:
+ * mark_region_backing_ro and mark_overlay_metadata_range stamp whole regions,
+ * so a piece merged early would carry its neighbor's metadata. A restore that
+ * failed part way leaves pieces without their stamps, so they stay unmerged.
+ */
+static int restore_region_snapshots(guest_t *g, region_snapshot_t *snaps, int n)
+{
+    g->regions_merge_deferred = true;
+    int err = restore_region_snapshots_unmerged(g, snaps, n);
+    g->regions_merge_deferred = false;
+
+    if (err == 0) {
+        for (int i = 0; i < n; i++)
+            guest_region_merge_range(g, snaps[i].start, snaps[i].end);
+    }
+    return err;
 }
 
 /* The allocator cursors and gap hints a failed non-fixed mmap has to put back,
@@ -2828,8 +2891,9 @@ static bool heap_piece_is_plain(const guest_region_t *r)
     return r->end > r->start && r->gpa_base == r->start &&
            r->prot == (LINUX_PROT_READ | LINUX_PROT_WRITE) &&
            r->flags == heap_flags && r->backing_fd < 0 && !r->shared &&
-           !r->noreserve && !r->backing_ro && !r->inherited_at_fork &&
-           !region_has_live_overlay(r) && !strcmp(r->name, "[heap]");
+           !r->accounted && !r->noreserve && !r->backing_ro &&
+           !r->inherited_at_fork && !region_has_live_overlay(r) &&
+           !strcmp(r->name, "[heap]");
 }
 
 
@@ -3975,8 +4039,11 @@ static int64_t mmap_tagged(guest_t *g,
     if (is_anon)
         track_flags |= LINUX_MAP_ANONYMOUS;
 
-    /* Preserve MAP_NORESERVE in region metadata before merge checks run. */
-    if (is_noreserve)
+    /* Preserve MAP_NORESERVE in region metadata before merge checks run. A file
+     * mapping keeps it too, so mprotect never charges it, though only an
+     * anonymous one defers its page tables.
+     */
+    if (flags & LINUX_MAP_NORESERVE)
         track_flags |= LINUX_MAP_NORESERVE;
 
     /* MAP_GROWSDOWN marks a stack, which RLIMIT_DATA does not count. */
@@ -4308,7 +4375,7 @@ static int64_t mmap_tagged(guest_t *g,
     if (guest_region_add_attach_gpa(
             g, result_off, result_off + length, result_off, prot, track_flags,
             is_anon ? 0 : (uint64_t) offset, name, owned_backing_fd, false, 0,
-            shm_attach) < 0) {
+            shm_attach, false) < 0) {
         /* Region table was full: undo any host overlay we just installed so the
          * file is not left mmap'd at host_base+ipa with no tracking. Without
          * this, a later operation in that range would memset zeros directly
@@ -4513,16 +4580,9 @@ static int64_t mremap_extend_in_place(guest_t *g,
     /* Update region tracking: remove old, add extended */
     guest_region_remove_reserved(g, old_off, old_off + old_size,
                                  source_remove_fd);
-    if (add_mremap_region(g, old_off, old_size, new_size, &track) < 0)
+    if (add_mremap_region(g, old_off, old_size, new_size, &track,
+                          old_backing_ro, source) < 0)
         return -LINUX_ENOMEM;
-    mark_mremap_source_overlay_metadata(g, source);
-    if (old_backing_ro)
-        mark_region_backing_ro(g, old_off, old_off + new_size);
-    for (int i = 0; i < source->nsegments; i++) {
-        const mremap_source_segment_t *segment = &source->segments[i];
-        if (segment->touched && track.prot == LINUX_PROT_NONE)
-            mark_region_touched(g, segment->start, segment->end);
-    }
 
     mmap_raise_mark(g, old_off, old_off + new_size,
                     prot_is_exec_only(track.prot));
@@ -4793,8 +4853,13 @@ int64_t sys_mremap(guest_t *g,
     mremap_source_t source;
     bool collect_source_segments =
         old_size != new_size || (flags & LINUX_MREMAP_FIXED);
-    int source_err = find_mremap_source(g, old_off, old_size,
-                                        collect_source_segments, &source);
+    uint64_t charge_end = old_off;
+    if (flags & LINUX_MREMAP_FIXED)
+        charge_end += new_size < old_size ? new_size : old_size;
+    else if (new_size > old_size)
+        charge_end += old_size;
+    int source_err = find_mremap_source(
+        g, old_off, old_size, collect_source_segments, charge_end, &source);
     if (source_err < 0)
         return source_err;
     const guest_region_t *src_reg = source.first;
@@ -4962,15 +5027,13 @@ int64_t sys_mremap(guest_t *g,
                 g->mmap_rx_gap_hint = old_off;
         }
 
-        if (add_mremap_region(g, new_off, old_size, new_size, &move.track) <
-            0) {
+        if (add_mremap_region(g, new_off, old_size, new_size, &move.track,
+                              source_backing_ro, NULL) < 0) {
             (void) restore_region_snapshots(g, move.dest_snaps,
                                             move.dest_nsnaps);
             mremap_move_dispose(&move);
             return finish_mremap(&source, -LINUX_ENOMEM);
         }
-        if (source_backing_ro)
-            mark_region_backing_ro(g, new_off, new_off + new_size);
         mmap_raise_mark(g, new_off, new_off + new_size,
                         prot_is_exec_only(move.track.prot));
         mremap_move_dispose(&move);
@@ -5062,10 +5125,9 @@ int64_t sys_mremap(guest_t *g,
             g->mmap_rx_gap_hint = old_off;
 
         /* Track new region */
-        if (add_mremap_region(g, new_off, old_size, new_size, &track) < 0)
+        if (add_mremap_region(g, new_off, old_size, new_size, &track,
+                              source_backing_ro, NULL) < 0)
             return finish_mremap(&source, -LINUX_ENOMEM);
-        if (source_backing_ro)
-            mark_region_backing_ro(g, new_off, new_off + new_size);
 
         mmap_raise_mark(g, new_off, new_off + new_size,
                         prot_is_exec_only(track.prot));
@@ -5634,16 +5696,6 @@ int64_t sys_mprotect(guest_t *g, uint64_t addr, uint64_t length, int prot)
 
 /* msync helpers. */
 
-static int same_backing_file(int fd_a, int fd_b)
-{
-    if (fd_a < 0 || fd_b < 0)
-        return 0;
-    struct stat st_a, st_b;
-    if (fstat(fd_a, &st_a) < 0 || fstat(fd_b, &st_b) < 0)
-        return 0;
-    return st_a.st_dev == st_b.st_dev && st_a.st_ino == st_b.st_ino;
-}
-
 int64_t pwrite_all_at(int fd,
                       const uint8_t *src,
                       uint64_t len,
@@ -5697,7 +5749,7 @@ static int64_t sync_shared_aliases_range(guest_t *g,
                 continue;
             if (!(src->prot & LINUX_PROT_WRITE))
                 continue;
-            if (!same_backing_file(backing_fd, src->backing_fd))
+            if (!guest_backing_same_file(backing_fd, src->backing_fd))
                 continue;
 
             uint64_t region_file_start = src->offset;
@@ -5894,7 +5946,7 @@ int64_t sys_msync(guest_t *g, uint64_t addr, uint64_t length, int flags)
              */
             bool already_queued = false;
             for (int k = 0; k < fsync_count; k++) {
-                if (same_backing_file(r->backing_fd, fsync_fds[k])) {
+                if (guest_backing_same_file(r->backing_fd, fsync_fds[k])) {
                     already_queued = true;
                     break;
                 }
@@ -5935,7 +5987,7 @@ int64_t sys_msync(guest_t *g, uint64_t addr, uint64_t length, int flags)
              */
             if (dst == r || dst->overlay_active)
                 continue;
-            if (!same_backing_file(r->backing_fd, dst->backing_fd))
+            if (!guest_backing_same_file(r->backing_fd, dst->backing_fd))
                 continue;
 
             int64_t refresh_err =
@@ -6204,7 +6256,7 @@ int mmap_fork_prepare_anon_shared_locked(guest_t *g,
         mark_overlay_metadata_range(g, start, end, start, start + aligned_len);
         for (int k = 0; k < n_regions; k++) {
             guest_region_t *r = &g->regions[region_idxs[k]];
-            r->backing_fd = dup_fds[k];
+            guest_region_set_backing(r, dup_fds[k]);
             r->offset = file_off + (r->start - start);
         }
         close(fd);
@@ -6289,7 +6341,7 @@ int mmap_fork_abort_anon_shared(guest_t *g,
             r->prot = snap->prot;
             r->flags = snap->flags;
             r->offset = snap->offset;
-            r->backing_fd = snap->backing_fd;
+            guest_region_set_backing(r, snap->backing_fd);
             snap->backing_fd = -1;
             r->overlay_active = snap->overlay_active;
             r->overlay_start = snap->overlay_start;

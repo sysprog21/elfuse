@@ -2157,6 +2157,8 @@ static bool regions_mergeable_layout(const guest_region_t *a,
         return false;
     if (a->backing_fd != b->backing_fd)
         return false;
+    if (a->accounted != b->accounted)
+        return false;
 
     /* Do not merge noreserve with non-noreserve: the noreserve flag controls
      * lazy page fault behavior and merging would either lose the flag
@@ -2192,14 +2194,76 @@ static bool regions_mergeable_layout(const guest_region_t *a,
     return a->offset + (a->end - a->start) == b->offset;
 }
 
+/* Whether making a private file region writable charges it. MAP_NORESERVE
+ * exempts it, as VM_NORESERVE does on Linux under the default overcommit
+ * (accountable_mapping in mm/vma.c, mprotect_fixup in mm/mprotect.c).
+ */
+static bool region_chargeable(const guest_region_t *r)
+{
+    return !r->shared && !(r->flags & LINUX_MAP_NORESERVE);
+}
+
+bool guest_backing_same_file(int fd_a, int fd_b)
+{
+    if (fd_a < 0 || fd_b < 0)
+        return false;
+    struct stat sa, sb;
+    return fstat(fd_a, &sa) == 0 && fstat(fd_b, &sb) == 0 &&
+           sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
+}
+
+void guest_region_set_backing(guest_region_t *r, int fd)
+{
+    struct stat st;
+    bool known = fd >= 0 && fstat(fd, &st) == 0;
+    r->backing_fd = fd;
+    r->backing_dev = known ? st.st_dev : 0;
+    r->backing_ino = known ? st.st_ino : 0;
+}
+
+bool guest_regions_same_file(const guest_region_t *a, const guest_region_t *b)
+{
+    return a->backing_fd >= 0 && b->backing_fd >= 0 && a->backing_ino &&
+           a->backing_ino == b->backing_ino && a->backing_dev == b->backing_dev;
+}
+
 /* touched is compared here and not in the layout check: an opened and an
  * unopened reservation side by side are still one VMA to mremap, so the new one
  * adopts its neighbor's vma_id, and the two merge once both have been opened.
+ *
+ * Pieces of one file mapping own a descriptor each, duplicated when the tracker
+ * split them, so their descriptor numbers differ while the file and the offsets
+ * run on. Linux keeps such pieces as one VMA whenever their flags agree
+ * (vma_modify_flags in mm/vma.c, from mprotect_fixup), and a loader that sets
+ * the protection of an image page by page counts on it. Within one lineage the
+ * descriptors are duplicates of the mapping's own, and the merge closes the one
+ * it drops. The offsets are compared here as well: the layout check skips them
+ * for MAP_ANONYMOUS, but an anonymous MAP_SHARED mapping that fork gave a file
+ * has real ones, and mremap can move two of its pieces side by side.
  */
 static bool regions_mergeable(const guest_region_t *a, const guest_region_t *b)
 {
-    return a->vma_id == b->vma_id && a->touched == b->touched &&
-           regions_mergeable_layout(a, b);
+    if (a->vma_id != b->vma_id || a->touched != b->touched)
+        return false;
+    if (a->backing_fd < 0 || b->backing_fd < 0 ||
+        a->backing_fd == b->backing_fd)
+        return regions_mergeable_layout(a, b);
+
+    guest_region_t same = *b;
+    same.backing_fd = a->backing_fd;
+    return regions_mergeable_layout(a, &same) &&
+           a->offset + (a->end - a->start) == b->offset &&
+           guest_regions_same_file(a, b);
+}
+
+/* Close the descriptor of a region a merge is about to drop, unless the region
+ * that stays holds the same one.
+ */
+static void region_drop_backing(const guest_region_t *kept,
+                                const guest_region_t *dropped)
+{
+    if (dropped->backing_fd >= 0 && dropped->backing_fd != kept->backing_fd)
+        close(dropped->backing_fd);
 }
 
 /* First region whose start is >= start. regions[] is sorted by start. */
@@ -2241,11 +2305,12 @@ int guest_region_first_end_above(const guest_t *g, uint64_t addr)
  */
 static void try_merge_right(guest_t *g, int i)
 {
-    if (i + 1 >= g->nregions)
+    if (g->regions_merge_deferred || i + 1 >= g->nregions)
         return;
     if (!regions_mergeable(&g->regions[i], &g->regions[i + 1]))
         return;
 
+    region_drop_backing(&g->regions[i], &g->regions[i + 1]);
     g->regions[i].end = g->regions[i + 1].end;
     memmove(&g->regions[i + 1], &g->regions[i + 2],
             (g->nregions - i - 2) * sizeof(guest_region_t));
@@ -2257,7 +2322,7 @@ static void try_merge_right(guest_t *g, int i)
  */
 static void try_merge_left(guest_t *g, int i)
 {
-    if (i <= 0 || i >= g->nregions)
+    if (g->regions_merge_deferred || i <= 0 || i >= g->nregions)
         return;
     /* cppcheck-suppress arrayIndexOutOfBoundsCond
      * nregions is bounded by GUEST_MAX_REGIONS so i is in range.
@@ -2265,10 +2330,24 @@ static void try_merge_left(guest_t *g, int i)
     if (!regions_mergeable(&g->regions[i - 1], &g->regions[i]))
         return;
 
+    region_drop_backing(&g->regions[i - 1], &g->regions[i]);
     g->regions[i - 1].end = g->regions[i].end;
     memmove(&g->regions[i], &g->regions[i + 1],
             (g->nregions - i - 1) * sizeof(guest_region_t));
     g->nregions--;
+}
+
+void guest_region_merge_range(guest_t *g, uint64_t start, uint64_t end)
+{
+    int i = guest_region_first_end_above(g, start);
+    if (i > 0)
+        i--;
+    while (i + 1 < g->nregions && g->regions[i + 1].start <= end) {
+        int before = g->nregions;
+        try_merge_right(g, i);
+        if (g->nregions == before)
+            i++;
+    }
 }
 
 int guest_region_add(guest_t *g,
@@ -2398,7 +2477,7 @@ int guest_region_add_ex_owned_gpa(guest_t *g,
 {
     return guest_region_add_attach_gpa(g, start, end, gpa_base, prot, flags,
                                        offset, name, owned_backing_fd,
-                                       inherited_at_fork, vma_id, 0);
+                                       inherited_at_fork, vma_id, 0, false);
 }
 
 int guest_region_add_attach_gpa(guest_t *g,
@@ -2412,7 +2491,8 @@ int guest_region_add_attach_gpa(guest_t *g,
                                 int owned_backing_fd,
                                 bool inherited_at_fork,
                                 uint64_t vma_id,
-                                uint64_t shm_attach)
+                                uint64_t shm_attach,
+                                bool accounted)
 {
     if (g->nregions >= GUEST_MAX_REGIONS) {
         log_error(
@@ -2445,9 +2525,13 @@ int guest_region_add_attach_gpa(guest_t *g,
     r->touched = prot != LINUX_PROT_NONE;
     r->flags = flags;
     r->offset = offset;
-    r->backing_fd = owned_backing_fd;
+    guest_region_set_backing(r, owned_backing_fd);
     r->shared = (flags & LINUX_MAP_SHARED) != 0;
-    r->noreserve = (flags & LINUX_MAP_NORESERVE) != 0;
+    r->noreserve =
+        (flags & LINUX_MAP_NORESERVE) && (flags & LINUX_MAP_ANONYMOUS);
+    r->accounted =
+        accounted || (owned_backing_fd >= 0 && region_chargeable(r) &&
+                      (prot & LINUX_PROT_WRITE));
     r->backing_ro = false;
     r->inherited_at_fork = inherited_at_fork;
     r->shm_attach = shm_attach;
@@ -2824,6 +2908,15 @@ void guest_region_set_prot(guest_t *g, uint64_t start, uint64_t end, int prot)
      * right-to-left so index shifts do not invalidate earlier indices.
      */
     if (first_modified >= 0) {
+        /* A private file mapping made writable stays charged from here on. */
+        if (prot & LINUX_PROT_WRITE) {
+            for (int i = first_modified; i <= last_modified; i++) {
+                if (g->regions[i].backing_fd >= 0 &&
+                    region_chargeable(&g->regions[i]))
+                    g->regions[i].accounted = true;
+            }
+        }
+
         /* Merge last modified with its right neighbor */
         try_merge_right(g, last_modified);
         /* Merge adjacent modified regions (right to left) */

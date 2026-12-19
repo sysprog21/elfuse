@@ -8,6 +8,11 @@
  *   1. /proc/self/auxv contains AT_EXECFN, AT_RANDOM, and AT_HWCAP
  *   2. /proc/self/auxv matches getauxval() after execve()
  *   3. /proc/self/environ reflects the replacement image after execve()
+ *   4. AArch64 AFP agrees across AT_HWCAP2 and MMFR1, and exec resets FPCR and
+ * FPSR.IOC
+ *
+ * On a known AFP-capable AArch64 guest, --require-afp also requires the
+ * advertised feature to be present after exec.
  */
 
 #include <stdbool.h>
@@ -54,7 +59,7 @@ static bool find_auxv_word(const uint64_t *buf,
     return false;
 }
 
-static void run_checks(void)
+static void run_checks(bool require_afp, bool hide_afp)
 {
     uint64_t auxv[128];
     ssize_t nbytes;
@@ -90,6 +95,40 @@ static void run_checks(void)
                     proc_hwcap == getauxval(AT_HWCAP),
                 "procfs auxv differs from live auxv");
 
+#ifdef __aarch64__
+    uint64_t fpcr, fpsr;
+    __asm__ volatile("mrs %0, fpcr\n\tmrs %1, fpsr" : "=r"(fpcr), "=r"(fpsr));
+    TEST("procfs exec: FPCR and FPSR.IOC reset");
+    EXPECT_TRUE(fpcr == 0 && !(fpsr & 1), "FPCR or FPSR.IOC survived exec");
+
+    if (getauxval(AT_HWCAP2) & (1UL << 20)) {
+        TEST("procfs exec: FPCR.AH is writable");
+        uint64_t readback;
+        __asm__ volatile("msr fpcr, %1\n\tmrs %0, fpcr\n\tmsr fpcr, %2"
+                         : "=&r"(readback)
+                         : "r"(fpcr | 2UL), "r"(fpcr));
+        EXPECT_TRUE(readback == (fpcr | 2UL), "FPCR.AH write failed");
+    }
+    TEST("procfs exec: AFP agrees with AT_HWCAP2");
+    if (!(getauxval(AT_HWCAP) & (1UL << 11))) { /* HWCAP_CPUID */
+        FAIL("HWCAP_CPUID missing");
+    } else if (require_afp && !(getauxval(AT_HWCAP2) & (1UL << 20))) {
+        FAIL("expected AFP on this host");
+    } else if (hide_afp && (getauxval(AT_HWCAP2) & (1UL << 20))) {
+        FAIL("expected AFP to be hidden");
+    } else {
+        uint64_t mmfr1;
+        __asm__ volatile("mrs %0, id_aa64mmfr1_el1" : "=r"(mmfr1));
+        EXPECT_TRUE(((mmfr1 >> 44) & 0xf) == ((getauxval(AT_HWCAP2) >> 20) & 1),
+                    "AFP feature views differ");
+    }
+#else
+    if (require_afp || hide_afp) {
+        TEST("procfs exec: AFP is present");
+        FAIL("AFP requires an AArch64 guest");
+    }
+#endif
+
     TEST("procfs exec: /proc/self/environ refreshed");
     {
         ssize_t n = raw_read_file_nul("/proc/self/environ", buf, sizeof(buf));
@@ -110,10 +149,19 @@ static void run_checks(void)
 
 int main(int argc, char **argv)
 {
-    if (argc > 1 && !strcmp(argv[1], "--check")) {
-        run_checks();
+    bool require_afp = argc > 1 && !strcmp(argv[argc - 1], "--require-afp");
+    bool hide_afp = argc > 1 && !strcmp(argv[argc - 1], "--hide-afp");
+    char *option = require_afp || hide_afp ? argv[--argc] : NULL;
+    if (argc == 2 && !strcmp(argv[1], "--check")) {
+        run_checks(require_afp, hide_afp);
         SUMMARY("test-procfs-exec");
         return fails > 0 ? 1 : 0;
+    }
+
+    if (argc != 1) {
+        fprintf(stderr, "usage: %s [--check] [--require-afp|--hide-afp]\n",
+                argv[0]);
+        return 2;
     }
 
     char self[512];
@@ -124,9 +172,18 @@ int main(int argc, char **argv)
     }
     self[n] = '\0';
 
-    char *child_argv[] = {self, "--check", NULL};
+    char *child_argv[] = {self, "--check", option, NULL};
     char *child_envp[] = {"ELFUSE_PROCFS_AFTER=1", NULL};
 
+#ifdef __aarch64__
+    /* Exercise the advertised control bit and leave a non-default rounding mode
+     * and a sticky exception for exec to clear even without AFP.
+     */
+    uint64_t mode = 1UL << 22;
+    if (getauxval(AT_HWCAP2) & (1UL << 20))
+        mode |= 1UL << 1; /* FPCR.AH */
+    __asm__ volatile("msr fpcr, %0\n\tmsr fpsr, %1" : : "r"(mode), "r"(1UL));
+#endif
     execve(self, child_argv, child_envp);
     perror("execve");
     return 1;

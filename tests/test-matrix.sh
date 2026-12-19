@@ -885,7 +885,11 @@ run_unit_tests()
     test_check "$runner" "test-sysfs-cpu" "0 failed" "$bindir/test-sysfs-cpu"
     test_check "$runner" "test-path-fold" "0 failed" "$bindir/test-path-fold"
     test_rc "$runner" "test-procfs" 0 "$bindir/test-procfs"
-    test_rc "$runner" "test-procfs-exec" 0 "$bindir/test-procfs-exec"
+    if [ "$runner" = run_elfuse ] && [ "$(sysctl -n hw.optional.arm.FEAT_AFP 2> /dev/null)" = 1 ]; then
+        test_rc "$runner" "test-procfs-exec" 0 "$bindir/test-procfs-exec" --require-afp
+    else
+        test_rc "$runner" "test-procfs-exec" 0 "$bindir/test-procfs-exec"
+    fi
     test_rc "$runner" "test-proc-limits" 0 "$bindir/test-proc-limits"
     test_rc "$runner" "test-proc-limits-fakeroot" 0 --fakeroot \
         "$bindir/test-proc-limits"

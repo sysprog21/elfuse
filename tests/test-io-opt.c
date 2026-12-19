@@ -84,6 +84,26 @@ static int splice_stdin_nonblock(void)
     return 0;
 }
 
+/* splice(0, NULL, a pipe, NULL, 64, 0) where fd 0 is a pipe that
+ * tests/test-matrix.sh holds open after writing 5 bytes. The guest did not
+ * create it, so elfuse asks it for data with poll before each read.
+ */
+static int splice_stdin_short(void)
+{
+    int pfd[2];
+    if (pipe(pfd) != 0)
+        return 1;
+    alarm(5);
+    ssize_t rc = splice(0, NULL, pfd[1], NULL, 64, 0);
+    alarm(0);
+    char got[8];
+    if (rc != 5 || read(pfd[0], got, sizeof(got)) != 5 ||
+        memcmp(got, "hello", 5) != 0)
+        return 1;
+    printf("stdin splice: 5 bytes\n");
+    return 0;
+}
+
 static void test_sendfile_fsync_fallocate(io_fixture_t *fx)
 {
     /* Test sendfile */
@@ -625,10 +645,229 @@ static void test_splice_pipe_ends(void)
     }
 }
 
+/* splice(@in, NULL, out, NULL, 64, @flags) while @peer stays open and writes 5
+ * bytes, so the input holds less than the length asked for. out is a new pipe,
+ * or the regular file @file when @file is not NULL. With @late a child writes
+ * the bytes 100 ms after the fork, meant to land while the call waits; a parent
+ * that takes longer than that to reach splice finds them queued, and the leg
+ * then passes without having waited.
+ *
+ * Returns the splice result; -2 on a setup failure, and -3 when out does not
+ * hold "hello" afterwards.
+ */
+static ssize_t splice_short_input(int in,
+                                  int peer,
+                                  int late,
+                                  unsigned int flags,
+                                  const char *file)
+{
+    int pfd[2] = {-1, -1};
+    int out = -1;
+    if (file)
+        out = open(file, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    else if (pipe(pfd) == 0)
+        out = pfd[1];
+    pid_t pid = out >= 0 && late ? fork() : 0;
+    if (late && pid == 0 && out >= 0) {
+        usleep(100000);
+        _exit(write(peer, "hello", 5) == 5 ? 0 : 1);
+    }
+    ssize_t rc = -2;
+    if (out >= 0 && pid >= 0 && (late || write(peer, "hello", 5) == 5)) {
+        /* A hang fails by SIGALRM's default action: under a handler, the
+         * interrupted call would return the 5 bytes it already moved.
+         */
+        alarm(5);
+        rc = splice(in, NULL, out, NULL, 64, flags);
+        alarm(0);
+    }
+    if (pid > 0)
+        waitpid(pid, NULL, 0);
+    char got[8];
+    ssize_t n = -1;
+    if (rc == 5)
+        n = file ? pread(out, got, sizeof(got), 0)
+                 : read(pfd[0], got, sizeof(got));
+    if (rc == 5 && (n != 5 || memcmp(got, "hello", 5) != 0))
+        rc = -3;
+    if (pfd[0] >= 0)
+        close(pfd[0]);
+    if (out >= 0)
+        close(out);
+    if (file)
+        unlink(file);
+    return rc;
+}
+
+static void test_splice_short_input(io_fixture_t *fx)
+{
+    /* splice returns once something has moved and the input has no more:
+     * splice_pipe_to_pipe, and splice_from_pipe_next for a pipe into a file,
+     * stop waiting once they have moved something, and tcp_splice_read and the
+     * AF_UNIX stream read do the same. coreutils cat splices from a pipe whose
+     * write end it holds itself, with a large length, and relies on that short
+     * count to finish. A call that has moved nothing still waits for the first
+     * bytes. The legs "pipe input into a file" and "TCP input with
+     * SPLICE_F_NONBLOCK" are the two probes of issue #470.
+     */
+    TEST("splice returns once the input runs dry");
+    int in[2] = {-1, -1}, sv[2] = {-1, -1};
+    int ls = socket(AF_INET, SOCK_STREAM, 0);
+    int cli = socket(AF_INET, SOCK_STREAM, 0);
+    int srv = -1;
+    struct sockaddr_in sa = {.sin_family = AF_INET,
+                             .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t sl = sizeof(sa);
+    int ok = pipe(in) == 0 && socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0 &&
+             ls >= 0 && cli >= 0 &&
+             bind(ls, (struct sockaddr *) &sa, sl) == 0 && listen(ls, 1) == 0 &&
+             getsockname(ls, (struct sockaddr *) &sa, &sl) == 0 &&
+             connect(cli, (struct sockaddr *) &sa, sl) == 0 &&
+             (srv = accept(ls, NULL, NULL)) >= 0;
+    const char *why = "setup failed";
+    char path[96];
+    snprintf(path, sizeof(path), "%s/short-input.bin", fx->tmpdir);
+
+    if (ok) {
+        why = "pipe input";
+        ok = splice_short_input(in[0], in[1], 0, 0, NULL) == 5;
+    }
+    if (ok) {
+        why = "pipe input written late";
+        ok = splice_short_input(in[0], in[1], 1, 0, NULL) == 5;
+    }
+    if (ok) {
+        why = "pipe input into a file";
+        ok = splice_short_input(in[0], in[1], 0, 0, path) == 5;
+    }
+    if (ok) {
+        why = "AF_UNIX input";
+        ok = splice_short_input(sv[0], sv[1], 0, 0, NULL) == 5;
+    }
+    if (ok) {
+        why = "AF_UNIX input written late";
+        ok = splice_short_input(sv[0], sv[1], 1, 0, NULL) == 5;
+    }
+    if (ok) {
+        why = "TCP input";
+        ok = splice_short_input(srv, cli, 0, 0, NULL) == 5;
+    }
+    if (ok) {
+        why = "TCP input written late";
+        ok = splice_short_input(srv, cli, 1, 0, NULL) == 5;
+    }
+    if (ok) {
+        why = "TCP input with SPLICE_F_NONBLOCK";
+        ok = splice_short_input(srv, cli, 0, SPLICE_F_NONBLOCK, NULL) == 5;
+    }
+    if (ok)
+        PASS();
+    else
+        FAIL(why);
+
+    int fds[] = {in[0], in[1], sv[0], sv[1], ls, cli, srv};
+    for (size_t i = 0; i < sizeof(fds) / sizeof(fds[0]); i++)
+        if (fds[i] >= 0)
+            close(fds[i]);
+}
+
+/* What a fresh pipe holds: 16 pages, so 64 KiB with 4 KiB pages and 256 KiB
+ * with 16 KiB pages.
+ */
+static size_t pipe_capacity(int fd)
+{
+    int sz = fcntl(fd, F_GETPIPE_SZ);
+    return sz > 0 ? (size_t) sz : 64 * 1024;
+}
+
+/* splice(@fd, @off_in, a new pipe, NULL, @len, 0) when @fd holds @len bytes
+ * from offset 0, twice what the pipe takes, and nobody reads the pipe. With
+ * @off_in NULL the call reads at the file's offset; otherwise at *@off_in,
+ * which starts at 0.
+ *
+ * Returns NULL when the call moved part of @len and every end agrees on that
+ * count, otherwise what went wrong.
+ */
+static const char *splice_file_to_full_pipe(int fd, loff_t *off_in, size_t len)
+{
+    int pfd[2];
+    if (lseek(fd, 0, SEEK_SET) != 0 || pipe(pfd) != 0)
+        return "setup failed";
+
+    /* A hang fails by SIGALRM's default action: under a handler, the
+     * interrupted call would return the bytes it already moved, which passes
+     * every check below.
+     */
+    alarm(5);
+    ssize_t rc = splice(fd, off_in, pfd[1], NULL, len, 0);
+    alarm(0);
+    off_t pos = lseek(fd, 0, SEEK_CUR);
+    int queued = -1;
+    const char *why = NULL;
+    if (rc <= 0 || (size_t) rc >= len)
+        why = "not a short count";
+    else if (!off_in && pos != rc)
+        why = "file offset does not match the count";
+    else if (off_in && (*off_in != rc || pos != 0))
+        why = "off_in does not match the count, or the file offset moved";
+    else if (ioctl(pfd[0], FIONREAD, &queued) != 0 || queued != rc)
+        why = "pipe does not hold the count";
+    close(pfd[0]);
+    close(pfd[1]);
+    return why;
+}
+
+static void test_splice_file_to_full_pipe(io_fixture_t *fx)
+{
+    /* A blocking splice from a file into a pipe nobody reads returns once the
+     * pipe is full: splice_file_to_pipe reads once, capped at the room the pipe
+     * has, so the call moves part of the length instead of waiting. The file
+     * holds twice what the pipe takes (F_GETPIPE_SZ: 16 pages on Linux), so the
+     * count is short whatever the page size.
+     */
+    TEST("splice from a file stops at a full pipe");
+    static char chunk[64 * 1024];
+    memset(chunk, 'x', sizeof(chunk));
+    char path[96];
+    snprintf(path, sizeof(path), "%s/full-pipe.bin", fx->tmpdir);
+    int probe[2] = {-1, -1};
+    int fd = open(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+    int ok = fd >= 0 && pipe(probe) == 0;
+    size_t len = ok ? 2 * pipe_capacity(probe[1]) : 0;
+    for (size_t put = 0; ok && put < len; put += sizeof(chunk))
+        ok = write(fd, chunk, sizeof(chunk)) == (ssize_t) sizeof(chunk);
+    const char *leg = "setup";
+    const char *why = ok ? NULL : "failed";
+    loff_t off = 0;
+    if (!why) {
+        leg = "file offset";
+        why = splice_file_to_full_pipe(fd, NULL, len);
+    }
+    if (!why) {
+        leg = "off_in";
+        why = splice_file_to_full_pipe(fd, &off, len);
+    }
+    char msg[128];
+    snprintf(msg, sizeof(msg), "%s: %s", leg, why ? why : "");
+    if (why)
+        FAIL(msg);
+    else
+        PASS();
+    if (probe[0] >= 0) {
+        close(probe[0]);
+        close(probe[1]);
+    }
+    if (fd >= 0)
+        close(fd);
+    unlink(path);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "stdin") == 0)
         return splice_stdin_nonblock();
+    if (argc > 1 && strcmp(argv[1], "stdin-short") == 0)
+        return splice_stdin_short();
 
     io_fixture_t fx = {.tmpdir = "/tmp/elfuse-io-opt-XXXXXX"};
     if (!mkdtemp(fx.tmpdir)) {
@@ -659,6 +898,8 @@ int main(int argc, char **argv)
     test_append_output(&fx);
     test_splice_nonblock(&fx);
     test_splice_pipe_ends();
+    test_splice_short_input(&fx);
+    test_splice_file_to_full_pipe(&fx);
 
     /* Cleanup. The other three fixtures are unlinked by the blocks that make
      * them, so only these two are left for rmdir to trip over.

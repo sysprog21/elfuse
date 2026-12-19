@@ -4576,7 +4576,8 @@ int64_t sys_splice(guest_t *g,
      * write then failed to place. A pipe output is asked for room before each
      * read instead. The check reserves nothing: another writer that fills the
      * pipe before the write leaves the write blocked, where Linux holds the
-     * pipe lock across both.
+     * pipe lock across both. Once the first chunk has landed, the loop sets
+     * both flags for every input, whatever was decided here.
      */
     struct stat in_sb, out_sb;
     bool in_fifo = fstat(st.in_hfd, &in_sb) == 0 && S_ISFIFO(in_sb.st_mode);
@@ -4671,6 +4672,16 @@ int64_t sys_splice(guest_t *g,
         total += splice_drain_chunk(&st, buf, (size_t) r, &f);
         if (f.stop)
             goto done;
+
+        /* Something has moved, so splice now returns the count instead of
+         * waiting for more input or for room in an output pipe:
+         * splice_from_pipe_next stops waiting for an empty pipe once
+         * num_spliced is nonzero, and a socket input and splice_pipe_to_pipe do
+         * the same. EAGAIN from either end then ends the transfer, and the
+         * count outranks it at done.
+         */
+        nonblock = true;
+        st.in_st.call_nonblock = true;
     }
 
 done:

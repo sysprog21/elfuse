@@ -574,8 +574,9 @@ int fd_get_type(int guest_fd);
  * rides along so a write path can reject a sealed memfd from the state it
  * pinned, rather than from a second lookup that may describe another file.
  * call_nonblock is never read from the table: a caller sets it on its own copy
- * when the syscall itself asks for a nonblocking transfer (SPLICE_F_NONBLOCK),
- * whatever mode the description carries.
+ * when the transfer must not wait, whatever mode the description carries: the
+ * syscall asks for it (SPLICE_F_NONBLOCK, or splice on an O_NONBLOCK pipe end),
+ * or splice has already moved bytes.
  */
 typedef struct {
     int type;

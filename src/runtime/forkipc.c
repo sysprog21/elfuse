@@ -171,6 +171,7 @@ static int fork_child_restore_layout(guest_t *g, const ipc_header_t *hdr)
     g->mmap_rx_end = hdr->mmap_rx_end;
     g->mmap_below_image = hdr->mmap_below_image;
     g->mmap_above_image = hdr->mmap_above_image;
+    g->mmap_above_limit = hdr->mmap_above_limit;
 
     /* Restore rosetta placement so the non-identity page-table entries that
      * came across in the memory transfer continue to resolve. ttbr1 points at
@@ -1962,6 +1963,7 @@ static void fork_build_header(const guest_t *g,
         .mmap_rx_end = g->mmap_rx_end,
         .mmap_below_image = g->mmap_below_image,
         .mmap_above_image = g->mmap_above_image,
+        .mmap_above_limit = g->mmap_above_limit,
         .uid = proc_get_uid(),
         .euid = proc_get_euid(),
         .suid = proc_get_suid(),

@@ -29,9 +29,10 @@
 #define PREVIOUS_ELFU_MAGIC 0x454C4655U
 #define PREVIOUS_ELFZ_MAGIC 0x454C465AU
 #define PREVIOUS_ELFX_MAGIC 0x454C4658U
+#define PREVIOUS_ELFW_MAGIC 0x454C4657U
 
-_Static_assert(FORK_IPC_PROTOCOL_MAGIC == 0x454C4657U,
-               "fork IPC protocol magic must remain ELFW until the next "
+_Static_assert(FORK_IPC_PROTOCOL_MAGIC == 0x454C4661U,
+               "fork IPC protocol magic must remain ELFa until the next "
                "incompatible wire-format change");
 _Static_assert(IPC_MAGIC_HEADER == FORK_IPC_PROTOCOL_MAGIC,
                "header magic must be the protocol identity");
@@ -62,6 +63,8 @@ _Static_assert(FORK_IPC_PROTOCOL_MAGIC != PREVIOUS_ELFZ_MAGIC,
                "peers");
 _Static_assert(FORK_IPC_PROTOCOL_MAGIC != PREVIOUS_ELFX_MAGIC,
                "the region accounted field requires rejecting ELFX peers");
+_Static_assert(FORK_IPC_PROTOCOL_MAGIC != PREVIOUS_ELFW_MAGIC,
+               "the span above mmap_limit requires rejecting ELFW peers");
 _Static_assert(IPC_MAGIC_SENTINEL != FORK_IPC_PROTOCOL_MAGIC,
                "process-state sentinel must not alias the header protocol");
 

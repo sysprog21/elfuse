@@ -181,6 +181,35 @@ run_elfuse_region_copy()
     ELFUSE_FORK_REGION_COPY=1 timeout 30 "$ELFUSE" --verbose "$@" 2>&1
 }
 
+# run_elfuse_region_copy, then one line saying whether every region a fork child
+# received at or above MMAP_BASE (8 GiB) stayed under 4 GiB. A mark raised past
+# mmap_limit makes the region from MMAP_BASE nearly the whole guest, which only
+# a timeout would otherwise catch.
+run_elfuse_region_copy_bounded()
+{
+    run_elfuse_region_copy "$@" | awk '
+        function hex(s,    v, i) {
+            v = 0
+            s = tolower(substr(s, 3))
+            for (i = 1; i <= length(s); i++)
+                v = v * 16 + index("0123456789abcdef", substr(s, i, 1)) - 1
+            return v
+        }
+        { print }
+        /fork-child: region [0-9]+: offset=/ {
+            n++
+            for (i = 1; i <= NF; i++) {
+                if ($i ~ /^offset=/) off = hex(substr($i, 8))
+                if ($i ~ /^size=/) size = hex(substr($i, 6))
+            }
+            if (off >= 8 * 2^30 && size >= 4 * 2^30) {
+                big = 1
+                print "fork-child region over 4 GiB: " $0
+            }
+        }
+        END { if (n && !big) print "fork-child regions above MMAP_BASE under 4 GiB" }'
+}
+
 # Like run_elfuse with --verbose, but prints elfuse's log instead of the guest's
 # output, for a run whose log has to show that a case was reached.
 run_elfuse_log()
@@ -1077,11 +1106,12 @@ run_unit_tests()
     test_rc "$runner" "test-highbase-image" 0 "$bindir/test-highbase-image"
 
     # A fork child logs the regions it receives only on the region-copy path, so
-    # the lane fails if the knob stops reaching it.
+    # the lane fails if the knob stops reaching it, or if a fixed mapping near
+    # the top of the guest raised the mark and the copy grew with it.
     if [ "$runner" = "run_elfuse" ]; then
-        test_check run_elfuse_region_copy \
+        test_check run_elfuse_region_copy_bounded \
             "test-highbase-image (region-copy fork)" \
-            "fork-child: receiving [0-9]+ memory regions" \
+            "fork-child regions above MMAP_BASE under 4 GiB" \
             "$bindir/test-highbase-image"
     fi
 
@@ -1392,6 +1422,10 @@ run_rosetta_x86_64_suites()
         run_summary_suite "rosetta-mremap" \
             bash "${REPO_ROOT}/tests/test-rosetta-mremap.sh" "$ELFUSE" || rc=1
 
+        printf "\nRosetta fixed mappings under the high-VA backing\n"
+        run_summary_suite "rosetta-fixed-high" \
+            bash "${REPO_ROOT}/tests/test-rosetta-fixed-high.sh" "$ELFUSE" || rc=1
+
         printf "\nRosetta unaligned BSS\n"
         run_summary_suite "rosetta-bss" \
             python3 "${REPO_ROOT}/tests/test-rosetta-bss.py" "$ELFUSE" || rc=1
@@ -1399,7 +1433,7 @@ run_rosetta_x86_64_suites()
         local suite
         for suite in rosetta-statics rosetta-alpine rosetta-audit rosetta-jit \
             rosetta-execfd rosetta-glibc rosetta-madvise rosetta-msync \
-            rosetta-mremap rosetta-bss; do
+            rosetta-mremap rosetta-fixed-high rosetta-bss; do
             skip_suite "$suite" "Rosetta translator not installed"
         done
     fi

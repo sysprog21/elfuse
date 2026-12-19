@@ -538,6 +538,49 @@ static void test_execve_low(const char *self)
     EXPECT_TRUE(exited_with(child, EXEC_STATUS), "execve chain failed");
 }
 
+/* Where the window elfuse takes high-VA backing from ends: 16 MiB below the end
+ * of [shim-data]. Linux has no such line, and any address will do there, so
+ * this falls back to the value of a 1 TiB elfuse guest.
+ */
+static uintptr_t backing_top(void)
+{
+    uintptr_t top = 0xfeff000000UL;
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (!f)
+        return top;
+    char line[512];
+    while (fgets(line, sizeof(line), f)) {
+        unsigned long lo, hi;
+        if (strstr(line, "[shim-data]") &&
+            sscanf(line, "%lx-%lx", &lo, &hi) == 2)
+            top = hi - 0x1000000UL;
+    }
+    fclose(f);
+    return top;
+}
+
+/* A fixed page just under that window's end, above mmap_limit, which the copy
+ * has to send. Last, since a mark raised to it would make every later
+ * region-copy fork send nearly all of the guest's memory.
+ */
+static void test_fixed_near_backing_top(void)
+{
+    TEST("child keeps a fixed page under the high-VA backing window's end");
+    unsigned char *page =
+        mmap((void *) (backing_top() - 4096), 4096, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+    if (page == MAP_FAILED) {
+        FAIL("MAP_FIXED_NOREPLACE under the window's end failed");
+        return;
+    }
+    memset(page, DATA_BYTE, 4096);
+    unsigned char want[4096];
+    memset(want, DATA_BYTE, sizeof(want));
+    EXPECT_TRUE(child_reads(page, want, sizeof(want)),
+                "child lost the fixed page");
+    munmap(page, 4096);
+}
+
 /* The image an execve started gets the layout the first one got: the heap after
  * the image, a break that grows into writable memory, the stack above it, and
  * the range at 0x400000 free.
@@ -584,6 +627,7 @@ int main(int argc, char **argv)
     test_exec_mappings(argv[0]);
     test_exec_remap(argv[0]);
     test_grandchild();
+    test_fixed_near_backing_top();
 
     SUMMARY("test-highbase-image");
     return fails ? 1 : 0;

@@ -525,6 +525,12 @@ typedef struct {
      */
     guest_span_t mmap_below_image, mmap_above_image;
 
+    /* What MAP_FIXED or MREMAP_FIXED places at or above mmap_limit, below where
+     * sys_mmap_high_va's backing window ends, for the fork IPC copy, which
+     * [MMAP_BASE, mmap_next) misses. Only widens, like the two spans above.
+     */
+    guest_span_t mmap_above_limit;
+
     /* Gap-finder allocator hints. First free GPA past the last successful mmap
      * in each region; munmap and mremap rewind the hint when a lower address is
      * freed. mprotect does not, since permission changes do not free address

@@ -5141,6 +5141,15 @@ static vcpu_action_t vcpu_handle_canceled_exit(guest_t *g,
     return VCPU_RESUME;
 }
 
+static pthread_once_t vm_profile_once = PTHREAD_ONCE_INIT;
+static bool vm_profile_enabled;
+
+static void resolve_vm_profile(void)
+{
+    const char *v = getenv("ELFUSE_VM_PROFILE");
+    vm_profile_enabled = v && v[0] && strcmp(v, "0") != 0;
+}
+
 /* Unified vCPU execution loop for both main and worker threads.
  *
  * When timeout_sec > 0 (main thread): arms the repeating watchdog timer and
@@ -5210,6 +5219,13 @@ int vcpu_run_loop_with_hooks(hv_vcpu_t vcpu,
         setitimer(ITIMER_REAL, &every, NULL);
     }
 
+    pthread_once(&vm_profile_once, resolve_vm_profile);
+    const bool profile = vm_profile_enabled;
+    int64_t pid = profile ? proc_get_pid() : 0;
+    int64_t tid = profile && current_thread ? thread_tid(current_thread) : pid;
+    uint64_t start_ns = profile ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
+    uint64_t vm_ns = 0, runs = 0;
+
     while (running) {
         /* Check if another thread called exit_group */
         if (proc_exit_group_requested()) {
@@ -5275,7 +5291,12 @@ int vcpu_run_loop_with_hooks(hv_vcpu_t vcpu,
          */
         signal_forget_sigreturn_x8();
 
+        uint64_t entered = profile ? clock_gettime_nsec_np(CLOCK_MONOTONIC) : 0;
         HV_CHECK_CTX(hv_vcpu_run(vcpu), vcpu, g);
+        if (profile) {
+            vm_ns += clock_gettime_nsec_np(CLOCK_MONOTONIC) - entered;
+            runs++;
+        }
         vcpu_exit_seq++;
 
         if (is_main)
@@ -5345,6 +5366,18 @@ int vcpu_run_loop_with_hooks(hv_vcpu_t vcpu,
             exit_code = 128;
             running = false;
         }
+    }
+
+    if (profile) {
+        uint64_t total_ns = clock_gettime_nsec_np(CLOCK_MONOTONIC) - start_ns;
+        fprintf(stderr,
+                "elfuse: vcpu-profile pid=%lld tid=%lld host_pid=%d vcpu=%llu "
+                "runs=%llu "
+                "vm_ns=%llu host_ns=%llu\n",
+                (long long) pid, (long long) tid, getpid(),
+                (unsigned long long) vcpu, (unsigned long long) runs,
+                (unsigned long long) vm_ns,
+                (unsigned long long) (total_ns - vm_ns));
     }
 
     /* Clean up the timeout the run loop armed. Clearing it_interval as well as

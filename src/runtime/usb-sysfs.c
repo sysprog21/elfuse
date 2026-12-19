@@ -51,6 +51,7 @@
 
 #include "debug/log.h"
 #include "runtime/procemu-internal.h"
+#include "syscall/synth-dev.h"
 #include "runtime/procemu.h"
 #include "runtime/usb-desc.h"
 #include "runtime/usb-fixture.h"
@@ -1338,11 +1339,6 @@ static int usb_suffix_normalize(const char *suffix,
     return 1;
 }
 
-/* Synthetic stat identities, mirroring procemu.c's PROC_SYNTH_DEV scheme with a
- * distinct device so /sys/bus/usb nodes never collide with /proc ones.
- */
-#define USB_SYNTH_DEV ((dev_t) 0x5553)
-
 /* st_ino identifies the object, not the spelling that reached it: hashing the
  * caller's path handed /sys/bus/usb/devices and /sys/bus/usb/devices/../devices
  * two different inodes for one directory, which is a thing no filesystem does
@@ -1398,6 +1394,9 @@ static void usb_canon_path(usb_path_kind_t kind,
         out[--n] = '\0';
 }
 
+/* Root owns every entry of the tree, as it owns sysfs and udev's /dev/bus/usb
+ * on Linux.
+ */
 static void fill_synth_dir(struct stat *st, const char *canon)
 {
     memset(st, 0, sizeof(*st));
@@ -1405,8 +1404,8 @@ static void fill_synth_dir(struct stat *st, const char *canon)
     st->st_nlink = 2;
     st->st_dev = USB_SYNTH_DEV;
     st->st_ino = usb_synth_ino(canon);
-    st->st_uid = getuid();
-    st->st_gid = getgid();
+    st->st_uid = 0;
+    st->st_gid = 0;
     st->st_blksize = 4096;
 }
 
@@ -1417,8 +1416,8 @@ static void fill_synth_file(struct stat *st, const char *canon)
     st->st_nlink = 1;
     st->st_dev = USB_SYNTH_DEV;
     st->st_ino = usb_synth_ino(canon);
-    st->st_uid = getuid();
-    st->st_gid = getgid();
+    st->st_uid = 0;
+    st->st_gid = 0;
     st->st_blksize = 4096;
 }
 
@@ -1431,17 +1430,17 @@ static void fill_synth_chardev(struct stat *st,
     /* 0666 rather than udev's root:root 0660 policy: the single-user guest must
      * be able to open its own device nodes, which is what a desktop Linux
      * spells as a uaccess ACL for the seat owner. The owner reported below is
-     * the host user, and the guest's own uid need not equal it, so 0664 left
-     * access(W_OK) answering EACCES for a node that open(O_RDWR) then served --
-     * the two entry points onto one permission question disagreeing. Stage 1
-     * had no writable open to disagree with; stage 2 does.
+     * root, as for the rest of the tree, so 0664 left access(W_OK) answering
+     * EACCES for a node that open(O_RDWR) then served: the two entry points
+     * onto one permission question disagreeing. Stage 1 had no writable open to
+     * disagree with; stage 2 does.
      */
     st->st_mode = S_IFCHR | 0666;
     st->st_nlink = 1;
     st->st_dev = USB_SYNTH_DEV;
     st->st_ino = usb_synth_ino(canon);
-    st->st_uid = getuid();
-    st->st_gid = getgid();
+    st->st_uid = 0;
+    st->st_gid = 0;
 
     /* macOS dev_t encoding (major<<24 | minor); translate_stat converts.
      * Composed in uint32_t: dev_t is a signed 32-bit int here, so shifting

@@ -1860,9 +1860,10 @@ test-path-fold: $(ELFUSE_BIN) $(TEST_DIR)/test-path-fold
 test-usb-sysfs: $(ELFUSE_BIN) $(TEST_DIR)/test-usb-sysfs
 	ELFUSE_USB_FIXTURE=1 $(ELFUSE_BIN) $(TEST_DIR)/test-usb-sysfs
 
-# The search runs need /dev/bus directories at modes 000, 010 and 100, the 010
-# one in the host user's group, and the trap makes them removable again. The
-# first search run is uid 4242, a guest other than the host user that owns them.
+# The search runs need /dev/bus directories at modes 000, 010 and 100, and the
+# trap makes them removable again. The first search run is uid 4242, which stat
+# shows as their owner, since the host user owns them; the root run chowns grp
+# to another user so that its group bit decides.
 ## The /sys ours/not-ours split and the fchdir/cwd containment need a populated
 ## /sys behind the synthetic USB view, so this lane stages a sysroot skeleton
 ## (a net address, a THP knob, a node list) and runs the guest against it with
@@ -1883,7 +1884,6 @@ test-usb-sysfs-sysroot: $(ELFUSE_BIN) $(TEST_DIR)/test-usb-sysfs-sysroot
 		$(TEST_DIR)/test-usb-sysfs-sysroot; \
 	mkdir -p "$$sysroot/dev/bus/other" "$$sysroot/dev/bus/grp" \
 		"$$sysroot/dev/bus/own"; \
-	chgrp "$$(id -g)" "$$sysroot/dev/bus/grp"; \
 	chmod 000 "$$sysroot/dev/bus/other"; \
 	chmod 010 "$$sysroot/dev/bus/grp"; \
 	chmod 100 "$$sysroot/dev/bus/own"; \

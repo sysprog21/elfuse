@@ -824,6 +824,53 @@ static int open_nonblocking_writer(int dirfd,
     }
 }
 
+/* Record the creator of the host file at dirfd/path, which the caller has just
+ * created, when its ids differ from the launch ids the file shows otherwise.
+ * The name is looked up again, so a rename in between misses the record.
+ */
+static void record_created_at(int dirfd, const char *path)
+{
+    struct stat st;
+    if (chown_overlay_creator_differs() &&
+        fstatat(dirfd, path, &st, AT_SYMLINK_NOFOLLOW) == 0)
+        chown_overlay_record_creator(&st);
+}
+
+int open_host_file(int dirfd, const char *path, int flags, mode_t mode)
+{
+    if (!(flags & O_CREAT) || !chown_overlay_creator_differs())
+        return open_nonblocking_writer(dirfd, path, flags, mode);
+
+    struct stat st;
+    for (int tries = 0; tries < 8; tries++) {
+        int fd = open_nonblocking_writer(dirfd, path, flags | O_EXCL, mode);
+        if (fd >= 0) {
+            if (fstat(fd, &st) == 0)
+                chown_overlay_record_creator(&st);
+            return fd;
+        }
+        if ((flags & O_EXCL) || errno != EEXIST)
+            return -1;
+
+        fd = open_nonblocking_writer(dirfd, path, flags & ~O_CREAT, mode);
+        if (fd >= 0 || errno != ENOENT)
+            return fd;
+
+        /* The name is there but leads nowhere: a dangling symlink, which only
+         * an open without O_EXCL creates through. Otherwise the file was
+         * removed between the two opens, and the next round creates it.
+         */
+        if (fstatat(dirfd, path, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+            S_ISLNK(st.st_mode)) {
+            fd = open_nonblocking_writer(dirfd, path, flags, mode);
+            if (fd >= 0 && fstat(fd, &st) == 0)
+                chown_overlay_record_creator(&st);
+            return fd;
+        }
+    }
+    return open_nonblocking_writer(dirfd, path, flags, mode);
+}
+
 /* @walk_flags may hold PATH_TR_CREATE_FOLLOW, which lets the path layer follow
  * a link ending an O_CREAT name, and PATH_TR_NO_MAGICLINKS.
  */
@@ -875,8 +922,7 @@ int64_t sys_openat_path(guest_t *g,
     int flags = translate_open_flags(linux_flags);
     if (!tx.fuse_path && tx.proc_resolved == 0 && dirfd == LINUX_AT_FDCWD &&
         pathp[0] != '/' && !proc_get_sysroot()) {
-        int host_fd =
-            open_nonblocking_writer(AT_FDCWD, tx.host_path, flags, mode);
+        int host_fd = open_host_file(AT_FDCWD, tx.host_path, flags, mode);
         if (host_fd < 0)
             return linux_errno();
 
@@ -1011,8 +1057,7 @@ int64_t sys_openat_path(guest_t *g,
     }
 
     if (dirfd == LINUX_AT_FDCWD) {
-        int host_fd =
-            open_nonblocking_writer(AT_FDCWD, tx.host_path, flags, mode);
+        int host_fd = open_host_file(AT_FDCWD, tx.host_path, flags, mode);
         if (host_fd < 0)
             return linux_errno();
 
@@ -1033,8 +1078,7 @@ int64_t sys_openat_path(guest_t *g,
     if (ref_err < 0)
         return ref_err;
 
-    int host_fd =
-        open_nonblocking_writer(dir_ref.fd, tx.host_path, flags, mode);
+    int host_fd = open_host_file(dir_ref.fd, tx.host_path, flags, mode);
     if (host_fd < 0 && errno == ENOENT) {
         /* Relative walkers (systemd chase() opens one component per openat)
          * step from host-backed directories into synthetic subtrees the host
@@ -3151,6 +3195,7 @@ int64_t sys_mkdirat(guest_t *g, int dirfd, uint64_t path_gva, int mode)
         host_fd_ref_close(&dir_ref);
         return linux_errno();
     }
+    record_created_at(path_translation_dirfd(&tx, &dir_ref), tx.host_path);
 
     host_fd_ref_close(&dir_ref);
     return 0;
@@ -3309,6 +3354,7 @@ int64_t sys_mknodat(guest_t *g, int dirfd, uint64_t path_gva, int mode, int dev)
             host_fd_ref_close(&dir_ref);
             return linux_errno();
         }
+        record_created_at(path_translation_dirfd(&tx, &dir_ref), tx.host_path);
         host_fd_ref_close(&dir_ref);
         return 0;
     }
@@ -3320,6 +3366,9 @@ int64_t sys_mknodat(guest_t *g, int dirfd, uint64_t path_gva, int mode, int dev)
         host_fd_ref_close(&dir_ref);
         if (fd < 0)
             return linux_errno();
+        struct stat st;
+        if (chown_overlay_creator_differs() && fstat(fd, &st) == 0)
+            chown_overlay_record_creator(&st);
         close(fd);
         return 0;
     }
@@ -3491,6 +3540,7 @@ int64_t sys_symlinkat(guest_t *g,
         host_fd_ref_close(&dir_ref);
         return linux_errno();
     }
+    record_created_at(path_translation_dirfd(&tx, &dir_ref), tx.host_path);
 
     host_fd_ref_close(&dir_ref);
     return 0;
@@ -3983,23 +4033,16 @@ static int64_t chown_result(int host_rc,
     if (host_rc < 0 && errno != EPERM)
         return linux_errno();
     if (host_st) {
-        /* cur_uid/cur_gid must be the owner the guest *currently sees*, not the
-         * raw host stat values. The two differ on macOS where the host user UID
-         * (e.g. 501) does not match GUEST_UID (1000), and whenever the file
-         * already has an overlay entry that virtualises its owner.
-         * chown_overlay_set uses cur_uid/cur_gid for both the early-exit no-op
-         * guard and the stale-entry removal guard; passing the physical UID
-         * evaluates those guards in the wrong ID namespace.
-         *
-         * Apply the existing overlay to a temporary copy of the host stat to
-         * obtain the guest-visible owner before forwarding to
-         * chown_overlay_set.
+        /* Compared with the owner the file shows with no recorded entry
+         * (chown_overlay_base_owner), not with what the guest sees now: that
+         * view includes the entry being replaced, so a repeated chown would
+         * remove it.
          */
-        struct stat guest_st = *host_st;
-        chown_overlay_apply(&guest_st);
+        uint32_t base_uid, base_gid;
+        chown_overlay_base_owner(host_st, &base_uid, &base_gid);
         if (chown_overlay_set((uint64_t) host_st->st_dev,
                               (uint64_t) host_st->st_ino, owner, group,
-                              guest_st.st_uid, guest_st.st_gid) < 0) {
+                              base_uid, base_gid) < 0) {
             /* Override allocation failed; reporting success would lie about the
              * post-call stat round-trip. Linux's chown(2) lists ENOMEM among
              * its possible errors for related allocation paths, so surface that
@@ -4108,12 +4151,15 @@ int64_t sys_fchownat(guest_t *g,
      * rather than report a success the next stat() contradicts.
      *
      * Not for grantpt(3): the synthesized stat already reports proc_get_uid(),
-     * so glibc's "chown only when st_uid != getuid()" test is false by
-     * construction and musl's grantpt is a no-op. This exists so that a request
-     * naming some other owner is refused instead of silently lost. The known
-     * divergence is a privileged guest -- login(1) or sshd handing a tty to a
-     * user -- which Linux would allow and which is refused here, because
-     * reporting success without retaining the owner would be the worse lie.
+     * so glibc's "chown only when st_uid != getuid()" test is false and musl's
+     * grantpt is a no-op. When that uid is the host user's but not the launch
+     * uid (--fakeroot, then setuid to the host uid), stat shows the launch uid
+     * instead, and glibc's chown to getuid() names pty_st's own owner, which
+     * this accepts. This exists so that a request naming some other owner is
+     * refused instead of silently lost. The known divergence is a privileged
+     * guest -- login(1) or sshd handing a tty to a user -- which Linux would
+     * allow and which is refused here, because reporting success without
+     * retaining the owner would be the worse lie.
      */
     struct stat pty_st;
     if (proc_pty_slave_stat(tx.intercept_path, &pty_st)) {

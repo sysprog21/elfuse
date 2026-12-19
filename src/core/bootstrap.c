@@ -30,6 +30,7 @@
 #include "runtime/thread.h"
 
 #include "syscall/abi.h"
+#include "syscall/chown-overlay.h"
 #include "syscall/linux-wire.h"
 #include "syscall/fuse.h"
 #include "syscall/internal.h"
@@ -607,6 +608,7 @@ int guest_bootstrap_prepare(guest_t *g,
     t0 = startup_trace_now_ns();
     syscall_init();
     proc_init();
+    chown_overlay_set_owner(proc_get_uid(), proc_get_gid());
     if (!sys_rlimit_init())
         return -1;
 

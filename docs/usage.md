@@ -64,6 +64,35 @@ something other than what was asked for.
 guest's syscalls, so the number the guest sees is elfuse's to choose. The spec is
 numeric, and a bare `UID` sets the group to the same value.
 
+Files follow the same translation. `stat` reports a file the host user owns as
+owned by the user the guest started as, and one in the host user's group as in
+the group it started as, so a file the guest creates belongs to the guest, and a
+later `setuid` does not change who owns it. A process whose effective user or
+group differs from those, such as one that dropped root under `--fakeroot`, owns
+the files it creates: elfuse records its ids at creation. A `chown` the guest
+made still decides what `stat` reports for that file. The owner shown also
+drives the permission checks elfuse makes itself, such as the execute check of
+`execve`, so a guest process that is not root and runs as the user it started as
+is judged by the owner bits of a file the host user owns. Three things differ
+from Linux: a new file in a directory whose group is not the host user's takes
+that group, as macOS assigns it; the records of a forked child do not reach its
+parent; and the records last one run, so a file created by such a process in an
+earlier run shows the starting user. The translation is off when elfuse runs as
+the host's root, and for a file on a FUSE mount, whose daemon reports its own
+owner. A set-user-ID or set-group-ID file the host user owns does not change the
+effective ids even where `stat` shows root as its owner, such as a sysroot `su`
+under `--fakeroot`, because elfuse lets a process that dropped root change the
+mode and the shown owner of the host user's files.
+
+An image marked by `ELFUSE_FAKEROOT_EXEC` runs as root while the guest keeps the
+user it started as, so every file the elevated process tree creates takes a
+record. Each `stat` looks the file up in a table of 512 lists, and each `fork`
+copies the table at 24 bytes a record: a package install that creates 100,000
+files leaves about 200 records on each list and adds 2.4 MB to every `fork` it
+makes after that. At 1,048,576 records elfuse stops recording new files, which
+then show the starting user, and a `chown` that needs a new record fails with
+`ENOMEM`.
+
 `--fakeroot` cannot be combined with a non-root `--user`. Fakeroot starts the guest
 as uid/gid 0, and the setuid permission check grants every id switch on that basis,
 so a guest that reported an unprivileged uid could still call `setuid(0)` at will.

@@ -12,10 +12,11 @@
  *
  * The test re-execs itself, so the matrix points ELFUSE_FAKEROOT_EXEC at this
  * binary. It checks the initial image is unprivileged, that the marked exec
- * lands at uid/gid 0, that root survives the fork into a fresh host process,
- * that another spelling of the same file elevates too (the match is on file
- * identity, not on the pathname), that execveat reaches the same decision, and
- * that a copy of the same program at a different path does not elevate.
+ * lands at uid/gid 0, that a file the elevated image creates belongs to root,
+ * that root survives the fork into a fresh host process, that another spelling
+ * of the same file elevates too (the match is on file identity, not on the
+ * pathname), that execveat reaches the same decision, and that a copy of the
+ * same program at a different path does not elevate.
  *
  * Not covered here: a sysroot lane, where the guest and host spellings of the
  * marked file genuinely differ; a marked path that is a shebang script; and
@@ -103,6 +104,41 @@ static int mode_expect_root(void)
     return CHILD_OK;
 }
 
+/* Exec'd as the ELFUSE_FAKEROOT_EXEC path: a file the image creates belongs to
+ * root, as one made under sudo does on Linux, not to the user the guest started
+ * as, whose ids the host file carries. group_dir is in the host user's group,
+ * which macOS gives a new file there, so the gid check fails without the
+ * record; in /tmp the file would take wheel, gid 0, either way.
+ */
+static int mode_create_as_root(const char *group_dir)
+{
+    if (!group_dir) {
+        fprintf(stderr, "child: no directory of the host user's group\n");
+        return CHILD_BAD;
+    }
+    char path[PATH_MAX];
+    snprintf(path, sizeof(path), "%s/elfuse-fakeroot-exec-owner-XXXXXX",
+             group_dir);
+    int fd = mkstemp(path);
+    if (fd < 0) {
+        perror("child: mkstemp");
+        return CHILD_BAD;
+    }
+    close(fd);
+    struct stat st;
+    int rc = CHILD_OK;
+    if (stat(path, &st) != 0) {
+        perror("child: stat");
+        rc = CHILD_BAD;
+    } else if (st.st_uid != 0 || st.st_gid != 0) {
+        fprintf(stderr, "child: new file owned by %d:%d\n", (int) st.st_uid,
+                (int) st.st_gid);
+        rc = CHILD_BAD;
+    }
+    unlink(path);
+    return rc;
+}
+
 /* Exec'd under any other path: credentials must be untouched. */
 static int mode_expect_unprivileged(void)
 {
@@ -118,13 +154,18 @@ static int mode_expect_unprivileged(void)
  */
 #define CHILD_NO_EXEC 127
 
-/* Run prog with a single mode argument and return its exit status, or -1.
- * use_execveat picks the execveat(AT_EMPTY_PATH) entry point over execve, which
- * hands sys_execve a host path it resolved itself rather than the guest string.
+/* Passed to every child after its mode: the directory test-matrix.sh gives as
+ * argv[1], in the host user's group.
+ */
+static const char *group_dir;
+
+/* Run prog with a mode argument and return its exit status, or -1. use_execveat
+ * picks the execveat(AT_EMPTY_PATH) entry point over execve, which hands
+ * sys_execve a host path it resolved itself rather than the guest string.
  */
 static int run_child_via(const char *prog, const char *mode, int use_execveat)
 {
-    char *argv[] = {(char *) prog, (char *) mode, NULL};
+    char *argv[] = {(char *) prog, (char *) mode, (char *) group_dir, NULL};
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -237,6 +278,9 @@ int main(int argc, char **argv)
         return mode_expect_root();
     if (argc > 1 && !strcmp(argv[1], "expect-unprivileged"))
         return mode_expect_unprivileged();
+    if (argc > 1 && !strcmp(argv[1], "create-as-root"))
+        return mode_create_as_root(argc > 2 ? argv[2] : NULL);
+    group_dir = argc > 1 ? argv[1] : NULL;
 
     const char *marked = getenv("ELFUSE_FAKEROOT_EXEC");
     if (!marked || !*marked) {
@@ -256,6 +300,10 @@ int main(int argc, char **argv)
     TEST("exec of marked path is root");
     EXPECT_EQ(run_child(marked, "expect-root"), CHILD_OK,
               "marked exec did not reach root");
+
+    TEST("a file the marked image creates belongs to root");
+    EXPECT_EQ(run_child(marked, "create-as-root"), CHILD_OK,
+              "the new file did not show root as owner");
 
     /* Cross-process only: run_child forks, and a guest fork is a separate host
      * process with its own identity globals, so this pins that elevation does

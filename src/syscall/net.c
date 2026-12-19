@@ -35,6 +35,7 @@
 #include <netinet/tcp.h>
 #include <sys/uio.h>
 
+#include "syscall/chown-overlay.h"
 #include "syscall/internal.h"
 #include "syscall/net.h"
 #include "syscall/net-abi.h"
@@ -568,8 +569,24 @@ int64_t sys_bind(guest_t *g, int fd, uint64_t addr_gva, uint32_t addrlen)
         host_fd_ref_close(&host_ref);
         return linux_errno();
     }
-    if (absock_idx >= 0)
+    if (absock_idx >= 0) {
         absock_bind_commit(absock_idx);
+    } else if (mac_sa.ss_family == AF_UNIX && chown_overlay_creator_differs()) {
+        /* A path socket is a new file in the guest's tree. sun_path need not
+         * end in a NUL when it fills the field. For a host path too long for
+         * sun_path it names a link net_sockaddr_to_mac made to that path, so
+         * stat follows it: bind follows the link too and fails when the path
+         * exists, so after a successful bind the link leads to the new socket.
+         */
+        const struct sockaddr_un *un = (const struct sockaddr_un *) &mac_sa;
+        char sock_path[sizeof(un->sun_path) + 1];
+        size_t len = strnlen(un->sun_path, sizeof(un->sun_path));
+        memcpy(sock_path, un->sun_path, len);
+        sock_path[len] = '\0';
+        struct stat st;
+        if (len > 0 && stat(sock_path, &st) == 0)
+            chown_overlay_record_creator(&st);
+    }
 
     host_fd_ref_close(&host_ref);
     return 0;

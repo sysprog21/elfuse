@@ -115,6 +115,7 @@ setup_fixtures()
         qemu-*)
             TEST_TMPDIR=$(qemu_exec mktemp -d /tmp/test-matrix.XXXXXX 2> /dev/null)
             qemu_exec sh -c "
+            chmod 755 '${TEST_TMPDIR}' &&
             echo 'hello world' > '${TEST_TMPDIR}/hello.txt' &&
             printf 'cherry\napple\nbanana\n' > '${TEST_TMPDIR}/unsorted.txt' &&
             printf 'line1\nline2\nline3\nline4\nline5\n' > '${TEST_TMPDIR}/lines.txt'
@@ -122,6 +123,12 @@ setup_fixtures()
             ;;
         *)
             TEST_TMPDIR=$(mktemp -d)
+
+            # test-chown-overlay checks the group of a new file here: the host
+            # user's group, which macOS gives files made in this directory. Mode
+            # 755 lets its setuid child in; the qemu branch above does the same.
+            chgrp "$(id -g)" "$TEST_TMPDIR"
+            chmod 755 "$TEST_TMPDIR"
             echo "hello world" > "$TEST_TMPDIR/hello.txt"
             printf 'cherry\napple\nbanana\n' > "$TEST_TMPDIR/unsorted.txt"
             printf 'line1\nline2\nline3\nline4\nline5\n' > "$TEST_TMPDIR/lines.txt"
@@ -314,6 +321,7 @@ QEMU_SKIP="
     test-credentials
     test-credentials-fakeroot
     test-proc-limits-fakeroot
+    test-chown-overlay-fakeroot
     test-fakeroot-exec
     test-setuid-exec
     test-setuid-exec-fakeroot
@@ -378,6 +386,8 @@ QEMU_SKIP="
 #   reference lane runs as genuine root, which has unrestricted privilege.
 # test-proc-limits-fakeroot: the root half of test-proc-limits; the qemu lane
 #   already runs test-proc-limits itself as root.
+# test-chown-overlay-fakeroot: the root half of test-chown-overlay; the qemu
+#   lane already runs test-chown-overlay itself as root.
 # test-fakeroot-exec: ELFUSE_FAKEROOT_EXEC is an elfuse-only escape hatch --
 #   a real kernel has no notion of an executable that turns on fakeroot, so
 #   the marked exec simply stays unprivileged there.
@@ -1187,7 +1197,8 @@ run_unit_tests()
     # The assignment prefix scopes the variable to this one call, so an
     # interrupted run cannot leave it set for anything that follows.
     ELFUSE_FAKEROOT_EXEC="$bindir/test-fakeroot-exec" \
-        test_rc "$runner" "test-fakeroot-exec" 0 "$bindir/test-fakeroot-exec"
+        test_rc "$runner" "test-fakeroot-exec" 0 "$bindir/test-fakeroot-exec" \
+        "$TEST_TMPDIR"
     test_check "$runner" "test-setuid-exec" "all tests passed" \
         "$bindir/test-setuid-exec"
     test_check "$runner" "test-setuid-exec-fakeroot" "all tests passed" \
@@ -1221,7 +1232,10 @@ run_unit_tests()
     test_rc "$runner" "test-scm-creds" 0 "$bindir/test-scm-creds"
 
     printf "\nVirtual chown overlay\n"
-    test_rc "$runner" "test-chown-overlay" 0 "$bindir/test-chown-overlay"
+    test_rc "$runner" "test-chown-overlay" 0 "$bindir/test-chown-overlay" \
+        "$TEST_TMPDIR" "$(id -u)" "$(id -g)"
+    test_rc "$runner" "test-chown-overlay-fakeroot" 0 --fakeroot \
+        "$bindir/test-chown-overlay" "$TEST_TMPDIR" "$(id -u)" "$(id -g)"
 
     printf "\nfchownat AT_EMPTY_PATH\n"
     test_rc "$runner" "test-fchownat-empty-path" 0 "$bindir/test-fchownat-empty-path"

@@ -63,10 +63,29 @@ void proc_set_shim_owned(unsigned char *blob, unsigned int len);
 const unsigned char *proc_get_shim_blob(void);
 unsigned int proc_get_shim_size(void);
 
-/* Store the current ELF binary path for /proc/self/exe emulation. Called from
- * main.c at startup and after execve.
+/* The descriptor of the current image, under a reference count. */
+typedef struct proc_image proc_image_t;
+
+/* Store what /proc/self/exe and the process name report for the current image.
+ * @name is the absolute guest path readlink("/proc/self/exe") returns. @fd is
+ * the descriptor the image was mapped from, as Linux keeps exe_file, so that an
+ * open of /proc/self/exe and a re-exec through it reach that file whatever its
+ * name leads to by then; -1 when there is none. It becomes owned here, and is
+ * closed once the next image has replaced it and no borrower holds it.
+ * @started_as is the path the program was started by, or only the name to use:
+ * its last component, cut to 15 bytes, is the name /proc/<pid>/stat and status
+ * show, as Linux takes it from the execve path. Called at startup, after
+ * execve, and in a fork child.
  */
-void proc_set_elf_path(const char *path);
+void proc_set_elf_path(const char *name, int fd, const char *started_as);
+
+/* proc_set_elf_path for an image that is already counted: @image is a reference
+ * from proc_image_acquire, which becomes owned here, so that an execve that
+ * runs the current image again keeps its descriptor open.
+ */
+void proc_set_elf_image(const char *name,
+                        proc_image_t *image,
+                        const char *started_as);
 
 /* Get the stored ELF binary path.
  *
@@ -83,6 +102,36 @@ const char *proc_get_elf_path(void);
  * consistent.
  */
 bool proc_elf_path_snapshot(char *out, size_t outsz);
+
+/* Copy the process name proc_set_elf_path stored, the same way.
+ *
+ * Returns false, with @out empty, when none is stored or it does not fit.
+ */
+bool proc_comm_snapshot(char *out, size_t outsz);
+
+/* Borrow the descriptor of the current image: take a reference and set *@fd to
+ * the descriptor, which stays open until proc_image_release. Never close it:
+ * closing any descriptor of the image would drop the guest's record locks on
+ * it. Its file offset is shared with every fork relative's, so read it with
+ * pread only.
+ *
+ * Returns the reference, or NULL with *@fd -1 and errno ENOENT when no
+ * descriptor is stored.
+ */
+proc_image_t *proc_image_acquire(int *fd);
+
+/* Drop a reference from proc_image_acquire; the last one closes the descriptor,
+ * or, while the guest still holds a descriptor of the same file, keeps it until
+ * the guest closes one (proc_image_note_close). Keeps errno. NULL is ignored.
+ */
+void proc_image_release(proc_image_t *image);
+
+/* The guest is closing @host_fd: close with it every replaced image descriptor
+ * kept for the same file. Closing any descriptor of a file drops the process's
+ * record locks on it, so the guest's own close is the point where Linux drops
+ * them too. Call before closing @host_fd. Keeps errno.
+ */
+void proc_image_note_close(int host_fd);
 
 /* Store the absolute path of the elfuse binary itself. Used to spawn fork/clone
  * children. Set once at startup via _NSGetExecutablePath().

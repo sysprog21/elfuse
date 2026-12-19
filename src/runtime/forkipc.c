@@ -53,7 +53,6 @@
 #include <sys/socket.h>
 #include <dirent.h> /* fdopendir, for DIR* reconstruction in child */
 #include <sys/wait.h>
-#include <sys/clonefile.h> /* fclonefileat for CoW shm snapshots */
 #include <mach-o/dyld.h>
 
 #include "hvutil.h"
@@ -62,6 +61,7 @@
 #include "core/launch.h"
 #include "core/shim-globals.h"
 
+#include "runtime/anon-file.h"
 #include "runtime/forkipc.h"
 #include "runtime/fork-state.h"
 #include "runtime/futex.h"
@@ -1581,53 +1581,6 @@ static void *vm_clone_thread_run(void *arg)
     return NULL;
 }
 
-/* Create an APFS block-level CoW clone of src_fd via fclonefileat (O(metadata),
- * independent of the source once either side writes).
- *
- * Returns the clone fd on success, -1 with errno set on failure (non-APFS /tmp,
- * ENOSYS, ENOSPC, ...). Callers that issue this snapshot are documented at the
- * call site; the helper itself only owns the clone-path lifecycle.
- */
-static int fork_snapshot_shm_via_clonefile(int src_fd)
-{
-    /* fclonefileat needs a destination path on the same APFS volume as the
-     * source. /tmp is APFS on every shipped macOS Apple Silicon configuration;
-     * if a user has remapped /tmp to a different filesystem the call fails and
-     * the caller drops back to the legacy path.
-     *
-     * The destination lives inside a fresh mkdtemp directory (mode 0700) so no
-     * other local user can race to claim the destination basename between path
-     * selection and fclonefileat: an earlier mkstemp + unlink + fclonefileat
-     * sequence left a window where /tmp was world-writable for that name and a
-     * concurrent process could DoS the fast path via EEXIST.
-     */
-    char tmpdir[] = "/tmp/elfuse-fork-XXXXXX";
-    if (!mkdtemp(tmpdir))
-        return -1;
-    char clone_path[64];
-    snprintf(clone_path, sizeof(clone_path), "%s/snap", tmpdir);
-    if (fclonefileat(src_fd, AT_FDCWD, clone_path, 0) < 0) {
-        int saved_errno = errno;
-        rmdir(tmpdir);
-        errno = saved_errno;
-        return -1;
-    }
-    int clone_fd = open(clone_path, O_RDWR | O_CLOEXEC);
-    int saved_errno = errno;
-
-    /* Best-effort cleanup: the clone fd alone keeps the inode alive, so any
-     * unlink/rmdir failure here is a directory-leak nuisance, not a correctness
-     * issue. Caller still gets the open fd.
-     */
-    (void) unlink(clone_path);
-    (void) rmdir(tmpdir);
-    if (clone_fd < 0) {
-        errno = saved_errno;
-        return -1;
-    }
-    return clone_fd;
-}
-
 /* Close both ends of the fork control socket and whichever vfork notify pipe
  * ends exist. Only for exits that run before the parent hands the write ends
  * off, while every descriptor is still open or still -1.
@@ -1907,7 +1860,7 @@ static int fork_prepare_shm_snapshot(const guest_t *g,
         errno = ENOTSUP;
         *snapshot_shm_fd = -1;
     } else {
-        *snapshot_shm_fd = fork_snapshot_shm_via_clonefile(g->shm_fd);
+        *snapshot_shm_fd = anon_file_clone(g->shm_fd, "fork", O_RDWR);
     }
     if (*snapshot_shm_fd < 0) {
         if (g->is_rosetta) {

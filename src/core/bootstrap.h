@@ -29,10 +29,16 @@ typedef struct {
     uint64_t entry_point;
 } guest_bootstrap_t;
 
+/* Load the first image and build its address space and process state.
+ * elf_guest_path is the guest path of the image itself; started_as is the path
+ * the program was started by, for AT_EXECFN and the process name. They differ
+ * when the program is a #! script: the image is then its interpreter.
+ */
 int guest_bootstrap_prepare(guest_t *g,
                             const char *elf_host_path,
                             bool elf_host_path_temp,
                             const char *elf_guest_path,
+                            const char *started_as,
                             const char *sysroot,
                             int guest_argc,
                             const char **guest_argv,
@@ -63,8 +69,10 @@ int guest_bootstrap_create_vcpu(guest_t *g,
  *
  * elf_host_path is the macOS filesystem path used by rosetta_prepare to open
  * the binary (after sysroot/FUSE resolution). elf_guest_path is the unresolved
- * guest-visible path published through proc_set_elf_path and rosetta_finalize's
- * /proc/self/cmdline rewrite.
+ * guest-visible path used by rosetta_finalize's /proc/self/cmdline rewrite.
+ * elf_name is the file it resolves to, as a guest path, published through
+ * proc_set_elf_path for /proc/self/exe. started_as is the path execve was
+ * given, for AT_EXECFN, and comm the process name.
  *
  * The helper runs rosetta_prepare, appends every region the page-table builder
  * needs, rebuilds page tables, registers guest_region_t entries for
@@ -84,6 +92,9 @@ int guest_bootstrap_rosetta_post_reset(guest_t *g,
                                        const char *elf_host_path,
                                        bool elf_host_path_temp,
                                        const char *elf_guest_path,
+                                       const char *elf_name,
+                                       const char *started_as,
+                                       const char *comm,
                                        int guest_argc,
                                        const char **guest_argv,
                                        char **environ,

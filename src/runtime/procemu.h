@@ -26,12 +26,15 @@
 /* Intercept openat for /proc and /dev paths. The guest_t pointer is needed to
  * generate /proc/self/maps and /proc/self/smaps from region data.
  * Returns a host fd on match (caller should fd_alloc it), -1 on error with
- * errno set, or PROC_NOT_INTERCEPTED if the path is not intercepted.
+ * errno set, or PROC_NOT_INTERCEPTED if the path is not intercepted. When
+ * @image_copy is not NULL, it says whether the fd is the copy an open of
+ * /proc/self/exe makes of an image it cannot open itself.
  */
 int proc_intercept_open(const guest_t *g,
                         const char *path,
                         int linux_flags,
-                        int mode);
+                        int mode,
+                        bool *image_copy);
 
 /* Intercept readlinkat for /proc paths.
  * Returns the link length on match, -1 on error, or -2 if not intercepted (fall

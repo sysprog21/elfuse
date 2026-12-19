@@ -24,6 +24,7 @@ trap 'rm -rf "$tmpdir"' EXIT
 x64_elf="$tmpdir/min-x86_64.elf"
 
 python3 - "$x64_elf" << 'PY'
+import os
 import struct
 import sys
 
@@ -57,6 +58,21 @@ phdr = struct.pack(
 with open(path, "wb") as f:
     f.write(ehdr)
     f.write(phdr)
+
+# This second image exits with 40 + PR_GET_MEM_MODEL. The first image is
+# deliberately malformed for the CLI error checks below.
+code = bytes.fromhex(
+    "31 f6 31 d2 45 31 d2 45 31 c0"  # clear RSI, RDX, R10 and R8
+    " bf 4c 44 4d 6d b8 9d 00 00 00 0f 05"  # prctl(0x6d4d444c, ...)
+    " 8d 78 28 b8 3c 00 00 00 0f 05"  # exit(40 + EAX)
+)
+probe = bytearray(ehdr + phdr)
+struct.pack_into("<Q", probe, 24, 0x400000 + len(probe))  # e_entry
+probe.extend(code)
+struct.pack_into("<Q", probe, len(ehdr) + 32, len(probe))  # p_filesz
+with open(path + "-prctl", "wb") as f:
+    f.write(probe)
+os.chmod(path + "-prctl", 0o755)
 PY
 
 run_expect_fail()
@@ -107,4 +123,45 @@ run_expect_fail "rosetta-default" \
     "requires the Rosetta Linux translator\\|translate produced empty/missing output\\|Translation failed, invalid path or invalid executable\\|VMAllocationTracker\\|Rosetta is only intended to run on Apple Silicon" \
     "$ELFUSE" "$x64_elf"
 
+translator="${MATRIX_ROSETTA_TRANSLATOR:-/Library/Apple/usr/libexec/oah/RosettaLinux/rosetta}"
+total=$((total + 3))
+if [ -x "$translator" ]; then
+    rc=0
+    ELFUSE_REQUIRE_TSO=0 "$ELFUSE" "$x64_elf-prctl" || rc=$?
+    if [ "$rc" -eq 40 ]; then
+        report_pass "disabled-tso (guest reports default)"
+    else
+        report_fail "disabled-tso (unexpected guest exit $rc)"
+    fi
+    rc=0
+    ELFUSE_REQUIRE_TSO=1 "$ELFUSE" "$x64_elf-prctl" 2> "$tmpdir/tso.stderr" || rc=$?
+    if [ "$rc" -eq 41 ]; then
+        report_pass "required-tso (guest reports TSO)"
+        arm_cc=${CROSS_COMPILE:-aarch64-linux-gnu-}gcc
+        x86_cc=${X86_64_CC:-x86_64-linux-gnu-gcc}
+        source_file="$(dirname "$0")/x86_64-rosetta-tso.c"
+        if ! command -v "$arm_cc" > /dev/null || ! command -v "$x86_cc" > /dev/null; then
+            report_skip "tso-exec (needs AArch64 and x86-64 Linux compilers)"
+        elif "$arm_cc" -static -pthread "$source_file" -o "$tmpdir/arm" \
+            && "$x86_cc" -static -pthread "$source_file" -o "$tmpdir/x86" \
+            && ELFUSE_REQUIRE_TSO=1 "$ELFUSE" --timeout 20 "$tmpdir/arm" "$tmpdir/x86" "$tmpdir/x86" "$tmpdir/arm"; then
+            report_pass "tso-exec (main, worker, fork and architecture changes)"
+        else
+            report_fail "tso-exec (build or guest failure)"
+        fi
+    elif [ "$rc" -eq 125 ] && grep -q 'cannot enable required TSO' "$tmpdir/tso.stderr"; then
+        report_skip "required-tso (TSO unavailable)"
+        report_skip "tso-exec (TSO unavailable)"
+    else
+        report_fail "required-tso (unexpected guest exit $rc)"
+        cat "$tmpdir/tso.stderr" >&2
+        report_skip "tso-exec (required-tso failed)"
+    fi
+else
+    report_skip "disabled-tso (Rosetta Linux translator unavailable)"
+    report_skip "tso-exec (Rosetta Linux translator unavailable)"
+    report_skip "required-tso (Rosetta Linux translator unavailable)"
+fi
+
 report_summary "$total"
+[ "$fail" -eq 0 ]

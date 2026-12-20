@@ -204,10 +204,16 @@ int fork_ipc_send_memory_regions_locked(int ipc_sock,
                                   sizeof(zero_regions));
     }
 
-#define MAX_USED_REGIONS 16
     used_region_t used[MAX_USED_REGIONS];
     unsigned int shim_sz = proc_get_shim_size();
     int nregions = guest_get_used_regions(g, shim_sz, used, MAX_USED_REGIONS);
+
+    /* A full array may have dropped a region, which the child would miss. */
+    if (nregions >= MAX_USED_REGIONS) {
+        log_error("clone: more than %d memory regions to send",
+                  MAX_USED_REGIONS - 1);
+        return -1;
+    }
 
     uint32_t num_regions = (uint32_t) nregions;
     if (fork_ipc_write_all(ipc_sock, &num_regions, sizeof(num_regions)) < 0)

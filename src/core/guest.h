@@ -517,9 +517,10 @@ typedef struct {
     uint64_t mmap_rx_next;
     uint64_t mmap_rx_end; /* Current page-table-covered RX mmap limit */
     /* What mmap and mremap place below MMAP_BASE, except an exec-only mapping
-     * in the mmap RX area (mmap_rx_next covers that), for the fork IPC copy:
-     * one span below elf_load_min and one at or above it, so the copy leaves
-     * out the image and the gap between the two sides. Each span only widens;
+     * in the mmap RX area and the part of any other that starts there and lies
+     * below mmap_rx_next (mmap_rx_next covers both), for the fork IPC copy: one
+     * span below elf_load_min and one at or above it, so the copy leaves out
+     * the image and the gap between the two sides. Each span only widens;
      * munmap never shrinks it, so two mappings far apart make the copy send
      * everything between them.
      */
@@ -1337,8 +1338,19 @@ typedef struct {
     uint64_t size;   /* Size in bytes */
 } used_region_t;
 
+/* Room for every region guest_get_used_regions can list, plus one spare: 15
+ * regions, with the image, the stack and the span below the image split around
+ * the mmap RX range. The span above the image starts at the break, so it is not
+ * split when the image is. The fork fails when the spare is used, since a full
+ * array may have dropped a region. check_capacity in
+ * tests/test-used-regions-host.c lists all 15 and fails at any other count: add
+ * a new region there too, so that make check fails before a fork does.
+ */
+#define MAX_USED_REGIONS 16
+
 /* Enumerate used memory regions for fork state transfer. Writes up to max
- * entries into out[].
+ * entries into out[] and drops the rest, so a return value of max may mean a
+ * region is missing.
  *
  * Returns the count written. shim_size is the shim binary size (needed to
  * determine shim region).

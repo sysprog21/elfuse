@@ -181,13 +181,16 @@ run_elfuse_region_copy()
     ELFUSE_FORK_REGION_COPY=1 timeout 30 "$ELFUSE" --verbose "$@" 2>&1
 }
 
-# run_elfuse_region_copy, then one line saying whether every region a fork child
-# received at or above MMAP_BASE (8 GiB) stayed under 4 GiB. A mark raised past
-# mmap_limit makes the region from MMAP_BASE nearly the whole guest, which only
-# a timeout would otherwise catch.
-run_elfuse_region_copy_bounded()
+# run_elfuse_region_copy on the arguments after the first four, then one line,
+# "fork-child regions <where> under <max> MiB", when every region a fork child
+# received that starts in [lo, hi) MiB stayed under max MiB, and at least one
+# starts there. Arguments: where, lo, hi, max.
+region_copy_bounded()
 {
-    run_elfuse_region_copy "$@" | awk '
+    local where="$1" lo="$2" hi="$3" max="$4"
+    shift 4
+    run_elfuse_region_copy "$@" | awk -v where="$where" -v lo="$lo" \
+        -v hi="$hi" -v max="$max" '
         function hex(s,    v, i) {
             v = 0
             s = tolower(substr(s, 3))
@@ -202,15 +205,30 @@ run_elfuse_region_copy_bounded()
                 if ($i ~ /^offset=0x/) off = hex(substr($i, 8))
                 if ($i ~ /^size=0x/) size = hex(substr($i, 6))
             }
-            if (off == "" || size == "" || off < 8 * 2^30)
+            if (off == "" || size == "" || off < lo * 2^20 || off >= hi * 2^20)
                 next
             n++
-            if (size >= 4 * 2^30) {
+            if (size >= max * 2^20) {
                 big = 1
-                print "fork-child region over 4 GiB: " $0
+                print "fork-child region of " max " MiB or more: " $0
             }
         }
-        END { if (n && !big) print "fork-child regions above MMAP_BASE under 4 GiB" }'
+        END { if (n && !big) print "fork-child regions " where " under " max " MiB" }'
+}
+
+# Regions at or above MMAP_BASE (8 GiB). A mark raised past mmap_limit makes the
+# region from MMAP_BASE nearly the whole guest, which only a timeout would
+# otherwise catch.
+run_elfuse_region_copy_bounded()
+{
+    region_copy_bounded "above MMAP_BASE" 8192 1099511627776 4096 "$@"
+}
+
+# Regions below MMAP_RX_BASE (256 MiB). A span widened over the mmap RX range
+# reaches from just above the break up to it.
+run_elfuse_region_copy_bounded_low()
+{
+    region_copy_bounded "below MMAP_RX_BASE" 0 256 64 "$@"
 }
 
 # Like run_elfuse with --verbose, but prints elfuse's log instead of the guest's
@@ -1111,6 +1129,7 @@ run_unit_tests()
 
     printf "\nHigh-base ET_EXEC placement\n"
     test_rc "$runner" "test-highbase-image" 0 "$bindir/test-highbase-image"
+    test_rc "$runner" "test-fork-rx-span" 0 "$bindir/test-fork-rx-span"
 
     # A fork child logs the regions it receives only on the region-copy path, so
     # the lane fails if the knob stops reaching it, or if a fixed mapping near
@@ -1118,8 +1137,15 @@ run_unit_tests()
     if [ "$runner" = "run_elfuse" ]; then
         test_check run_elfuse_region_copy_bounded \
             "test-highbase-image (region-copy fork)" \
-            "fork-child regions above MMAP_BASE under 4 GiB" \
+            "fork-child regions above MMAP_BASE under 4096 MiB" \
             "$bindir/test-highbase-image"
+
+        # Under the region copy, a fixed page inside the mmap RX range must not
+        # make the fork send all between the heap and that range.
+        test_check run_elfuse_region_copy_bounded_low \
+            "test-fork-rx-span (region-copy fork)" \
+            "fork-child regions below MMAP_RX_BASE under 64 MiB" \
+            "$bindir/test-fork-rx-span"
     fi
 
     printf "\nmremap\n"

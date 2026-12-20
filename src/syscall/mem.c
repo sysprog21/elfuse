@@ -960,7 +960,8 @@ static void span_widen(guest_span_t *span, uint64_t start, uint64_t end)
 /* Raise the high-water mark the fork IPC copy reads for a mapping placed at
  * [start, end): at or above MMAP_BASE, mmap_next up to mmap_limit and
  * mmap_above_limit past it, mmap_rx_next for an exec-only (@rx) mapping in the
- * mmap RX area, and otherwise the span on the mapping's side of the image. A
+ * mmap RX area, and otherwise the span on the mapping's side of the image,
+ * without the part of a mapping starting in that area below mmap_rx_next. A
  * fixed exec-only mapping below MMAP_RX_BASE goes to a span, as [MMAP_RX_BASE,
  * mmap_rx_next) never reaches it.
  */
@@ -989,6 +990,16 @@ static void mmap_raise_mark(guest_t *g, uint64_t start, uint64_t end, bool rx)
             g->mmap_rx_next = end;
         return;
     }
+
+    /* The mmap RX copy already sends what lies inside it, such as the data
+     * segment ld.so maps fixed into a library's exec-only reservation; a span
+     * widened over it would also pull in all between it and the image. Only the
+     * part past mmap_rx_next goes to a span.
+     */
+    if (start >= MMAP_RX_BASE && start < g->mmap_rx_next)
+        start = g->mmap_rx_next;
+    if (start >= end)
+        return;
     span_widen(
         start < g->elf_load_min ? &g->mmap_below_image : &g->mmap_above_image,
         start, end);

@@ -2045,6 +2045,26 @@ static int append_span(used_region_t *out,
     return n + 1;
 }
 
+/* append_span without what [MMAP_RX_BASE, mmap_rx_next) sends, which leaves up
+ * to two regions. Under the high layout that range can grow past the image, the
+ * heap and the stack, and in either layout past MMAP_BASE. mmap_raise_mark
+ * keeps it out of a span only when the mapping starts inside it, and as it was
+ * then; mmap_rx_next may have passed the mapping since.
+ */
+static int append_span_outside_rx(const guest_t *g,
+                                  used_region_t *out,
+                                  int n,
+                                  int max,
+                                  const guest_span_t *span,
+                                  uint64_t floor)
+{
+    if (g->mmap_rx_next <= MMAP_RX_BASE)
+        return append_span(out, n, max, span, floor);
+    const guest_span_t low = {span->start, MIN(span->end, MMAP_RX_BASE)};
+    n = append_span(out, n, max, &low, floor);
+    return append_span(out, n, max, span, MAX(floor, g->mmap_rx_next));
+}
+
 int guest_get_used_regions(const guest_t *g,
                            unsigned int shim_size,
                            used_region_t *out,
@@ -2079,40 +2099,33 @@ int guest_get_used_regions(const guest_t *g,
      * legacy default and would otherwise be silently dropped from the legacy
      * fork-IPC copy.
      */
-    if (n < max && g->brk_current > g->elf_load_min) {
-        out[n].offset = g->elf_load_min;
-        out[n].size = g->brk_current - g->elf_load_min;
-        n++;
-    }
+    const guest_span_t image = {g->elf_load_min, g->brk_current};
+    n = append_span_outside_rx(g, out, n, max, &image, 0);
 
     /* What mmap, fixed or not, and mremap place below MMAP_BASE outside the
      * mmap RX range, such as box64's x86_64 image at 0x400000 under a high
      * image. The span above the image starts at the break at the earliest,
      * since the ELF + brk range above already covers what lies below it.
      */
-    n = append_span(out, n, max, &g->mmap_below_image, 0);
-    n = append_span(out, n, max, &g->mmap_above_image, g->brk_current);
+    n = append_span_outside_rx(g, out, n, max, &g->mmap_below_image, 0);
+    n = append_span_outside_rx(g, out, n, max, &g->mmap_above_image,
+                               g->brk_current);
 
     /* Fixed mappings above mmap_limit, which [MMAP_BASE, mmap_next) misses. */
-    n = append_span(out, n, max, &g->mmap_above_limit, g->mmap_next);
+    n = append_span_outside_rx(g, out, n, max, &g->mmap_above_limit,
+                               g->mmap_next);
 
     /* Stack (dynamic position, stored in guest_t) */
-    if (n < max) {
-        out[n].offset = g->stack_base;
-        out[n].size = g->stack_top - g->stack_base;
-        n++;
-    }
+    const guest_span_t stack = {g->stack_base, g->stack_top};
+    n = append_span_outside_rx(g, out, n, max, &stack, 0);
 
     /* mmap RW region (up to high-water mark). With the gap-finding allocator,
      * mmap_next is a high-water mark; freed regions within this range may
      * contain PROT_NONE pages (zero-fill, no cost to copy). This is
      * conservative but correct for fork state transfer.
      */
-    if (n < max && g->mmap_next > MMAP_BASE) {
-        out[n].offset = MMAP_BASE;
-        out[n].size = g->mmap_next - MMAP_BASE;
-        n++;
-    }
+    const guest_span_t rw = {MMAP_BASE, g->mmap_next};
+    n = append_span_outside_rx(g, out, n, max, &rw, 0);
 
     /* mmap RX region (code mappings from dynamic linker) */
     if (n < max && g->mmap_rx_next > MMAP_RX_BASE) {

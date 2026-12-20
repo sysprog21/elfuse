@@ -2132,6 +2132,63 @@ int path_host_to_guest(const char *host_path, char *out, size_t outsz)
     return 0;
 }
 
+int path_image_guest_name(int fd,
+                          const char *host_path,
+                          char *out,
+                          size_t outsz)
+{
+    char real[LINUX_PATH_MAX];
+    char sysroot[LINUX_PATH_MAX];
+    const char *src = real;
+
+    /* F_GETPATH comes second: for a file with several hard links it can return
+     * another link than the one opened here, once any process opens that one.
+     */
+    struct stat opened, named;
+    bool same_file = fstat(fd, &opened) == 0 && realpath(host_path, real) &&
+                     stat(real, &named) == 0 && named.st_dev == opened.st_dev &&
+                     named.st_ino == opened.st_ino;
+    if (!same_file && fcntl(fd, F_GETPATH, real) < 0)
+        src = host_path;
+
+    /* A file outside the sysroot (the /dev/shm backing directory, a private
+     * temp file) has no path the guest could name it by.
+     */
+    if (proc_sysroot_snapshot(sysroot, sizeof(sysroot)) &&
+        strcmp(sysroot, "/") != 0 &&
+        !path_prefix_match(src, sysroot, strlen(sysroot))) {
+        errno = EXDEV;
+        return -1;
+    }
+    return path_host_to_guest(src, out, outsz);
+}
+
+void path_image_spelled_name(const char *guest_path, char *out, size_t outsz)
+{
+    char joined[LINUX_PATH_MAX];
+    proc_cwd_view_t cwd;
+    int n = -1;
+    if (guest_path[0] == '/') {
+        n = snprintf(joined, sizeof(joined), "%s", guest_path);
+    } else if (proc_acquire_cwd_view(&cwd) == 0) {
+        n = snprintf(joined, sizeof(joined), "%s/%s", cwd.path, guest_path);
+        proc_release_cwd_view(&cwd);
+    }
+
+    /* Cut short, the name would lead to another file, or to none. The . and ..
+     * components go by their spelling alone: a symlinked directory on the way
+     * is not followed.
+     */
+    if (n < 0 || (size_t) n >= sizeof(joined) || outsz < 2 ||
+        path_openat2_normalize_in_root(joined, out + 1, outsz - 1) < 0) {
+        str_copy_trunc(out, guest_path, outsz);
+        return;
+    }
+    out[0] = '/';
+    if (!strcmp(out + 1, "."))
+        out[1] = '\0';
+}
+
 static int dirfd_guest_base_path(guest_fd_t dirfd, char *out, size_t outsz)
 {
     if (dirfd == LINUX_AT_FDCWD) {

@@ -1490,12 +1490,13 @@ static int64_t proc_try_writev_intercept(int fd,
                                          int use_pwrite)
 {
     /* Classify before gathering. Every intercepted node is stamped with its
-     * virtual path at open, so a slot without one is not a /proc node and its
-     * payload is none of this helper's business; gathering first cost a regular
+     * virtual path at open, so a slot without one is not a /proc node, and
+     * neither is an image copy, whose stamp is the image's path. The payload of
+     * both is none of this helper's business; gathering first cost a regular
      * writev a copy of everything it wrote.
      */
     fd_entry_t snap;
-    if (!fd_snapshot(fd, &snap) || snap.proc_path[0] == '\0')
+    if (!fd_snapshot(fd, &snap) || snap.proc_path[0] == '\0' || snap.image_copy)
         return INT64_MIN;
 
     /* INT64_MIN is this helper's "not handled", and that is the right answer

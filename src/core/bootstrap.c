@@ -238,10 +238,10 @@ static bool load_interpreter(guest_t *g,
             }
             interp_host_temp = true;
         } else if (tx.is_dev_shm) {
-            /* A loader in /dev/shm is never legitimate, and elf_load() below
-             * opens it by path with no nofollow. Reject outright rather than
-             * risk following a symlink leaf onto the host. (The guest is not
-             * yet running, so no link can have been planted; a plain reject is
+            /* A loader in /dev/shm is never legitimate, and the open below
+             * follows a symlink leaf. Reject outright rather than risk
+             * following a symlink leaf onto the host. (The guest is not yet
+             * running, so no link can have been planted; a plain reject is
              * race-free, unlike the runtime execve paths.)
              */
             log_error("refusing /dev/shm interpreter: %s",
@@ -255,19 +255,31 @@ static bool load_interpreter(guest_t *g,
         str_copy_trunc(boot->interp_resolved, interp_host_candidate,
                        sizeof(boot->interp_resolved));
     }
-    str_copy_trunc(
-        boot->interp_display_path,
-        interp_host_temp ? boot->elf_info.interp_path : boot->interp_resolved,
-        sizeof(boot->interp_display_path));
     log_debug("loading interpreter: %s", boot->interp_resolved);
 
     /* One exit from here on. Every step below can fail, and each failure owes
-     * the same unlink of a materialized temp; four copies of that is four
-     * chances to forget one.
+     * the same close and unlink of a materialized temp; four copies of that is
+     * four chances to forget one.
      */
     bool ok = false;
 
-    if (elf_load(boot->interp_resolved, &boot->interp_info) < 0) {
+    /* Opened once, so that the loader named in maps is the file mapped here. */
+    int interp_fd = open(boot->interp_resolved, O_RDONLY | O_CLOEXEC);
+    if (interp_fd < 0) {
+        log_error("failed to open interpreter: %s: %s", boot->interp_resolved,
+                  strerror(errno));
+        goto out;
+    }
+
+    /* The guest sees the loader by its own path, like the image itself. */
+    if (interp_host_temp ||
+        path_image_guest_name(interp_fd, boot->interp_resolved,
+                              boot->interp_display_path,
+                              sizeof(boot->interp_display_path)) < 0)
+        str_copy_trunc(boot->interp_display_path, boot->elf_info.interp_path,
+                       sizeof(boot->interp_display_path));
+
+    if (elf_load_fd(interp_fd, boot->interp_resolved, &boot->interp_info) < 0) {
         log_error("failed to load interpreter: %s", boot->interp_resolved);
         goto out;
     }
@@ -278,10 +290,10 @@ static bool load_interpreter(guest_t *g,
     boot->interp_base = g->interp_base;
     uint64_t infra_lo, infra_hi;
     guest_infra_window(g, &infra_lo, &infra_hi);
-    if (elf_map_segments(&boot->interp_info, boot->interp_resolved,
-                         g->host_base, g->guest_size,
-                         (elf_window_t) {0, boot->interp_base}, infra_lo,
-                         infra_hi) < 0) {
+    if (elf_map_segments_fd(&boot->interp_info, interp_fd,
+                            boot->interp_resolved, g->host_base, g->guest_size,
+                            (elf_window_t) {0, boot->interp_base}, infra_lo,
+                            infra_hi) < 0) {
         log_error("failed to map interpreter segments");
         goto out;
     }
@@ -294,6 +306,8 @@ static bool load_interpreter(guest_t *g,
         boot->interp_info.num_segments);
 
 out:
+    if (interp_fd >= 0)
+        close(interp_fd);
     if (interp_host_temp)
         unlink(boot->interp_resolved);
     return ok;
@@ -391,6 +405,7 @@ int guest_bootstrap_prepare(guest_t *g,
                             const char *elf_host_path,
                             bool elf_host_path_temp,
                             const char *elf_guest_path,
+                            const char *started_as,
                             const char *sysroot,
                             int guest_argc,
                             const char **guest_argv,
@@ -410,16 +425,23 @@ int guest_bootstrap_prepare(guest_t *g,
     *guest_initialized = false;
 
     t0 = startup_trace_now_ns();
-    if (elf_load(elf_host_path, &boot->elf_info) < 0) {
+
+    /* Opened once and kept, so that /proc/self/exe is the file mapped here. */
+    int elf_fd = open(elf_host_path, O_RDONLY | O_CLOEXEC);
+    if (elf_fd < 0) {
+        log_error("failed to load ELF: %s: %s", elf_host_path, strerror(errno));
+        goto fail;
+    }
+    if (elf_load_fd(elf_fd, elf_host_path, &boot->elf_info) < 0) {
         log_error("failed to load ELF: %s", elf_host_path);
-        return -1;
+        goto fail;
     }
     startup_trace_step("elf_load", t0);
 
     bool want_rosetta;
     if (bootstrap_classify_machine(&boot->elf_info, elf_guest_path,
                                    &want_rosetta) < 0)
-        return -1;
+        goto fail;
 
     log_debug(
         "ELF entry=0x%llx, %d segments, load range [0x%llx, 0x%llx), "
@@ -437,7 +459,7 @@ int guest_bootstrap_prepare(guest_t *g,
     t0 = startup_trace_now_ns();
     if (guest_init(g, 0, req_ipa) < 0) {
         log_error("failed to initialize guest");
-        return -1;
+        goto fail;
     }
 
     startup_trace_step("guest_init", t0);
@@ -473,7 +495,7 @@ int guest_bootstrap_prepare(guest_t *g,
          */
         if (!guest_place_image(g, 0, 0)) {
             log_error("no room for the guest stack");
-            return -1;
+            goto fail;
         }
     } else {
         boot->elf_load_base =
@@ -486,12 +508,12 @@ int guest_bootstrap_prepare(guest_t *g,
          * interp_base up is the interpreter's and the runtime's, so an ET_EXEC
          * linked above it must not be placed there.
          */
-        if (elf_map_segments(&boot->elf_info, elf_host_path, g->host_base,
-                             g->guest_size,
-                             (elf_window_t) {0, boot->elf_load_base}, infra_lo,
-                             g->guest_size) < 0) {
+        if (elf_map_segments_fd(&boot->elf_info, elf_fd, elf_host_path,
+                                g->host_base, g->guest_size,
+                                (elf_window_t) {0, boot->elf_load_base},
+                                infra_lo, g->guest_size) < 0) {
             log_error("failed to map ELF segments");
-            return -1;
+            goto fail;
         }
         startup_trace_step("elf_map_segments", t0);
 
@@ -503,19 +525,19 @@ int guest_bootstrap_prepare(guest_t *g,
         if (!guest_place_image(g, g->elf_load_min,
                                boot->elf_info.load_max + boot->elf_load_base)) {
             log_error("ELF leaves no room for the guest stack");
-            return -1;
+            goto fail;
         }
 
         t0 = startup_trace_now_ns();
         if (!load_interpreter(g, sysroot, boot))
-            return -1;
+            goto fail;
         startup_trace_step("load_interpreter", t0);
     }
 
     if (shim_bin_len > INFRA_SHIM_SLOT) {
         log_error("shim binary too large (%zu bytes, slot %llu)", shim_bin_len,
                   (unsigned long long) INFRA_SHIM_SLOT);
-        return -1;
+        goto fail;
     }
 
     t0 = startup_trace_now_ns();
@@ -537,7 +559,7 @@ int guest_bootstrap_prepare(guest_t *g,
     if (!build_boot_regions(regions, &nregions, g, boot, shim_bin_len)) {
         log_error("too many memory regions (%d >= %d)", nregions,
                   MAX_BOOT_REGIONS);
-        return -1;
+        goto fail;
     }
     startup_trace_step("build_boot_regions", t0);
 
@@ -551,7 +573,7 @@ int guest_bootstrap_prepare(guest_t *g,
         if (rosetta_prepare(g, elf_host_path, regions, &nregions,
                             MAX_BOOT_REGIONS, verbose, &rr) < 0) {
             log_error("rosetta_prepare failed for %s", elf_guest_path);
-            return -1;
+            goto fail;
         }
         startup_trace_step("rosetta_prepare", t0);
     }
@@ -560,7 +582,7 @@ int guest_bootstrap_prepare(guest_t *g,
     boot->ttbr0 = guest_build_page_tables(g, regions, nregions);
     if (!boot->ttbr0) {
         log_error("failed to build page tables");
-        return -1;
+        goto fail;
     }
     startup_trace_step("guest_build_page_tables", t0);
 
@@ -569,6 +591,17 @@ int guest_bootstrap_prepare(guest_t *g,
      * wrong place to stage a bring-up flush -- bootstrap may run on a thread
      * whose slot is later consumed by an unrelated syscall.
      */
+
+    /* One name for the image in /proc/self/exe and in the maps lines: the file
+     * it resolves to, as the guest names it, as Linux shows both. A
+     * materialized temp, and a file outside the sysroot, have no guest path of
+     * their own and keep the one the guest gave.
+     */
+    char elf_name[LINUX_PATH_MAX];
+    if (elf_host_path_temp ||
+        path_image_guest_name(elf_fd, elf_host_path, elf_name,
+                              sizeof(elf_name)) < 0)
+        path_image_spelled_name(elf_guest_path, elf_name, sizeof(elf_name));
 
     t0 = startup_trace_now_ns();
     if (want_rosetta) {
@@ -581,16 +614,8 @@ int guest_bootstrap_prepare(guest_t *g,
                                      g->rosetta_guest_base - g->rosetta_va_base,
                                      ROSETTA_PATH);
     } else {
-        char elf_realpath[LINUX_PATH_MAX];
-
-        memset(elf_realpath, 0, sizeof(elf_realpath));
-        if (elf_host_path_temp)
-            str_copy_trunc(elf_realpath, elf_guest_path, sizeof(elf_realpath));
-        else if (!realpath(elf_host_path, elf_realpath))
-            str_copy_trunc(elf_realpath, elf_host_path, sizeof(elf_realpath));
-
         register_elf_segment_regions(g, &boot->elf_info, boot->elf_load_base,
-                                     boot->elf_load_base, elf_realpath);
+                                     boot->elf_load_base, elf_name);
         register_elf_segment_regions(g, &boot->interp_info, boot->interp_base,
                                      boot->interp_base,
                                      boot->interp_display_path);
@@ -608,7 +633,7 @@ int guest_bootstrap_prepare(guest_t *g,
     syscall_init();
     proc_init();
     if (!sys_rlimit_init())
-        return -1;
+        goto fail;
 
     {
         char self_path[LINUX_PATH_MAX];
@@ -619,7 +644,18 @@ int guest_bootstrap_prepare(guest_t *g,
     }
 
     proc_set_shim(shim_bin, (unsigned int) shim_bin_len);
-    proc_set_elf_path(elf_guest_path);
+
+    /* Not for Rosetta: an open of /proc/self/exe there opens the translator
+     * (proc_open_self_exe).
+     */
+    if (want_rosetta) {
+        close(elf_fd);
+        elf_fd = -1;
+    }
+    char comm[PROC_COMM_SIZE];
+    proc_comm_from_path(comm, started_as);
+    proc_set_elf_path(elf_name, elf_fd, comm);
+    elf_fd = -1;
     if (sysroot)
         proc_set_sysroot(sysroot);
     startup_trace_step("runtime_init", t0);
@@ -641,7 +677,7 @@ int guest_bootstrap_prepare(guest_t *g,
             0) {
             log_error("rosetta: failed to prepare BSS in %s: %s", elf_host_path,
                       strerror(errno));
-            return -1;
+            goto fail;
         }
         const bool staged = staged_bss[0] != '\0';
         const char *target = staged ? staged_bss : elf_host_path;
@@ -652,7 +688,7 @@ int guest_bootstrap_prepare(guest_t *g,
             if (staged)
                 unlink(staged_bss);
             log_error("rosetta_finalize failed");
-            return -1;
+            goto fail;
         }
         startup_trace_step("rosetta_finalize", t0);
     } else {
@@ -674,11 +710,11 @@ int guest_bootstrap_prepare(guest_t *g,
     boot->stack_pointer = build_linux_stack(
         g, g->stack_top, stack_argc, stack_argv, (const char **) environ,
         stack_elf, stack_elf_load_base, stack_interp_base, native_vdso,
-        rosetta_execfd, elf_guest_path, &auxv);
+        rosetta_execfd, started_as, &auxv);
     if (boot->stack_pointer == 0) {
         log_error("failed to build initial stack");
         free(rosetta_argv);
-        return -1;
+        goto fail;
     }
     g->start_stack = boot->stack_pointer;
     startup_trace_step("build_linux_stack", t0);
@@ -708,6 +744,11 @@ int guest_bootstrap_prepare(guest_t *g,
               (unsigned long long) boot->stack_pointer,
               (unsigned long long) boot->entry_point, entry_via);
     return 0;
+
+fail:
+    if (elf_fd >= 0)
+        close(elf_fd);
+    return -1;
 }
 
 int guest_bootstrap_create_vcpu(guest_t *g,
@@ -851,6 +892,9 @@ int guest_bootstrap_rosetta_post_reset(guest_t *g,
                                        const char *elf_host_path,
                                        bool elf_host_path_temp,
                                        const char *elf_guest_path,
+                                       const char *elf_name,
+                                       const char *started_as,
+                                       const char *comm,
                                        int guest_argc,
                                        const char **guest_argv,
                                        char **environ,
@@ -860,8 +904,8 @@ int guest_bootstrap_rosetta_post_reset(guest_t *g,
                                        uint64_t *out_stack_pointer,
                                        uint64_t *out_ttbr0)
 {
-    if (!g || !elf_host_path || !elf_guest_path || !out_entry_point ||
-        !out_stack_pointer || !out_ttbr0)
+    if (!g || !elf_host_path || !elf_guest_path || !elf_name || !started_as ||
+        !comm || !out_entry_point || !out_stack_pointer || !out_ttbr0)
         return -1;
 
     /* Re-anchor brk/stack to the Rosetta defaults. guest_reset already restored
@@ -927,15 +971,17 @@ int guest_bootstrap_rosetta_post_reset(guest_t *g,
         return -1;
     }
 
-    proc_set_elf_path(elf_guest_path);
+    /* No descriptor: an open of /proc/self/exe under Rosetta opens the
+     * translator (proc_open_self_exe).
+     */
+    proc_set_elf_path(elf_name, -1, comm);
     proc_set_environ((const char **) environ);
 
     uint64_t native_vdso = vdso_build(g);
     linux_stack_auxv_t auxv;
-    uint64_t sp =
-        build_linux_stack(g, g->stack_top, rosetta_argc, rosetta_argv,
-                          (const char **) environ, &rr.rosetta_info, 0, 0,
-                          native_vdso, rosetta_execfd, elf_guest_path, &auxv);
+    uint64_t sp = build_linux_stack(
+        g, g->stack_top, rosetta_argc, rosetta_argv, (const char **) environ,
+        &rr.rosetta_info, 0, 0, native_vdso, rosetta_execfd, started_as, &auxv);
     free(rosetta_argv);
     if (sp == 0) {
         log_error("build_linux_stack failed during exec re-bootstrap");

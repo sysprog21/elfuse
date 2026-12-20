@@ -2228,7 +2228,7 @@ static int64_t sc_execveat(guest_t *g,
      * fd_to_host / openat which do not need mmap_lock).
      */
     uint64_t path_gva = x1;
-    char resolved[LINUX_PATH_MAX];
+    exec_at_t at = {.comm_from_host = false};
     bool need_resolve = false;
 
     if (dirfd == LINUX_AT_FDCWD && !(flags & LINUX_AT_EMPTY_PATH)) {
@@ -2238,16 +2238,23 @@ static int64_t sc_execveat(guest_t *g,
         int64_t ref_err = host_fd_ref_open(dirfd, &dir_ref);
         if (ref_err < 0)
             return ref_err;
-        if (fcntl(dir_ref.fd, F_GETPATH, resolved) < 0) {
+        if (fcntl(dir_ref.fd, F_GETPATH, at.host_path) < 0) {
             host_fd_ref_close(&dir_ref);
             return -LINUX_ENOENT;
         }
         host_fd_ref_close(&dir_ref);
+        snprintf(at.started_as, sizeof(at.started_as), "/dev/fd/%d", dirfd);
+        at.comm_from_host = true;
         need_resolve = true;
     } else {
         char pathname[LINUX_PATH_MAX];
         if (guest_read_str(g, x1, pathname, sizeof(pathname)) < 0)
             return -LINUX_EFAULT;
+        if (pathname[0] == '/')
+            str_copy_trunc(at.started_as, pathname, sizeof(at.started_as));
+        else
+            snprintf(at.started_as, sizeof(at.started_as), "/dev/fd/%d/%s",
+                     dirfd, pathname);
 
         /* Translate like every other *at handler: under a casefold sysroot a
          * guest-created entry exists on disk only under its escaped spelling,
@@ -2278,7 +2285,7 @@ static int64_t sc_execveat(guest_t *g,
             host_fd_ref_close(&dir_ref);
             return linux_errno();
         }
-        if (fcntl(tmp_fd, F_GETPATH, resolved) < 0) {
+        if (fcntl(tmp_fd, F_GETPATH, at.host_path) < 0) {
             close(tmp_fd);
             host_fd_ref_close(&dir_ref);
             return -LINUX_ENOENT;
@@ -2294,7 +2301,7 @@ static int64_t sc_execveat(guest_t *g,
         /* Use the host-resolved path directly so execveat does not copy a host
          * pathname back into guest memory.
          */
-        r = sys_execve(vcpu, g, 0, x2, x3, verbose, resolved);
+        r = sys_execve(vcpu, g, 0, x2, x3, verbose, &at);
     } else {
         r = sys_execve(vcpu, g, path_gva, x2, x3, verbose, NULL);
     }
@@ -2642,9 +2649,10 @@ static bool syscall_fast_rw(guest_t *g,
     /* Proc-backed fds may need synthetic read/write handling (for example,
      * oom_* rereads recompute content on each read and proc dirfds steer
      * relative *at() resolution). Keep them on the slow path so the proc
-     * interceptors run.
+     * interceptors run. The stamp of an image copy is the image's path, not a
+     * /proc node: the copy is a plain file.
      */
-    if (fd_table[fd].proc_path[0] != '\0')
+    if (fd_table[fd].proc_path[0] != '\0' && !fd_table[fd].image_copy)
         return false;
 
     /* Pin the descriptor and classify it together: io_xfer would otherwise look

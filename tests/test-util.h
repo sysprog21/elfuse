@@ -55,6 +55,21 @@ static inline int reap_within(pid_t pid, long ms)
     return -1;
 }
 
+/* Copy the rest of @in to @out. Both stay open: whether a close is safe is the
+ * caller's to know, because it drops the process's record locks on the file.
+ *
+ * Returns false when a read fails or a write is short.
+ */
+static inline bool copy_fd(int in, int out)
+{
+    char buf[65536];
+    ssize_t n;
+    while ((n = read(in, buf, sizeof(buf))) > 0)
+        if (write(out, buf, (size_t) n) != n)
+            return false;
+    return n == 0;
+}
+
 static inline ssize_t read_fd_all_nul(int fd, char *buf, size_t bufsz)
 {
     if (bufsz == 0)

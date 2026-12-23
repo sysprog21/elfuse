@@ -1,0 +1,86 @@
+# Re-run the jobs a hosted macOS runner never picked up.
+#
+# Under capacity pressure GitHub cancels a queued job with "The job was not
+# acquired by Runner of type hosted even after multiple attempts". The job
+# never started, so nothing was tested, yet the run reports failure and every
+# aggregate check downstream of it fails with it.
+#
+# The verdict stays with the re-run jobs, and a shortage that outlasts the
+# attempt cap stays red. The re-run takes every failed job, not only the lost
+# ones: aggregate checks such as the Proofs verdict fail whenever a leg is lost,
+# so they must re-run too, and a job that genuinely failed beside a lost one
+# gets a second attempt with them. It runs no code from the run it retries, so
+# the write token a workflow_run grants never meets pull request content.
+# workflow_run fires only from the default branch's copy of this file.
+name: Runner retry
+
+on:
+  workflow_run:
+    workflows: [Build, Static analysis, Proofs]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+
+jobs:
+  retry:
+    name: Re-run jobs that never got a runner
+    if: >-
+      ${{ github.event.workflow_run.conclusion == 'failure' ||
+      github.event.workflow_run.conclusion == 'cancelled' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Re-run if a job lost its runner
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          WORKFLOW_ID: ${{ github.event.workflow_run.workflow_id }}
+          BRANCH: ${{ github.event.workflow_run.head_branch }}
+          EVENT: ${{ github.event.workflow_run.event }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.id }}
+        run: |
+          set -euo pipefail
+          # A runner_id of 0 or null is a job no runner ever took. Requiring it
+          # keeps a job that did run from asking for a retry by printing the
+          # message itself, and a superseded pull request run, cancelled with
+          # "Canceling since a higher priority waiting request", does not match
+          # either.
+          ids=$(gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/jobs?per_page=100" \
+              --jq '.jobs[] | select((.conclusion == "cancelled" or .conclusion == "failure")
+                  and (.runner_id // 0) == 0) | .id')
+          lost=""
+          for id in $ids; do
+            msgs=$(gh api --paginate "repos/$REPO/check-runs/$id/annotations" --jq '.[].message')
+            if grep -q 'was not acquired by Runner of type hosted' <<<"$msgs"; then
+              lost=$id
+              break
+            fi
+          done
+          if [ -z "$lost" ]; then
+            echo "no job lost its runner; nothing to re-run"
+            exit 0
+          fi
+          # Checked last, right before the re-run, to keep the window short.
+          # The retried workflows cancel in-progress pull request runs per ref,
+          # so an attempt on a superseded commit would cancel the run for the
+          # commit that replaced it. Forks can share a branch name, hence the
+          # head repository filter. The attempt is read here rather than from
+          # the payload because a manual re-run of this job replays the original
+          # event. Attempt 3 is the last: a shortage that long is an outage, and
+          # a human should see the red.
+          newest=$(gh api -X GET \
+              "repos/$REPO/actions/workflows/$WORKFLOW_ID/runs" \
+              -f branch="$BRANCH" -f event="$EVENT" -f per_page=100 \
+              --jq "[.workflow_runs[] | select((.head_repository.id | tostring) == \"$HEAD_REPO\")][0] | \"\\(.id) \\(.run_attempt)\"")
+          read -r latest attempt <<<"$newest"
+          if [ "$latest" != "$RUN_ID" ]; then
+            echo "run $RUN_ID is superseded by $latest; not re-running"
+          elif [ "$attempt" -ge 3 ]; then
+            echo "run $RUN_ID is on attempt $attempt; leaving it red"
+          else
+            echo "job $lost never got a runner; re-running the failed jobs"
+            gh run rerun "$RUN_ID" --failed --repo "$REPO"
+          fi

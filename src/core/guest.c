@@ -356,7 +356,7 @@ static uint64_t pt_alloc_page(guest_t *g)
  * the whole table must fit inside the primary buffer, not merely its first
  * byte. The walker screens descriptors through gva_pt_table_offset before
  * getting here, but the ~20 other call sites -- find_l2_entry,
- * guest_map_va_range, guest_extend_page_tables, guest_invalidate_ptes,
+ * guest_map_va_range, ensure_l2_entry, guest_invalidate_ptes,
  * guest_update_perms, guest_install_va_pages, and the ttbr0 roots -- derive the
  * offset with a bare "ipa - base" and no bound at all, and unlike the walker
  * they WRITE descriptors.
@@ -3291,6 +3291,48 @@ uint64_t guest_build_page_tables(guest_t *g, const mem_region_t *regions, int n)
     return ttbr0;
 }
 
+/* Return the L2 entry for the 2 MiB block at offset addr, allocating the L1 and
+ * L2 tables on the way to it. The entry itself is left as found, so it may be
+ * invalid. NULL when addr is out of range or the page table pool is empty.
+ */
+static uint64_t *ensure_l2_entry(guest_t *g, uint64_t addr)
+{
+    uint64_t base = g->ipa_base, ipa = base + addr;
+    uint64_t *l0 = pt_at(g, g->ttbr0 - base);
+
+    /* L0 index: which 512GiB slot (>512GiB addresses need L0[1]+) */
+    unsigned l0_idx = (unsigned) (ipa / (512ULL * BLOCK_1GIB));
+    if (l0_idx >= 512) {
+        log_error("guest: IPA 0x%llx out of L0 range",
+                  (unsigned long long) ipa);
+        return NULL;
+    }
+
+    /* Allocate L1 table on first access to each L0 slot */
+    if (!(l0[l0_idx] & PT_VALID)) {
+        uint64_t l1_gpa = pt_alloc_page(g);
+        if (!l1_gpa)
+            return NULL;
+        pte_store_release(&l0[l0_idx], (base + l1_gpa) | PT_VALID | PT_TABLE);
+    }
+
+    uint64_t l1_ipa = l0[l0_idx] & 0xFFFFFFFFF000ULL;
+    uint64_t *l1 = pt_at(g, l1_ipa - base);
+    unsigned l1_idx = (unsigned) ((ipa % (512ULL * BLOCK_1GIB)) / BLOCK_1GIB);
+
+    /* Ensure L1 entry points to an L2 table */
+    if (!(l1[l1_idx] & PT_VALID)) {
+        uint64_t l2_gpa = pt_alloc_page(g);
+        if (!l2_gpa)
+            return NULL;
+        pte_store_release(&l1[l1_idx], (base + l2_gpa) | PT_VALID | PT_TABLE);
+    }
+
+    uint64_t l2_ipa = l1[l1_idx] & 0xFFFFFFFFF000ULL;
+    uint64_t *l2 = pt_at(g, l2_ipa - base);
+    return &l2[(ipa % BLOCK_1GIB) / BLOCK_2MIB];
+}
+
 /* Extend page tables to cover [start, end) with 2MiB block descriptors. Walks
  * the existing L0->L1 structure (from g->ttbr0) and allocates new L2 tables as
  * needed. This is safe to call while the vCPU is paused (during HVC #5
@@ -3331,10 +3373,6 @@ int guest_extend_page_tables(guest_t *g,
 
     uint64_t base = g->ipa_base;
 
-    /* Navigate to L0 table */
-    uint64_t l0_gpa_off = g->ttbr0 - base;
-    uint64_t *l0 = pt_at(g, l0_gpa_off);
-
     /* Walk 2MiB blocks in [start, end). Track the smallest sub-range whose L2
      * entry actually transitioned from unmapped to mapped; blocks that were
      * already valid get no new descriptor and need no TLBI (false-positive
@@ -3350,48 +3388,9 @@ int guest_extend_page_tables(guest_t *g,
     for (uint64_t addr = addr_start; addr < addr_end; addr += BLOCK_2MIB) {
         uint64_t ipa = base + addr;
 
-        /* L0 index: which 512GiB slot (>512GiB addresses need L0[1]+) */
-        unsigned l0_idx = (unsigned) (ipa / (512ULL * BLOCK_1GIB));
-        if (l0_idx >= 512) {
-            log_error("guest: IPA 0x%llx out of L0 range in extend",
-                      (unsigned long long) ipa);
+        uint64_t *l2_entry = ensure_l2_entry(g, addr);
+        if (!l2_entry)
             return -1;
-        }
-
-        /* Allocate L1 table on first access to each L0 slot */
-        if (!(l0[l0_idx] & PT_VALID)) {
-            uint64_t l1_gpa = pt_alloc_page(g);
-            if (!l1_gpa)
-                return -1;
-            pte_store_release(&l0[l0_idx],
-                              (base + l1_gpa) | PT_VALID | PT_TABLE);
-        }
-
-        uint64_t l1_ipa = l0[l0_idx] & 0xFFFFFFFFF000ULL;
-        uint64_t *l1 = pt_at(g, l1_ipa - base);
-
-        unsigned l1_idx =
-            (unsigned) ((ipa % (512ULL * BLOCK_1GIB)) / BLOCK_1GIB);
-        if (l1_idx >= 512) {
-            log_error("guest: IPA 0x%llx out of L1 range in extend",
-                      (unsigned long long) ipa);
-            return -1;
-        }
-
-        /* Ensure L1 entry points to an L2 table */
-        if (!(l1[l1_idx] & PT_VALID)) {
-            uint64_t l2_gpa = pt_alloc_page(g);
-            if (!l2_gpa)
-                return -1;
-            pte_store_release(&l1[l1_idx],
-                              (base + l2_gpa) | PT_VALID | PT_TABLE);
-        }
-
-        /* Navigate to L2 table */
-        uint64_t l2_ipa = l1[l1_idx] & 0xFFFFFFFFF000ULL;
-        uint64_t *l2 = pt_at(g, l2_ipa - base);
-
-        unsigned l2_idx = (unsigned) ((ipa % BLOCK_1GIB) / BLOCK_2MIB);
 
         /* Only map if not already mapped. A negative TLB entry from a prior
          * translation fault is possible only for VAs that were unmapped at the
@@ -3405,9 +3404,9 @@ int guest_extend_page_tables(guest_t *g,
          * an explicit PT_VALID test so the intent survives a future
          * descriptor-bit renumbering.
          */
-        if (l2[l2_idx] & PT_VALID)
+        if (*l2_entry & PT_VALID)
             continue;
-        pte_store_release(&l2[l2_idx], make_block_desc(ipa, perms));
+        pte_store_release(l2_entry, make_block_desc(ipa, perms));
         if (!bcast) {
             if (addr < changed_lo)
                 changed_lo = addr;

@@ -916,33 +916,37 @@ static uint64_t high_va_backing_limit(const guest_t *g)
     return g->kbuf_gpa ? g->kbuf_gpa : g->interp_base - INFRA_RESERVE;
 }
 
-/* Raise the high-water mark the fork IPC copy reads for a mapping placed at
- * [start, end): mmap_next at or above MMAP_BASE, mmap_rx_next for an exec-only
- * (@rx) mapping in the mmap RX area, and otherwise the span on the mapping's
- * side of the image. A fixed exec-only mapping below MMAP_RX_BASE goes to a
- * span, as [MMAP_RX_BASE, mmap_rx_next) never reaches it.
+/* The first 2 MiB block at or above @gpa where @span bytes of backing miss
+ * every identity mapping. A fixed mapping can sit above mmap_next, and stepping
+ * past each one, rather than past the hull mmap_above_limit records, keeps the
+ * free space between two of them usable. Regions that start at or above @limit,
+ * such as every Rosetta high-VA one, cannot change whether the range fits.
+ *
+ * This is first fit from a cursor that only moves up, not a free-space
+ * allocator: when a request too big for the gap below a fixed mapping goes past
+ * it, mmap_next follows and that gap is never used for backing again.
  */
-static void mmap_raise_mark(guest_t *g, uint64_t start, uint64_t end, bool rx)
+static uint64_t high_va_backing_start(const guest_t *g,
+                                      uint64_t gpa,
+                                      uint64_t span,
+                                      uint64_t limit)
 {
-    if (start >= MMAP_BASE) {
-        /* sys_mmap_high_va takes backing from above mmap_next, up to
-         * high_va_backing_limit, so a fixed mapping anywhere below that limit,
-         * past mmap_limit too, raises the mark to its end: the backing then
-         * cannot take its pages, and the region copy sends them.
-         */
-        uint64_t limit = high_va_backing_limit(g);
-        uint64_t mark = end < limit ? end : limit;
-        if (start < limit && mark > g->mmap_next)
-            g->mmap_next = mark;
-        return;
+    for (int i = guest_region_first_end_above(g, gpa); i < g->nregions; i++) {
+        const guest_region_t *r = &g->regions[i];
+        if (r->start >= limit)
+            break;
+        if (r->gpa_base != r->start || r->end <= gpa)
+            continue;
+        if (r->start >= gpa && r->start - gpa >= span)
+            break;
+        gpa = ALIGN_UP(r->end, BLOCK_2MIB);
     }
-    if (rx && start >= MMAP_RX_BASE) {
-        if (end > g->mmap_rx_next)
-            g->mmap_rx_next = end;
-        return;
-    }
-    guest_span_t *span =
-        start < g->elf_load_min ? &g->mmap_below_image : &g->mmap_above_image;
+    return gpa;
+}
+
+/* Widen @span to cover [start, end). */
+static void span_widen(guest_span_t *span, uint64_t start, uint64_t end)
+{
     if (!span->end) {
         *span = (guest_span_t) {start, end};
         return;
@@ -951,6 +955,54 @@ static void mmap_raise_mark(guest_t *g, uint64_t start, uint64_t end, bool rx)
         span->start = start;
     if (end > span->end)
         span->end = end;
+}
+
+/* Raise the high-water mark the fork IPC copy reads for a mapping placed at
+ * [start, end): at or above MMAP_BASE, mmap_next up to mmap_limit and
+ * mmap_above_limit past it, mmap_rx_next for an exec-only (@rx) mapping in the
+ * mmap RX area, and otherwise the span on the mapping's side of the image,
+ * without the part of a mapping starting in that area below mmap_rx_next. A
+ * fixed exec-only mapping below MMAP_RX_BASE goes to a span, as [MMAP_RX_BASE,
+ * mmap_rx_next) never reaches it.
+ */
+static void mmap_raise_mark(guest_t *g, uint64_t start, uint64_t end, bool rx)
+{
+    if (start >= MMAP_BASE) {
+        /* mmap_next is also the cursor sys_mmap_high_va takes backing from, so
+         * a fixed mapping raises it to mmap_limit at most; what it places above
+         * goes to mmap_above_limit, up to where that backing window ends: the
+         * Rosetta kbuf and image above it are sent as blocks of their own.
+         */
+        if (start < g->mmap_limit) {
+            uint64_t mark = end < g->mmap_limit ? end : g->mmap_limit;
+            if (mark > g->mmap_next)
+                g->mmap_next = mark;
+        }
+        uint64_t top = high_va_backing_limit(g);
+        uint64_t lo = start > g->mmap_limit ? start : g->mmap_limit;
+        uint64_t hi = end < top ? end : top;
+        if (lo < hi)
+            span_widen(&g->mmap_above_limit, lo, hi);
+        return;
+    }
+    if (rx && start >= MMAP_RX_BASE) {
+        if (end > g->mmap_rx_next)
+            g->mmap_rx_next = end;
+        return;
+    }
+
+    /* The mmap RX copy already sends what lies inside it, such as the data
+     * segment ld.so maps fixed into a library's exec-only reservation; a span
+     * widened over it would also pull in all between it and the image. Only the
+     * part past mmap_rx_next goes to a span.
+     */
+    if (start >= MMAP_RX_BASE && start < g->mmap_rx_next)
+        start = g->mmap_rx_next;
+    if (start >= end)
+        return;
+    span_widen(
+        start < g->elf_load_min ? &g->mmap_below_image : &g->mmap_above_image,
+        start, end);
 }
 
 /* Convert Linux PROT_* flags to guest page table permission bits. MEM_PERM_R is
@@ -1447,6 +1499,8 @@ static int64_t sys_mmap_high_va(guest_t *g,
             ALIGN_UP((g->mmap_end > g->mmap_next) ? g->mmap_end : g->mmap_next,
                      BLOCK_2MIB);
         backing_limit = high_va_backing_limit(g);
+        backing_gpa_start = high_va_backing_start(g, backing_gpa_start,
+                                                  backing_span, backing_limit);
         if (backing_gpa_start >= backing_limit ||
             backing_span > backing_limit - backing_gpa_start)
             goto fail;
@@ -2298,7 +2352,7 @@ typedef struct {
     uint64_t end;
     uint64_t rx_next;
     uint64_t rx_end;
-    guest_span_t below_image, above_image;
+    guest_span_t below_image, above_image, above_limit;
     uint64_t rw_gap_hint;
     uint64_t rx_gap_hint;
 } mmap_alloc_state_t;
@@ -2321,6 +2375,7 @@ static mmap_alloc_state_t mmap_alloc_save(const guest_t *g)
         .rx_end = g->mmap_rx_end,
         .below_image = g->mmap_below_image,
         .above_image = g->mmap_above_image,
+        .above_limit = g->mmap_above_limit,
         .rw_gap_hint = g->mmap_rw_gap_hint,
         .rx_gap_hint = g->mmap_rx_gap_hint,
     };
@@ -2334,6 +2389,7 @@ static void mmap_alloc_restore(guest_t *g, const mmap_alloc_state_t *saved)
     g->mmap_rx_end = saved->rx_end;
     g->mmap_below_image = saved->below_image;
     g->mmap_above_image = saved->above_image;
+    g->mmap_above_limit = saved->above_limit;
     g->mmap_rw_gap_hint = saved->rw_gap_hint;
     g->mmap_rx_gap_hint = saved->rx_gap_hint;
 }

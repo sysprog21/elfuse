@@ -33,6 +33,7 @@
 #include "core/stack.h"
 #include "core/vdso.h"
 
+#include "runtime/fork-snapshot.h"
 #include "runtime/forkipc.h"
 #include "runtime/futex.h"
 #include "runtime/thread.h"
@@ -1830,11 +1831,11 @@ static unsigned int exec_reset_for_new_image(guest_t *g, bool target_is_rosetta)
 
     /* Before the reset, not after: guest_reset either writes zeroes through
      * each region's host VA, which for an overlaid region is the backing file's
-     * page cache, or punches the slab file, which an overlaid VA does not show.
-     * Dropping the overlays first makes both reach the slab, and leaves the new
-     * image with plain slab backing at that VA rather than a host file. Fatal
-     * on failure for the same reason the whole region past the point of no
-     * return is: the alternative is zeroing a user's file.
+     * page cache, or maps a fresh slab over all of them at once. Dropping the
+     * overlays first makes both reach the slab, and leaves the new image with
+     * plain slab backing at that VA rather than a host file. Fatal on failure
+     * for the same reason the whole region past the point of no return is: the
+     * alternative is zeroing a user's file.
      */
     int overlay_err = mmap_exec_drop_overlays(g);
     if (overlay_err < 0) {
@@ -1846,6 +1847,7 @@ static unsigned int exec_reset_for_new_image(guest_t *g, bool target_is_rosetta)
     }
 
     guest_reset(g);
+    fork_snapshot_retire();
 
     /* After the reset, which finds the kbuf to zero through this state. */
     if (g->is_rosetta && !target_is_rosetta)

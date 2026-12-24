@@ -7,16 +7,11 @@
  * A fork child forks a grandchild and writes the shared word as soon as fork
  * returns. The grandchild has to read the value from before the fork. A second
  * child forks a grandchild over untouched memory, then maps a file MAP_SHARED
- * there, writes it and forks again, which copies the file's bytes into the slab
- * file with pwrite. That grandchild has to read zeros there.
- *
- * The lane makes the grandchild map the child's live slab file, holds it before
- * it maps, and gives the fork socket room for the whole payload, so only the
- * child's wait for that mapping keeps the write out of the grandchild.
+ * there, writes it and forks again. That grandchild has to read zeros there.
  */
 
 #if !defined(__aarch64__)
-#error "test-fork-live-fd-ack is aarch64-only"
+#error "test-fork-nested-write is aarch64-only"
 #endif
 
 #include <stdint.h>
@@ -51,8 +46,8 @@ static int wait_status(pid_t pid)
 }
 
 /* Fork; the new process exits KEPT when *@word holds EARLY_MARK, SAW_LATE when
- * it holds LATE_MARK, and LOST otherwise. It runs in registers only, because
- * without the wait its stack would show the caller's writes after the fork too.
+ * it holds LATE_MARK, and LOST otherwise. It runs in registers only, because a
+ * leaked write could reach its stack too.
  *
  * Returns the pid, or a negative errno.
  */
@@ -87,7 +82,7 @@ static long fork_and_check(volatile uint64_t *word)
     return ret;
 }
 
-/* Runs in the first child, whose fork sends its live slab file. */
+/* Runs in the first child. */
 static int child(volatile uint64_t *word)
 {
     long pid = fork_and_check(word);
@@ -123,7 +118,7 @@ static int overlay_child(void)
     if (pid < 0)
         return CHILD_ERROR;
 
-    char path[] = "/tmp/test-fork-live-fd-ack-XXXXXX";
+    char path[] = "/tmp/test-fork-nested-write-XXXXXX";
     int fd = mkstemp(path);
     int rc = CHILD_ERROR;
     if (fd >= 0) {
@@ -177,18 +172,18 @@ int main(void)
     if (pid == 0)
         _exit(overlay_child());
 
-    TEST("grandchild misses a later file overlay sync");
+    TEST("grandchild misses a later file mapping");
     rc = pid < 0 ? CHILD_ERROR : wait_status(pid);
     if (rc == KEPT) {
         PASS();
     } else if (rc == SAW_LATE) {
-        FAIL("the overlay bytes copied after fork reached the grandchild");
+        FAIL("the file bytes written after fork reached the grandchild");
     } else {
         char msg[64];
         snprintf(msg, sizeof(msg), "the grandchild ended with status %d", rc);
         FAIL(msg);
     }
 
-    SUMMARY("test-fork-live-fd-ack");
+    SUMMARY("test-fork-nested-write");
     return fails ? 1 : 0;
 }

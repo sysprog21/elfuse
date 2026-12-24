@@ -10,7 +10,7 @@
  * fork-state, the child sees a stale snapshot of the parent's pre-fork contents
  * and writes from each side stay private.
  *
- * Three scenarios:
+ * Six scenarios:
  *   1. Regular file: shared mmap of a tmp file; parent writes appear
  *      in child mapping AND on disk; child writes appear in parent
  *      mapping AND on disk.
@@ -18,6 +18,10 @@
  *   3. MAP_SHARED|MAP_ANONYMOUS: parent and child both see each
  *      other's writes through the kernel-managed memfd that elfuse
  *      installs at fork time.
+ *   4. Unmapping one page of a shared mapping keeps its other pages, which can
+ *      share a 16 KiB host page with it.
+ *   5. fork with a mapping that reaches past the end of its file.
+ *   6. fork with a mapping of a file that was opened read-only.
  */
 
 #include <fcntl.h>
@@ -422,6 +426,128 @@ static void test_shm_cross_fork(void)
     close(fd);
 }
 
+#define SPAN 65536
+#define PAGE 4096
+
+static bool all_bytes(const char *p, size_t len, char want)
+{
+    for (size_t i = 0; i < len; i++)
+        if (p[i] != want)
+            return false;
+    return true;
+}
+
+/* An unlinked file of @size bytes. Returns the descriptor, or -1. */
+static int temp_file(off_t size)
+{
+    char name[] = "/tmp/elfuse-cf-tmp-XXXXXX";
+    int fd = mkstemp(name);
+    if (fd < 0)
+        return -1;
+    unlink(name);
+    if (ftruncate(fd, size) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* Test 4: the pages next to one that is unmapped. */
+static void test_unmap_keeps_neighbours(void)
+{
+    TEST("unmapping a file page keeps private neighbours");
+    int fd = temp_file(PAGE);
+    char *p = mmap(NULL, SPAN, PROT_READ | PROT_WRITE,
+                   MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (fd < 0 || p == MAP_FAILED) {
+        FAIL("setup");
+        return;
+    }
+    memset(p, 'n', SPAN);
+    char *file =
+        mmap(p, PAGE, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
+    EXPECT_TRUE(file == p && munmap(p, PAGE) == 0 &&
+                    all_bytes(p + PAGE, SPAN - PAGE, 'n'),
+                "bytes lost");
+    munmap(p, SPAN);
+    close(fd);
+
+    TEST("unmapping a shared page after fork keeps the rest");
+    p = mmap(NULL, SPAN, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1,
+             0);
+    if (p == MAP_FAILED) {
+        FAIL("mmap");
+        return;
+    }
+    memset(p, 's', SPAN);
+    pid_t pid = fork();
+    if (pid == 0)
+        _exit(0);
+    int status = -1;
+    EXPECT_TRUE(pid > 0 && waitpid(pid, &status, 0) == pid && status == 0 &&
+                    munmap(p, PAGE) == 0 &&
+                    all_bytes(p + PAGE, SPAN - PAGE, 's'),
+                "bytes lost");
+    munmap(p, SPAN);
+}
+
+/* Test 5: the pages past the end of the file cannot be read, on Linux either.
+ */
+static void test_fork_past_eof(void)
+{
+    TEST("fork with a mapping past the end of its file");
+    int fd = temp_file(SPAN);
+    char *p = fd < 0
+                  ? MAP_FAILED
+                  : mmap(NULL, SPAN, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (p == MAP_FAILED || ftruncate(fd, SPAN / 4) != 0) {
+        FAIL("setup");
+        return;
+    }
+    p[0] = 'f';
+    pid_t pid = fork();
+    if (pid == 0)
+        _exit(p[0] == 'f' ? 0 : 1);
+    int status = -1;
+    EXPECT_TRUE(pid > 0 && waitpid(pid, &status, 0) == pid && status == 0,
+                "fork failed, or the child lost the file");
+    munmap(p, SPAN);
+    close(fd);
+}
+
+/* Test 6: elfuse copies such a file at mmap and has no live mapping to hand on.
+ */
+static void test_fork_read_only_file(void)
+{
+    TEST("fork with a mapping of a file opened read-only");
+    char name[] = "/tmp/elfuse-cf-ro-XXXXXX";
+    char bytes[SPAN / 4];
+    memset(bytes, 'r', sizeof(bytes));
+    int fd = mkstemp(name);
+    if (fd < 0) {
+        FAIL("mkstemp");
+        return;
+    }
+    int ro = open(name, O_RDONLY);
+    unlink(name);
+    char *p = MAP_FAILED;
+    if (write(fd, bytes, sizeof(bytes)) == (ssize_t) sizeof(bytes))
+        p = mmap(NULL, sizeof(bytes), PROT_READ, MAP_SHARED, ro, 0);
+    close(fd);
+    close(ro);
+    if (p == MAP_FAILED) {
+        FAIL("setup");
+        return;
+    }
+    pid_t pid = fork();
+    if (pid == 0)
+        _exit(all_bytes(p, sizeof(bytes), 'r') ? 0 : 1);
+    int status = -1;
+    EXPECT_TRUE(pid > 0 && waitpid(pid, &status, 0) == pid && status == 0,
+                "fork failed, or the bytes are lost");
+    munmap(p, sizeof(bytes));
+}
+
 int main(void)
 {
     printf("test-cross-fork-mapshared: cross-fork MAP_SHARED tests\n\n");
@@ -432,6 +558,12 @@ int main(void)
     test_anon_shared_cross_fork();
     fflush(stdout);
     test_shm_cross_fork();
+    fflush(stdout);
+    test_unmap_keeps_neighbours();
+    fflush(stdout);
+    test_fork_past_eof();
+    fflush(stdout);
+    test_fork_read_only_file();
     fflush(stdout);
 
     SUMMARY("test-cross-fork-mapshared");

@@ -56,7 +56,7 @@ int main(void)
         }
 
         /* Nested clone: the child forks a grandchild with the same flags. This
-         * exercises the child-side CoW shm retention (issue #99 part 2): the
+         * checks that a fork child can fork in turn (issue #99 part 2): the
          * child must be able to clone its own memory again, and the grandchild
          * must likewise see a fresh TID at its ctid slot.
          */

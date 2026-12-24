@@ -279,16 +279,21 @@ violate:
   hypervisor's.
 - The child must restore `g->ttbr0` from the IPC header.
 
-The fast path takes an APFS `fclonefileat` snapshot and passes the fd via
-SCM_RIGHTS; the child maps the clone MAP_SHARED and keeps the fd for its own
-forks. The snapshot decouples parent and child even before the child maps it.
-Only the live-fd fallback is mapped MAP_PRIVATE. After sending the live fd the
-parent must not punch holes in the file, because a hole zeroes the pages that
-mapping has not copied; `memset` and other writes do not reach it. Writes made
-before the child maps would, so the child sends one byte once it has mapped the
-file, before its VM bring-up, and `sys_clone` waits for it right after sending
-the fd. That orders the forking thread's own writes; a sibling the quiesce
-timed out on can still write until the child maps.
+The parent hands its memory over as one copy-on-write Mach memory entry, and
+the child maps that entry as its slab. Neither side sees what the other writes
+to the slab after the fork, and the parent's mapping does not move. A shared
+mapping that is a host mapping of its file over the slab stays shared, since the
+child maps the same file; `fork` first moves an anonymous one to a temporary
+file for that ("mmap Notes" in `docs/internals.md`).
+
+The slab must stay one kernel object from `slab_map`: `mmap` splits 1 TiB into
+8192 map entries, and an object from `MAP_MEM_NAMED_CREATE` is copied in full at
+fork. Do not back it with a file, because a flush of the host's file systems
+then stops the guest.
+
+When the host refuses the entry, the child cannot receive it, or
+`ELFUSE_FORK_REGION_COPY` rules it out, the region copy sends only what
+`guest_get_used_regions` lists.
 
 ## Rosetta hosting
 
@@ -302,10 +307,7 @@ mappings and register state, and the ways it breaks are mapping-shaped.
 - Its kbuf is aliased twice, once under TTBR1 and once under TTBR0, so that
   tagged-pointer extraction resolves to the same physical pages from either
   side. kbuf is always RW; nothing executable is installed there.
-- Fork still attempts the APFS snapshot under Rosetta, but its fallback is
-  different: a native guest can send the live `shm_fd` when the snapshot
-  fails, and Rosetta cannot, so it drops to the region-copy path. Its
-  forks failed on the live fd, for a cause that is not known.
+- Fork hands Rosetta guests their memory in the same way as native ones.
 - For dynamic x86_64 guests the host deliberately does not load segments or
   the interpreter. The translator reads PT_INTERP itself and mmaps the loader
   out of `--sysroot` through ordinary guest syscalls.

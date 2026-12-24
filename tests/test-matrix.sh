@@ -491,6 +491,9 @@ ELFUSE_SKIP="
     test-sysroot-name-race
 "
 
+# shellcheck source=tests/lib/futex-host.sh
+source "${REPO_ROOT}/tests/lib/futex-host.sh"
+
 # Whitespace-separated membership test, shared by the per-runner skip lists so a
 # third runner does not need a third copy.
 list_has()
@@ -691,10 +694,10 @@ test_rc()
     fi
 }
 
-# A test whose only verdict is a time limit. It exits 2 when the time is over
-# the limit and 1 when anything else went wrong, so host load can excuse the
-# first and never the second. An excused run counts as skipped, not passed: it
-# did not show that the limit holds.
+# A test with a time limit. It exits 2 when nothing but the time is over the
+# limit and 1 when anything else went wrong, so host load can excuse the first
+# and never the second. An excused run counts as skipped, not passed: it did not
+# show that the limit holds.
 test_latency()
 {
     local runner="$1" label="$2"
@@ -1057,6 +1060,8 @@ run_unit_tests()
         "$bindir/test-futex-requeue-latency"
     test_check "$runner" "test-mprotect-merge" "0 failed" \
         "$bindir/test-mprotect-merge"
+    test_latency "$runner" "test-shared-futex-wake" \
+        "$bindir/test-shared-futex-wake"
     test_check "$runner" "test-futex-requeue-race" "0 failed" \
         "$bindir/test-futex-requeue-race"
     test_check "$runner" "test-simd-clone" "0 failed" "$bindir/test-simd-clone"
@@ -1835,9 +1840,14 @@ run_suite()
 # reach the first process after it has exited, and a SIGIO raise still in flight
 # at the exit. No fixture, not in either skip list. 283 and 258, observed here
 # at 347 and 321.
+#
+# Both went up by one for test-shared-futex-wake, the issue #568 regression: a
+# futex wake that crosses processes. No fixture, not in either skip list; on an
+# older host it skips its cross-process cases and still passes. 284 and 259,
+# observed here at 354 and 327.
 EXPECTED_BASELINES=(
-    "elfuse-aarch64|283|0"
-    "qemu-aarch64|258|0"
+    "elfuse-aarch64|284|0"
+    "qemu-aarch64|259|0"
     "elfuse-x86_64:apple-m1-m2|79|0"
     "elfuse-x86_64:apple-m3-plus|79|0"
     "elfuse-x86_64:apple-unknown|79|0"

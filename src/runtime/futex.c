@@ -13,13 +13,28 @@
  * current read but before the waiter sleeps) is prevented by holding the bucket
  * lock across the word-read + enqueue + cond_wait sequence. FUTEX_WAKE also
  * acquires the same bucket lock, so a wake cannot slip between the read and the
- * wait.
+ * wait. A waiter on a shared word is the exception: it drops the bucket lock
+ * and sleeps on the word itself (futex_park), so that a wake from another
+ * process can reach it.
  *
  * Timeout: FUTEX_WAIT with a non-NULL timeout uses pthread_cond_timedwait with
- * an absolute deadline. FUTEX_WAIT_BITSET always uses absolute time.
+ * an absolute deadline, or a sleep on the shared word of at most
+ * FUTEX_POLL_QUANTUM_NS at a time. FUTEX_WAIT_BITSET always uses absolute time.
  */
 
+#include <assert.h>
 #include <errno.h>
+
+/* A build with -DELFUSE_FUTEX_NO_SHARED_PARK leaves the calls out, as a build
+ * against an SDK without them does.
+ */
+#if __has_include(<os/os_sync_wait_on_address.h>) && \
+    !defined(ELFUSE_FUTEX_NO_SHARED_PARK)
+#include <os/os_sync_wait_on_address.h>
+#define FUTEX_HAVE_OS_SYNC 1
+#else
+#define FUTEX_HAVE_OS_SYNC 0
+#endif
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdbool.h>
@@ -36,6 +51,7 @@
 #include "runtime/futex.h"
 #include "runtime/thread.h"
 
+#include "syscall/internal.h"
 #include "syscall/linux-wire.h"
 #include "syscall/proc.h"
 #include "syscall/signal.h"
@@ -68,10 +84,12 @@ static _Atomic int futex_interrupt_requested = 0;
 #define FUTEX_WAKE_BITSET 10
 
 /* Strips the FUTEX_PRIVATE_FLAG (0x80) and FUTEX_CLOCK_REALTIME bits so the
- * dispatch switch sees only the base operation. Emulation doesn't differentiate
- * private vs shared futexes (single-process guest).
+ * dispatch switch sees only the base operation. Buckets are per process either
+ * way; the flag only tells futex_word_is_shared that no other process can be
+ * the waker.
  */
 #define FUTEX_CMD_MASK 0x7F
+#define FUTEX_PRIVATE_FLAG 0x80
 
 /* core/shim.S futex_wait_fast decodes the same three values as immediates,
  * because assembly cannot see these defines. That leaves the shim serving a
@@ -89,6 +107,8 @@ _Static_assert(FUTEX_WAKE == 1,
                "core/shim.S futex_wait_fast hardcodes cmp w15, #1");
 _Static_assert(FUTEX_WAKE_BITSET == 10,
                "core/shim.S futex_wait_fast hardcodes cmp w15, #10");
+_Static_assert(FUTEX_PRIVATE_FLAG == 0x80,
+               "core/shim.S futex_wake_shape hardcodes tbz w16, #7");
 
 #define FUTEX_BITSET_MATCH_ANY 0xFFFFFFFFU
 
@@ -164,6 +184,9 @@ _Static_assert(FUTEX_HASH_MULT == 0x9E3779B97F4A7C15ULL,
 typedef struct futex_waiter {
     uint64_t uaddr;            /* Guest VA being waited on */
     uint32_t bitset;           /* For WAIT_BITSET matching */
+    uint32_t *park_word;       /* Shared word this waiter sleeps on, or NULL */
+    uint32_t expected;         /* Value *park_word has while it sleeps there */
+    bool can_park;             /* FUTEX_REQUEUE may give it a park_word */
     pthread_cond_t cond;       /* Signalled by WAKE to unblock this waiter */
     _Atomic int woken;         /* Set to 1 by WAKE before signalling */
     struct futex_waiter *next; /* Next waiter in same bucket */
@@ -297,9 +320,12 @@ static bool futex_poll_signal_relock(futex_bucket_t *b)
  *
  * The kicker sets futex_kick and then looks for a park; the thread publishes
  * its park and then tests futex_kick before it sleeps. All of it is seq_cst, so
- * at least one of the two sees the other. The park is signalled under the mutex
- * it published, which closes the window between its test and its sleep. A
- * waiter FUTEX_REQUEUE moved publishes again under its new bucket's lock.
+ * at least one of the two sees the other. A park on a condvar is signalled
+ * under the mutex it published, which closes the window between its test and
+ * its sleep. A park on a shared word has no such mutex: the kicker wakes the
+ * word, and a kick that lands between the test and the sleep is seen when that
+ * sleep ends, at most FUTEX_POLL_QUANTUM_NS later. A waiter FUTEX_REQUEUE moved
+ * publishes again under its new bucket's lock.
  */
 static bool futex_kick_consume(void)
 {
@@ -329,6 +355,117 @@ static void futex_park_withdraw(void)
         atomic_store_explicit(&t->futex_park_lock, NULL, memory_order_seq_cst);
 }
 
+/* Name @word for futex_kick to wake, or stop with NULL. Named only around the
+ * sleep on it: a kick's wake of the word ends the sleep of every waiter there,
+ * in every process.
+ */
+static void futex_park_word_publish(void *word)
+{
+    thread_entry_t *t = current_thread;
+    if (t)
+        atomic_store_explicit(&t->futex_park_word, word, memory_order_seq_cst);
+}
+
+/* Darwin's wait-on-address calls carry a wait on a shared word across processes
+ * (futex_word_is_shared). They exist from macOS 14.4, so the header is used
+ * only when the SDK has it. Each call also checks the running system, which
+ * decides only in a build whose minimum macOS is older than 14.4: the build
+ * sets no minimum, so the compiler takes the build host's version. Without the
+ * calls, or when built with -DELFUSE_FUTEX_NO_SHARED_PARK, a shared word is
+ * waited on in the buckets like a private one, and no wake crosses processes.
+ */
+static bool futex_shared_park_available(void)
+{
+#if FUTEX_HAVE_OS_SYNC
+    if (__builtin_available(macOS 14.4, *))
+        return true;
+#endif
+    return false;
+}
+
+/* Wake every thread asleep on @word, in any process. */
+static void futex_word_wake_all(void *word)
+{
+#if FUTEX_HAVE_OS_SYNC
+    if (__builtin_available(macOS 14.4, *))
+        (void) os_sync_wake_by_address_all(word, sizeof(uint32_t),
+                                           OS_SYNC_WAKE_BY_ADDRESS_SHARED);
+#else
+    (void) word;
+#endif
+}
+
+/* Wake one thread asleep on @word. Returns false when none was. */
+static bool futex_word_wake_one(void *word)
+{
+#if FUTEX_HAVE_OS_SYNC
+    if (__builtin_available(macOS 14.4, *))
+        return os_sync_wake_by_address_any(word, sizeof(uint32_t),
+                                           OS_SYNC_WAKE_BY_ADDRESS_SHARED) == 0;
+#else
+    (void) word;
+#endif
+    return false;
+}
+
+/* ELFUSE_FUTEX_SLEEP_FAULT=enomem|efault|einval, a test-only knob read once,
+ * fails the first FUTEX_SLEEP_FAULTS sleeps on a shared word in each host
+ * process with that errno. The test-futex-sleep-fault lane drives it.
+ *
+ * Returns the errno to fail this sleep with, or 0.
+ */
+#define FUTEX_SLEEP_FAULTS 10
+static int futex_sleep_fault(void)
+{
+    static _Atomic int cached = -1; /* -1 = unread */
+    static _Atomic int failed = 0;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v < 0) {
+        const char *fault = getenv("ELFUSE_FUTEX_SLEEP_FAULT");
+        v = !fault                     ? 0
+            : !strcmp(fault, "enomem") ? ENOMEM
+            : !strcmp(fault, "efault") ? EFAULT
+            : !strcmp(fault, "einval") ? EINVAL
+                                       : 0;
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
+    }
+    if (v == 0 || atomic_fetch_add_explicit(&failed, 1, memory_order_relaxed) >=
+                      FUTEX_SLEEP_FAULTS)
+        return 0;
+    return v;
+}
+
+/* Sleep on @word while it holds @expected, for at most @ns.
+ *
+ * Returns 0 after a wake, and also, without sleeping, when @word does not hold
+ * @expected.
+ *
+ * Returns -1 with errno set otherwise.
+ */
+static int futex_word_sleep(void *word, uint32_t expected, uint64_t ns)
+{
+    int fault = futex_sleep_fault();
+    if (fault != 0) {
+        errno = fault;
+        return -1;
+    }
+#if FUTEX_HAVE_OS_SYNC
+    if (__builtin_available(macOS 14.4, *))
+        return os_sync_wait_on_address_with_timeout(
+                   word, expected, sizeof(uint32_t),
+                   OS_SYNC_WAIT_ON_ADDRESS_SHARED, OS_CLOCK_MACH_ABSOLUTE_TIME,
+                   ns) < 0
+                   ? -1
+                   : 0;
+#else
+    (void) word;
+    (void) expected;
+    (void) ns;
+#endif
+    errno = ENOTSUP;
+    return -1;
+}
+
 /* Sleep on a published park until @until, unless a kick is already waiting. The
  * caller runs its signal check after either.
  */
@@ -343,6 +480,15 @@ static void futex_park_wait(pthread_cond_t *cond,
 void futex_kick(thread_entry_t *t)
 {
     atomic_store_explicit(&t->futex_kick, 1, memory_order_seq_cst);
+
+    /* A shared wait parks on its word, not on a condvar. Waking the address is
+     * the one way to reach it; futex_shared_park_end in futex_wait_inner tells
+     * this from a wake by the kick set above.
+     */
+    void *word =
+        atomic_load_explicit(&t->futex_park_word, memory_order_seq_cst);
+    if (word)
+        futex_word_wake_all(word);
 
     pthread_mutex_t *lock =
         atomic_load_explicit(&t->futex_park_lock, memory_order_seq_cst);
@@ -408,28 +554,46 @@ static bool bucket_has_uaddr_locked(const futex_bucket_t *b, uint64_t uaddr)
  * observing itself still queued; the release store pairs with the waiter's
  * acquire load of woken. On return *pp points at the next entry, so a scanning
  * loop should re-test *pp without advancing pp.
+ *
+ * Returns the shared word the waiter sleeps on, or NULL. The caller has to wake
+ * that word with futex_word_wake_all afterwards, once however many waiters it
+ * woke there, and can drop the bucket lock first. Nothing can name one thread
+ * asleep on a word, so that wake also ends the sleep of every other sleeper
+ * there, in this process or another. Each returns without woken set, which it
+ * reports as a wake, so a wake can end the waits of more waiters than it asked
+ * for, where Linux ends exactly that many.
  */
-static void futex_wake_waiter_locked(futex_waiter_t **pp)
+static uint32_t *futex_wake_waiter_locked(futex_waiter_t **pp)
 {
     futex_waiter_t *w = *pp;
+    uint32_t *word = w->park_word;
     *pp = w->next; /* unlink before signaling */
     atomic_store_explicit(&w->woken, 1, memory_order_release);
     pthread_cond_signal(&w->cond);
     futex_waiter_notify_group(w);
+    return word;
 }
 
 /* Wake the first waiter queued on @uaddr, whichever op parked it. The bucket
  * lock must be held. FUTEX_WAKE refuses a PI waiter, so the two callers that
  * have to reach one, FUTEX_UNLOCK_PI and the robust walk, come here instead.
+ *
+ * Returns whether there was one. *@slept_on is then what
+ * futex_wake_waiter_locked returned, for the caller to wake once it has dropped
+ * the lock, and NULL otherwise.
  */
-static void futex_wake_first_locked(futex_bucket_t *b, uint64_t uaddr)
+static bool futex_wake_first_locked(futex_bucket_t *b,
+                                    uint64_t uaddr,
+                                    uint32_t **slept_on)
 {
+    *slept_on = NULL;
     for (futex_waiter_t **pp = &b->head; *pp; pp = &(*pp)->next) {
         if ((*pp)->uaddr == uaddr) {
-            futex_wake_waiter_locked(pp);
-            return;
+            *slept_on = futex_wake_waiter_locked(pp);
+            return true;
         }
     }
+    return false;
 }
 
 /* Guarded access to a guest futex word.
@@ -804,6 +968,217 @@ static bool futex_quantum_deadline(const struct timespec *deadline,
     return true;
 }
 
+/* A wake that crosses processes.
+ *
+ * Buckets are per process. Linux keys a futex in a shared mapping, used without
+ * FUTEX_PRIVATE_FLAG, by the object behind the word, so two processes that map
+ * it meet there; a private mapping is keyed by process and address
+ * (get_futex_key in kernel/futex/core.c). Darwin's wait-on-address keys a
+ * shared waiter by the object behind the address too, so for a word in a
+ * MAP_SHARED mapping a wait of this kind parks there and a wake of this kind is
+ * sent there.
+ *
+ * That needs one host object behind the word in both processes. mem.c copies
+ * instead for a file mapping whose address or offset is not a multiple of 16
+ * KiB or whose descriptor is read-only, for each attach of a System V segment,
+ * and for an anonymous shared region that a fork cannot move to a file. Any
+ * other anonymous shared region moves to a new object at the first fork: a
+ * thread asleep on a word there across that move is reached at its next
+ * re-park.
+ *
+ * Across processes, a wait or a wake that carries the flag stays on the
+ * buckets, as on Linux, with one exception: a private wake that wakes a waiter
+ * of this process asleep on the word also wakes the word's sleepers in other
+ * processes (futex_wake_waiter_locked). Within a process both meet in the
+ * buckets, which do not record the flag: a wake without it can spend its count
+ * on a waiter with it, where Linux never matches the two.
+ */
+
+/* Whether a word of @op could be shared at all, without taking mmap_lock. */
+static bool futex_word_may_be_shared(guest_t *g, int op)
+{
+    /* The lookup that follows takes mmap_lock, and answering "private" under it
+     * would lose the wake of another process without a trace.
+     */
+    assert(!mmap_lock_held());
+
+    /* Acquire: a guest thread learns the word's address only after the mmap
+     * that recorded its region returned, so the flag is set by then.
+     */
+    return !(op & FUTEX_PRIVATE_FLAG) && futex_shared_park_available() &&
+           atomic_load_explicit(&g->has_shared_region, memory_order_acquire);
+}
+
+/* Whether a wake for the word at uaddr can come from another process. */
+static bool futex_word_is_shared(guest_t *g, uint64_t uaddr, int op)
+{
+    if (!futex_word_may_be_shared(g, op))
+        return false;
+    mmap_lock_acquire();
+    const guest_region_t *r = guest_region_find(g, uaddr);
+    bool shared = r && r->shared;
+    mmap_lock_release();
+    return shared;
+}
+
+/* Sleep until @until: on the waiter's condvar, or on its word when it waits on
+ * a shared one and @rest is false. Caller holds b->lock, and holds it again on
+ * return.
+ *
+ * A park on the word compares the word and enqueues in one step, as FUTEX_WAIT
+ * does, so the bucket lock is not needed across it. Another process reaches the
+ * waiter only while it is inside that sleep: a wake from there that comes
+ * before the sleep starts, or between two sleeps, finds nobody, and the waiter
+ * returns at its next re-park only if the word changed.
+ *
+ * Returns 1 when that park ended without an error: a wake of the word, or a
+ * word that did not hold the waiter's expected value.
+ *
+ * Returns a negative errno when the park failed, such as -EFAULT when the
+ * kernel could not read the word (it does not fault a page in) or -ENOMEM, and
+ * 0 in every other case: a timeout, an interrupted sleep, or no sleep at all.
+ */
+static int futex_park(futex_waiter_t *w,
+                      futex_bucket_t *b,
+                      const struct timespec *until,
+                      bool rest)
+{
+    if (!w->park_word || rest) {
+        futex_park_wait(&w->cond, &b->lock, until);
+        return 0;
+    }
+
+    struct timespec now;
+    clock_gettime(CLOCK_REALTIME, &now);
+    int64_t ns = timespec_to_ns_sat(until->tv_sec, until->tv_nsec) -
+                 timespec_to_ns_sat(now.tv_sec, now.tv_nsec);
+    if (ns <= 0)
+        return 0;
+
+    /* The wall clock can step back after @until was computed, and the sleep on
+     * the word runs on a clock that does not follow it.
+     */
+    if (ns > (int64_t) FUTEX_POLL_QUANTUM_NS)
+        ns = (int64_t) FUTEX_POLL_QUANTUM_NS;
+
+    /* Read under the lock: FUTEX_REQUEUE sets both under the same lock. */
+    uint32_t *word = w->park_word;
+    uint32_t expected = w->expected;
+    futex_park_word_publish(word);
+    if (futex_kick_consume()) {
+        futex_park_word_publish(NULL);
+        return 0;
+    }
+    pthread_mutex_unlock(&b->lock);
+
+    /* A wake of this process wakes the word after it sets woken, and finds
+     * nobody there until this thread sleeps. This load catches one that came
+     * since the unlock; one that comes after the load is seen when the sleep
+     * ends.
+     */
+    int rc = 0, err = 0;
+    bool woken = atomic_load_explicit(&w->woken, memory_order_acquire);
+    if (!woken) {
+        rc = futex_word_sleep(word, expected, (uint64_t) ns);
+        err = errno;
+    }
+    futex_park_word_publish(NULL);
+    pthread_mutex_lock(&b->lock);
+    if (woken)
+        return 0;
+    if (rc == 0)
+        return 1;
+    return err == ETIMEDOUT || err == EINTR ? 0 : -err;
+}
+
+/* A shared wake for more waiters than FUTEX_SHARED_WAKE_COUNTED, INT_MAX among
+ * them, is a wake of all: it wakes FUTEX_SHARED_WAKE_SINGLY one by one, for the
+ * count, and then the rest at once.
+ */
+#define FUTEX_SHARED_WAKE_COUNTED 4096
+#define FUTEX_SHARED_WAKE_SINGLY 64
+
+/* Wake up to @budget threads that sleep on the shared word at uaddr, in
+ * whichever process they wait.
+ *
+ * The count is the calls that found a waiter. Darwin keeps a woken waiter on
+ * record until its thread has run, so a call that finds no sleeper left can
+ * still succeed: a wake that asks for more waiters than are parked may report
+ * more than it woke, where Linux reports the exact number. A call can also
+ * succeed against a sleeper whose re-park has just timed out, which then sleeps
+ * on, so a waiter the count includes can stay asleep.
+ *
+ * A wake of all does not go on one by one until no waiter is left, because
+ * waiters that wait again at once could keep it going. It reports at most
+ * FUTEX_SHARED_WAKE_SINGLY.
+ */
+static int64_t futex_wake_word(const guest_t *g,
+                               uint64_t uaddr,
+                               uint32_t budget)
+{
+    void *word = guest_ptr(g, uaddr);
+    if (!word)
+        return 0;
+
+    bool all = budget > FUTEX_SHARED_WAKE_COUNTED;
+    int64_t singly = all ? FUTEX_SHARED_WAKE_SINGLY : (int64_t) budget;
+    int64_t woken = 0;
+    while (woken < singly) {
+        if (!futex_word_wake_one(word))
+            return woken;
+        woken++;
+    }
+    if (all)
+        futex_word_wake_all(word);
+    return woken;
+}
+
+/* What futex_wait_inner's loop does after a park ended without woken set. */
+typedef enum {
+    FUTEX_PARK_GO_ON,  /* run the signal check, then park again */
+    FUTEX_PARK_WOKEN,  /* the wait returns 0 */
+    FUTEX_PARK_KICKED, /* the signal check decides: EINTR, else 0 */
+} futex_park_end_t;
+
+/* What the end of a park on @w's shared word means. Caller holds the bucket
+ * lock, and passes 0 for a waiter that FUTEX_REQUEUE moved during the park.
+ *
+ * After a park that failed (@crossed < 0), a word that no longer holds the
+ * expected value ends the wait: the wake that went with the change may have
+ * come while nobody slept on the word. Otherwise the waiter goes on, and the
+ * loop has it sleep on its condvar for one quantum before it parks on the word
+ * again: the errors can pass (Darwin gives ENOMEM, and EFAULT for a valid word,
+ * when memory is low), and if they do not, the word is still read here every
+ * second pass. A word that cannot be read here either, such as one in a file
+ * that was truncated, does not end the wait: Linux reads the word before the
+ * sleep and not again, and glibc treats EFAULT from a wait as fatal.
+ *
+ * A park that ended without an error was a wake from another process, a wake of
+ * another waiter of this process on the word, or a word that no longer holds
+ * the expected value. The call returns the same for all three, and futex(2)
+ * lets callers see the last as a spurious wake. futex_kick wakes the word too,
+ * after it sets the kick, so with the kick set the signal check decides: EINTR
+ * with a signal to claim, and 0 without one, because a real wake may have
+ * counted this thread in the same instant. A signal to the process kicks every
+ * thread that could take it, so each of those that sleeps on a shared word and
+ * does not get the signal returns 0. A waiter that returns EINTR then passes
+ * one wake on to the word; with no other sleeper there, a wake that counted it
+ * is lost.
+ */
+static futex_park_end_t futex_shared_park_end(const futex_waiter_t *w,
+                                              int crossed)
+{
+    if (crossed == 0)
+        return FUTEX_PARK_GO_ON;
+    if (crossed < 0) {
+        uint32_t now;
+        return futex_word_load(w->park_word, &now) && now != w->expected
+                   ? FUTEX_PARK_WOKEN
+                   : FUTEX_PARK_GO_ON;
+    }
+    return futex_kick_consume() ? FUTEX_PARK_KICKED : FUTEX_PARK_WOKEN;
+}
+
 /* FUTEX_WAIT / FUTEX_WAIT_BITSET: atomically check word == val, then sleep. */
 static int64_t futex_wait_inner(unsigned *pub_bucket_out,
                                 guest_t *g,
@@ -811,7 +1186,8 @@ static int64_t futex_wait_inner(unsigned *pub_bucket_out,
                                 uint32_t expected,
                                 uint64_t timeout_gva,
                                 uint32_t bitset,
-                                int is_absolute)
+                                int is_absolute,
+                                int op)
 {
     if (bitset == 0)
         return -LINUX_EINVAL;
@@ -847,11 +1223,29 @@ static int64_t futex_wait_inner(unsigned *pub_bucket_out,
      * path is one that path makes regardless; an untimed wait short-circuits
      * before it.
      */
-    if (!has_timeout ||
-        futex_remaining_ns(&deadline, FUTEX_POLL_QUANTUM_NS, NULL) > 0) {
+    bool may_park =
+        !has_timeout ||
+        futex_remaining_ns(&deadline, FUTEX_POLL_QUANTUM_NS, NULL) > 0;
+    if (may_park) {
         const uint32_t *spin_word = (const uint32_t *) guest_ptr(g, uaddr);
         if (spin_word && futex_spin_word_moved(spin_word, expected))
             return -LINUX_EAGAIN;
+    }
+
+    /* A wake of the word reaches every sleeper on it, so a waiter with a mask
+     * stays on its bucket entry alone, where a wake of this process matches the
+     * mask, and no wake from another process reaches it. The lookup takes
+     * mmap_lock, which the bucket lock may not be held under, so it runs here,
+     * and only for a wait that will park: one whose word still holds the value,
+     * which returns what the check under the lock would otherwise.
+     */
+    bool shared = false;
+    if (may_park && bitset == FUTEX_BITSET_MATCH_ANY &&
+        futex_word_may_be_shared(g, op)) {
+        int64_t early = futex_should_block(g, uaddr, expected);
+        if (early != 0)
+            return early;
+        shared = futex_word_is_shared(g, uaddr, op);
     }
 
     pthread_mutex_lock(&b->lock);
@@ -866,10 +1260,23 @@ static int64_t futex_wait_inner(unsigned *pub_bucket_out,
         return block;
     }
 
+    /* A wait on a shared word sleeps on the word, where a wake from another
+     * process finds it. It is on the bucket too, so that every operation of
+     * this process meets it as it meets any other waiter.
+     */
+    uint32_t *park_word = shared ? (uint32_t *) guest_ptr(g, uaddr) : NULL;
+    if (shared && !park_word) {
+        pthread_mutex_unlock(&b->lock);
+        return -LINUX_EFAULT;
+    }
+
     /* Enqueue waiter (stack-allocated, lives on this thread's stack) */
     futex_waiter_t waiter = {
         .uaddr = uaddr,
         .bitset = bitset,
+        .park_word = park_word,
+        .expected = expected,
+        .can_park = bitset == FUTEX_BITSET_MATCH_ANY,
         .woken = 0,
         .next = b->head,
         .pub_bucket = idx,
@@ -882,6 +1289,8 @@ static int64_t futex_wait_inner(unsigned *pub_bucket_out,
 
     /* Wait until woken or timeout */
     int ret = 0;
+    int crossed = 0;
+    uint32_t *pass_on = NULL;
 
     for (;;) {
         /* FUTEX_REQUEUE may have moved the waiter since the last pass. Re-park
@@ -896,58 +1305,51 @@ static int64_t futex_wait_inner(unsigned *pub_bucket_out,
         if (atomic_load_explicit(&waiter.woken, memory_order_acquire))
             break;
 
-        if (has_timeout) {
-            /* Sleep in bounded quanta rather than to the guest deadline: a
-             * worker parked here for a long guest timeout (JVM parkNanos,
-             * sem_timedwait) would otherwise be unreachable by exit_group /
-             * futex_interrupt, outlive thread_join_workers' poll cap, and race
-             * guest_destroy's unmap. The interrupt checks mirror the no-timeout
-             * branch below.
-             */
-            struct timespec quantum = {0};
-            if (!futex_quantum_deadline(&deadline, &quantum)) {
-                ret = -LINUX_ETIMEDOUT;
-                break;
-            }
-            futex_park_wait(&waiter.cond, &b->lock, &quantum);
-            if (thread_stop_requested() || futex_interrupt_consume()) {
-                ret = -LINUX_EINTR;
-                break;
-            }
-
-            if (atomic_load_explicit(&waiter.woken, memory_order_acquire))
-                break;
-
-            /* Mirror the no-timeout branch's re-check below: without it, a
-             * thread parked in a timed FUTEX_WAIT_BITSET (glibc sem_timedwait,
-             * pthread_cond_timedwait, JVM parkNanos) only observes an expired
-             * guest itimer or a deliverable queued signal once the futex wakes
-             * or the full guest deadline elapses.
-             */
-            bool sig_ready = futex_poll_signal_relock(b);
-
-            if (atomic_load_explicit(&waiter.woken, memory_order_acquire))
-                break;
-
-            if (sig_ready) {
-                ret = -LINUX_EINTR;
-                break;
-            }
-            continue;
-        }
-
-        /* No timeout specified: poll every 100 ms to check for exit_group,
-         * futex_interrupt and expired guest itimers. A queued signal does not
-         * wait for the poll: its kick ends the sleep.
+        /* Sleep in bounded quanta, with or without a guest deadline: a worker
+         * parked here for longer (JVM parkNanos, sem_timedwait) would otherwise
+         * be unreachable by exit_group and futex_interrupt, outlive
+         * thread_join_workers' poll cap, and race guest_destroy's unmap. Each
+         * pass also checks for expired guest itimers. A queued signal does not
+         * wait for the next pass: its kick ends the sleep, on the condvar at
+         * once and on a shared word unless it lands just before that sleep
+         * starts.
          */
-        struct timespec poll_ts;
-        timespec_deadline_in_ms(&poll_ts, 100);
-        futex_park_wait(&waiter.cond, &b->lock, &poll_ts);
-
-        if (thread_stop_requested() || futex_interrupt_consume()) {
-            ret = -LINUX_EINTR;
+        struct timespec quantum = {0};
+        if (!has_timeout) {
+            timespec_deadline_in_ms(&quantum, 100);
+        } else if (!futex_quantum_deadline(&deadline, &quantum)) {
+            ret = -LINUX_ETIMEDOUT;
             break;
         }
+        uint32_t *slept_on = waiter.park_word;
+        crossed = futex_park(&waiter, b, &quantum, /*rest=*/crossed < 0);
+
+        /* FUTEX_REQUEUE took the waiter off its word during that sleep, so the
+         * end of the sleep says nothing about the wait. A wake from another
+         * process may have counted this thread first. It is not passed on:
+         * after the move, futex_requeue wakes every sleeper of the old word.
+         * home goes first: park_word is stable only under the lock of the home
+         * bucket.
+         */
+        if (&buckets[atomic_load_explicit(&waiter.home,
+                                          memory_order_acquire)] != b ||
+            waiter.park_word != slept_on)
+            crossed = 0;
+
+        /* A wake that ended the sleep may have counted this thread, so the wait
+         * then returns 0. EINTR would restart it when the stop is an execve
+         * handed to the leader, and that wake would be lost if the execve
+         * fails. The stop is seen again on the way out of the syscall.
+         */
+        if (thread_stop_requested() || futex_interrupt_consume()) {
+            ret = crossed > 0 ? 0 : -LINUX_EINTR;
+            break;
+        }
+        if (atomic_load_explicit(&waiter.woken, memory_order_acquire))
+            break;
+        futex_park_end_t end = futex_shared_park_end(&waiter, crossed);
+        if (end == FUTEX_PARK_WOKEN)
+            break;
 
         /* The confirm under sig_lock inside the claim avoids the stale-true
          * edge the atomic hint can carry after rt_sigprocmask masks the queued
@@ -965,9 +1367,13 @@ static int64_t futex_wait_inner(unsigned *pub_bucket_out,
          * issued here.
          */
         if (sig_ready) {
+            if (end == FUTEX_PARK_KICKED)
+                pass_on = slept_on;
             ret = -LINUX_EINTR;
             break;
         }
+        if (end == FUTEX_PARK_KICKED)
+            break;
     }
 
     /* Still under the bucket lock the park was published with; the dequeue
@@ -997,6 +1403,8 @@ static int64_t futex_wait_inner(unsigned *pub_bucket_out,
 
     pthread_mutex_unlock(&b->lock);
     pthread_cond_destroy(&waiter.cond);
+    if (pass_on)
+        (void) futex_word_wake_one(pass_on);
 
     if (atomic_load_explicit(&waiter.woken, memory_order_acquire))
         return 0;
@@ -1030,6 +1438,7 @@ static int64_t futex_wait_inner(unsigned *pub_bucket_out,
  */
 static int64_t futex_wait(guest_t *g,
                           uint64_t uaddr,
+                          int op,
                           uint32_t expected,
                           uint64_t timeout_gva,
                           uint32_t bitset,
@@ -1040,7 +1449,7 @@ static int64_t futex_wait(guest_t *g,
 
     shim_globals_futex_waiters_add(g, idx, +1);
     int64_t rc = futex_wait_inner(&pub, g, uaddr, expected, timeout_gva, bitset,
-                                  is_absolute);
+                                  is_absolute, op);
     shim_globals_futex_waiters_add(g, pub, -1);
     return rc;
 }
@@ -1073,10 +1482,14 @@ static bool futex_pi_waiter_within(const futex_bucket_t *b,
     return false;
 }
 
-static int64_t futex_wake(const guest_t *g,
+/* @op is the guest's futex op, or 0 for a wake elfuse sends itself. With
+ * FUTEX_PRIVATE_FLAG in it, no part of the budget goes to other processes.
+ */
+static int64_t futex_wake(guest_t *g,
                           uint64_t uaddr,
                           uint32_t val,
-                          uint32_t bitset)
+                          uint32_t bitset,
+                          int op)
 {
     if (bitset == 0)
         return -LINUX_EINVAL;
@@ -1084,6 +1497,10 @@ static int64_t futex_wake(const guest_t *g,
         return -LINUX_EINVAL;
 
     val = futex_wake_budget(val);
+
+    /* The lookup takes mmap_lock, which the bucket lock may not be held under.
+     */
+    bool cross = futex_word_is_shared(g, uaddr, op);
 
     unsigned idx = futex_hash(uaddr);
     futex_bucket_t *b = &buckets[idx];
@@ -1138,11 +1555,21 @@ static int64_t futex_wake(const guest_t *g,
         return -LINUX_EINVAL;
     }
 
+    /* Waiters of this process are woken through their entries even on a shared
+     * word: the entry sets woken under the bucket lock, which a wake of the
+     * word cannot do for a waiter that is between two parks. A waiter whose
+     * sleep a wake from another process ended keeps its entry until its thread
+     * takes this lock again, so a wake in that gap counts it a second time and
+     * can leave another waiter of this process asleep.
+     */
     futex_waiter_t **pp = &b->head;
+    uint32_t *word = NULL;
     while (*pp && (uint32_t) woken < val) {
         futex_waiter_t *w = *pp;
         if (w->uaddr == uaddr && (w->bitset & bitset) != 0) {
-            futex_wake_waiter_locked(pp);
+            uint32_t *slept_on = futex_wake_waiter_locked(pp);
+            if (slept_on)
+                word = slept_on;
             woken++;
         } else {
             pp = &w->next;
@@ -1151,6 +1578,16 @@ static int64_t futex_wake(const guest_t *g,
 
     pthread_mutex_unlock(&b->lock);
 
+    /* What is left of the budget goes to sleepers of other processes. A wake of
+     * the word for a waiter of this process wakes them all, and Darwin keeps
+     * that waiter on record until its thread has run, so counting them one call
+     * at a time would count it again: report only the waiters of this process,
+     * fewer than Linux would.
+     */
+    if (word)
+        futex_word_wake_all(word);
+    else if (cross && (uint32_t) woken < val)
+        woken += (int) futex_wake_word(g, uaddr, val - (uint32_t) woken);
     return woken;
 }
 
@@ -1173,7 +1610,8 @@ static int64_t futex_requeue(guest_t *g,
                              uint32_t requeue_count,
                              uint64_t uaddr2,
                              int do_cmp,
-                             uint32_t expected)
+                             uint32_t expected,
+                             int op)
 {
     /* Linux refuses these before taking either key; proved/futexreq.h carries
      * why the sign is only visible as the top bit here.
@@ -1183,6 +1621,12 @@ static int64_t futex_requeue(guest_t *g,
 
     if (!futex_uaddr_is_aligned(uaddr) || !futex_uaddr_is_aligned(uaddr2))
         return -LINUX_EINVAL;
+
+    /* mmap_lock may not be taken under a bucket lock, so look both up first. */
+    bool src_shared = futex_word_is_shared(g, uaddr, op);
+    uint32_t *dst_word = futex_word_is_shared(g, uaddr2, op)
+                             ? (uint32_t *) guest_ptr(g, uaddr2)
+                             : NULL;
 
     unsigned idx_src = futex_hash(uaddr);
     unsigned idx_dst = futex_hash(uaddr2);
@@ -1235,7 +1679,16 @@ static int64_t futex_requeue(guest_t *g,
         checked--;
     }
 
+    /* A moved waiter sleeps on a shared @uaddr2 while it holds this value. Read
+     * here and not at that sleep, which would take a value stored in between,
+     * with a wake that found nobody, for the one to wait on.
+     */
+    uint32_t dst_value = 0;
+    if (dst_word && !futex_word_load(dst_word, &dst_value))
+        dst_word = NULL;
+
     uint32_t woken = 0, requeued = 0;
+    uint32_t *word = NULL; /* where a waiter this call touches sleeps */
 
     /* Walk source bucket: wake up to wake_count, requeue up to requeue_count */
     futex_waiter_t **pp = &b_src->head;
@@ -1253,10 +1706,23 @@ static int64_t futex_requeue(guest_t *g,
 
         if (act == FUTEX_REQ_WAKE) {
             /* Wake this waiter: unlink from source, then signal */
-            futex_wake_waiter_locked(pp);
+            uint32_t *slept_on = futex_wake_waiter_locked(pp);
+            if (slept_on)
+                word = slept_on;
             woken++;
             /* Leave pp unchanged because *pp is already the next node */
         } else {
+            /* A sleep on the old word would wait for the wrong wake. The wake
+             * of that word below ends it, and the next one is on @uaddr2, or on
+             * the condvar when no other process can wake @uaddr2 or a wake of
+             * the word cannot match the waiter. That wake has to reach every
+             * sleeper: one from another process may have counted this waiter
+             * just before the move, and the waiter does not pass it on.
+             */
+            if (w->park_word)
+                word = w->park_word;
+            w->park_word = w->can_park ? dst_word : NULL;
+            w->expected = dst_value;
             if (idx_src == idx_dst) {
                 /* Same bucket: only the key changes. Linux's requeue_futex()
                  * takes this path too (hb1 == hb2), rewriting q->key without
@@ -1265,6 +1731,10 @@ static int64_t futex_requeue(guest_t *g,
                  */
                 w->uaddr = uaddr2;
                 pp = &w->next;
+
+                /* Off its condvar and onto the word. */
+                if (w->park_word)
+                    pthread_cond_signal(&w->cond);
             } else {
                 /* Requeue: remove from source, add to destination */
                 *pp = w->next;
@@ -1305,6 +1775,17 @@ static int64_t futex_requeue(guest_t *g,
         pthread_mutex_unlock(&b_dst->lock);
     }
 
+    /* Nothing can move a sleeper of another process, so what is left of the
+     * budget wakes those on @uaddr, which futex(2) allows as a spurious wake.
+     * They are neither woken nor requeued as the caller meant it, and are not
+     * counted.
+     */
+    uint64_t left = futex_requeue_budget(wake_count, requeue_count) -
+                    ((uint64_t) woken + requeued);
+    if (word)
+        futex_word_wake_all(word);
+    else if (src_shared && left != 0)
+        (void) futex_wake_word(g, uaddr, (uint32_t) left);
     return (int64_t) woken + requeued;
 }
 
@@ -1450,11 +1931,14 @@ static int64_t futex_wake_op(guest_t *g,
 
     /* Wake up to val waiters at uaddr (unlink woken entries) */
     int woken1 = 0;
+    uint32_t *slept1 = NULL, *slept2 = NULL;
     futex_waiter_t **pp1 = &b1->head;
     while (*pp1 && (uint32_t) woken1 < val) {
         futex_waiter_t *w = *pp1;
         if (w->uaddr == uaddr) {
-            futex_wake_waiter_locked(pp1);
+            uint32_t *slept_on = futex_wake_waiter_locked(pp1);
+            if (slept_on)
+                slept1 = slept_on;
             woken1++;
         } else {
             pp1 = &w->next;
@@ -1468,7 +1952,9 @@ static int64_t futex_wake_op(guest_t *g,
         while (*pp2 && (uint32_t) woken2 < val2) {
             futex_waiter_t *w2 = *pp2;
             if (w2->uaddr == uaddr2) {
-                futex_wake_waiter_locked(pp2);
+                uint32_t *slept_on = futex_wake_waiter_locked(pp2);
+                if (slept_on)
+                    slept2 = slept_on;
                 woken2++;
             } else {
                 pp2 = &w2->next;
@@ -1487,6 +1973,10 @@ static int64_t futex_wake_op(guest_t *g,
         pthread_mutex_unlock(&b2->lock);
     }
 
+    if (slept1)
+        futex_word_wake_all(slept1);
+    if (slept2)
+        futex_word_wake_all(slept2);
     return (int64_t) woken1 + woken2;
 }
 
@@ -1816,25 +2306,26 @@ static int64_t futex_unlock_pi(guest_t *g, uint64_t uaddr)
      */
     futex_bucket_t *b = &buckets[futex_hash(uaddr)];
     pthread_mutex_lock(&b->lock);
-    futex_wake_first_locked(b, uaddr);
+    uint32_t *slept_on;
+    (void) futex_wake_first_locked(b, uaddr, &slept_on);
     uint32_t released =
         bucket_has_uaddr_locked(b, uaddr) ? FUTEX_PI_WAITERS : 0;
 
     /* A CAS loop, because guest code may still edit a word it shares. */
-    for (;;) {
+    int64_t ret = 0;
+    for (bool done = false; !done;) {
         uint32_t v;
-        bool done;
         if (!futex_word_load(word, &v) ||
             !futex_word_cas(word, &v, released, &done)) {
-            pthread_mutex_unlock(&b->lock);
-            return -LINUX_EFAULT;
-        }
-        if (done)
+            ret = -LINUX_EFAULT;
             break;
+        }
     }
     pthread_mutex_unlock(&b->lock);
+    if (slept_on)
+        futex_word_wake_all(slept_on);
 
-    return 0;
+    return ret;
 }
 
 /* Syscall entry point. */
@@ -1851,28 +2342,30 @@ int64_t sys_futex(guest_t *g,
 
     switch (cmd) {
     case FUTEX_WAIT:
-        /* On the bucket, like FUTEX_WAIT_BITSET. Darwin's
-         * os_sync_wait_on_address would park it with no bucket lock, but the
-         * only way to reach a thread parked there is to wake its address, which
-         * it cannot tell from a FUTEX_WAKE. Ending the wait for a queued signal
-         * that way reports EINTR for a wake that counted the waiter, or 0 for a
-         * signal it could not claim. waiter.woken is what tells them apart.
+        /* On the bucket, like FUTEX_WAIT_BITSET, even when the wait also sleeps
+         * on a shared word: a sleeper on the word cannot tell a wake of the
+         * word from a signal kick, so a wake from this process sets
+         * waiter.woken under the bucket lock for each waiter it counts. Every
+         * other end of a sleep on the word, a wake from another process or the
+         * word wake that comes with another waiter's, is left to
+         * futex_shared_park_end.
          */
-        return futex_wait(g, uaddr, val, timeout_gva, FUTEX_BITSET_MATCH_ANY,
+        return futex_wait(g, uaddr, op, val, timeout_gva,
+                          FUTEX_BITSET_MATCH_ANY,
                           /*is_absolute=*/0);
 
     case FUTEX_WAKE:
-        return futex_wake(g, uaddr, val, FUTEX_BITSET_MATCH_ANY);
+        return futex_wake(g, uaddr, val, FUTEX_BITSET_MATCH_ANY, op);
 
     case FUTEX_REQUEUE:
         /* For REQUEUE, the timeout arg is repurposed as val2 (requeue count) */
         return futex_requeue(g, uaddr, val, (uint32_t) timeout_gva, uaddr2,
-                             /*do_cmp=*/0, 0);
+                             /*do_cmp=*/0, 0, op);
 
     case FUTEX_CMP_REQUEUE:
         /* Same repurposing of timeout -> val2, plus compare against val3 */
         return futex_requeue(g, uaddr, val, (uint32_t) timeout_gva, uaddr2,
-                             /*do_cmp=*/1, val3);
+                             /*do_cmp=*/1, val3, op);
 
     case FUTEX_WAKE_OP:
         /* timeout arg repurposed as val2 (wake count for uaddr2) */
@@ -1880,10 +2373,11 @@ int64_t sys_futex(guest_t *g,
                              val3);
 
     case FUTEX_WAIT_BITSET:
-        return futex_wait(g, uaddr, val, timeout_gva, val3, /*is_absolute=*/1);
+        return futex_wait(g, uaddr, op, val, timeout_gva, val3,
+                          /*is_absolute=*/1);
 
     case FUTEX_WAKE_BITSET:
-        return futex_wake(g, uaddr, val, val3);
+        return futex_wake(g, uaddr, val, val3, op);
 
     case FUTEX_LOCK_PI:
         return futex_lock_pi(g, uaddr, timeout_gva);
@@ -1902,9 +2396,12 @@ int64_t sys_futex(guest_t *g,
     }
 }
 
+/* Linux sends this wake, the CLONE_CHILD_CLEARTID one, without
+ * FUTEX_PRIVATE_FLAG, so it reaches a waiter in another process.
+ */
 int futex_wake_one(guest_t *g, uint64_t uaddr)
 {
-    return (int) futex_wake(g, uaddr, 1, FUTEX_BITSET_MATCH_ANY);
+    return (int) futex_wake(g, uaddr, 1, FUTEX_BITSET_MATCH_ANY, 0);
 }
 
 /* Unlink a waiter from whichever bucket it currently sits in. The waiter's
@@ -2118,6 +2615,8 @@ int64_t sys_futex_waitv(guest_t *g,
         futex_waiter_t *w = &waiters[i];
         w->uaddr = uaddr;
         w->bitset = FUTEX_BITSET_MATCH_ANY;
+        w->park_word = NULL;
+        w->can_park = false;
         atomic_store_explicit(&w->woken, 0, memory_order_relaxed);
         w->next = b->head;
         w->group_lock = &shared.lock;
@@ -2261,14 +2760,21 @@ unlock_early:
 
 /* Wake one waiter on a word the robust walk just marked FUTEX_OWNER_DIED. PI or
  * not: a FUTEX_LOCK_PI waiter is the one a PI mutex has, and FUTEX_WAKE would
- * refuse it.
+ * refuse it. Linux sends this wake without FUTEX_PRIVATE_FLAG, so with no
+ * waiter in this process it goes to one that sleeps on a shared word in
+ * another.
  */
-static void futex_wake_owner_died(uint64_t uaddr)
+static void futex_wake_owner_died(guest_t *g, uint64_t uaddr)
 {
     futex_bucket_t *b = &buckets[futex_hash(uaddr)];
     pthread_mutex_lock(&b->lock);
-    futex_wake_first_locked(b, uaddr);
+    uint32_t *slept_on;
+    bool woke = futex_wake_first_locked(b, uaddr, &slept_on);
     pthread_mutex_unlock(&b->lock);
+    if (slept_on)
+        futex_word_wake_all(slept_on);
+    if (!woke && futex_word_is_shared(g, uaddr, 0))
+        (void) futex_wake_word(g, uaddr, 1);
 }
 
 void robust_list_walk(guest_t *g, thread_entry_t *t)
@@ -2340,7 +2846,7 @@ void robust_list_walk(guest_t *g, thread_entry_t *t)
                         "failed; waiters on this lock may hang",
                         (unsigned long long) futex_gva);
                 else
-                    futex_wake_owner_died(futex_gva);
+                    futex_wake_owner_died(g, futex_gva);
             }
         }
 
@@ -2382,7 +2888,7 @@ void robust_list_walk(guest_t *g, thread_entry_t *t)
                         "0x%llx failed; waiters on this lock may hang",
                         (unsigned long long) futex_gva);
                 else
-                    futex_wake_owner_died(futex_gva);
+                    futex_wake_owner_died(g, futex_gva);
             }
         }
     }

@@ -613,8 +613,92 @@ per-bucket mutex. Each waiter has its own condition variable for precise
 wakeup. Thread exit calls `futex_wake_one()` on `clear_child_tid`, which is
 how `pthread_join()` waits via the TID address.
 
+Shared words: a wait or wake made without `FUTEX_PRIVATE_FLAG` on a word in
+a `MAP_SHARED` mapping can meet its counterpart in another process, where
+Linux keys a futex in a shared mapping by the object behind the word. Buckets
+are per process, so such a waiter with no bitset mask, besides its bucket
+entry, sleeps on the word itself with Darwin's wait-on-address call in its
+shared mode, which keys a sleeper by that object too. Such a wake first wakes
+the waiters of its own process through their bucket entries and sends what is
+left of its count to the word. The EL1 fast path forwards every wake that
+lacks the flag for that reason. When a worker thread exits, its
+`clear_child_tid` wake and the robust list's `FUTEX_OWNER_DIED` wake cross
+processes the same way, as on Linux. A waiter that `FUTEX_REQUEUE` or
+`FUTEX_CMP_REQUEUE` moves leaves its word. It then sleeps on the target word
+if the call lacks the flag and that word is shared, for as long as the word
+holds the value the call read there, and on its condition variable otherwise.
+
+What does not match Linux across processes:
+
+- A plain or bitset wake reaches only waiters with no mask, since a wake of
+  the word cannot match one. `FUTEX_WAKE_OP` sends nothing to the word for
+  other processes, other than the wake that comes with waking one of its own
+  waiters asleep there. PI and `futex_waitv` waiters never sleep on the word,
+  so no other process reaches them.
+- A requeue cannot move a waiter of another process. It wakes such a waiter
+  instead, which then returns 0, and does not count it, where Linux moves it
+  and counts it.
+- A wake's count can be off either way. It can report more than it woke when
+  it asks for more waiters than are parked, since Darwin keeps a woken sleeper
+  on record until its thread runs, or when a sleeper's re-park times out just
+  as the wake succeeds against it, which then sleeps on. Once it wakes a waiter
+  of its own process asleep on the word, it counts no sleeper of another
+  process that wakes with it: `FUTEX_WAKE` of 2 with one waiter in each
+  process returns 1, where Linux returns 2.
+- The buckets do not record `FUTEX_PRIVATE_FLAG`. A wake without the flag can
+  spend its count on a waiter of its own process that waits with it, and the
+  waiter of another process sleeps on. Linux never matches the two.
+- A wake for more than 4096 waiters, `INT_MAX` among them, wakes every sleeper
+  of the word and counts at most 64 sleepers of other processes.
+- A wake of the word cannot name one thread, so waking one waiter of this
+  process asleep on it, kicking one for a signal, or requeueing one ends the
+  sleep of every other sleeper on the word too, in every process, and each of
+  those returns 0. A signal to the process kicks every thread that could take
+  it, so it ends the sleep on every word where one of those threads waits.
+- A waiter that a wake from another process woke keeps its bucket entry until
+  its thread runs. A wake of its own process in that gap counts it again and
+  can leave another waiter of that process asleep.
+- A waiter that its own process woke just before it sleeps on the word starts
+  that sleep all the same. A wake that then finds no entry in the buckets, or
+  comes from another process, can count that waiter and be lost.
+- When a wake from another process and a signal end the same sleep, the waiter
+  returns `EINTR` and passes one wake on to the word. With no other sleeper
+  there, the wake that counted it is lost.
+- A waiter is reachable from another process only while it sleeps on the
+  word. A wake from there that lands just before that sleep, or between two
+  of its 100 ms re-parks, finds nobody: the waiter returns at its next
+  re-park if the word changed, and sleeps on if it did not.
+- A shared waiter returns 0 when its word changes without a wake, at its next
+  re-park, a spurious wake that futex(2) allows. A wake or a signal from its
+  own process that lands just before it sleeps on the word is seen when that
+  sleep ends, up to 100 ms later.
+- After a sleep on the word that fails, with `ENOMEM` for example, the waiter
+  returns 0 if the word has changed. Otherwise, a word that can no longer be
+  read included, it waits up to 100 ms on its condition variable, where only a
+  wake from its own process reaches it, and then sleeps on the word again.
+- A robust list is walked only when a thread other than the main one ends, by
+  itself or with its process. A mutex held by the main thread when it exits, or
+  by any thread of a process killed with `SIGKILL`, is not marked
+  `FUTEX_OWNER_DIED`, and no waiter of another process is woken.
+- Some `MAP_SHARED` memory is a copy in each process, so no wake crosses there:
+  a file mapping whose address or file offset is not a multiple of 16 KiB, or
+  whose descriptor is read-only (see "mmap Notes"); each attach of a System V
+  segment; and, from the fork on, an anonymous region that does not start on a
+  16 KiB boundary or whose last 16 KiB page holds another region too. Any other
+  anonymous region moves to a new object at the first fork, and a thread asleep
+  on a word there across that move is reached at its next re-park.
+
+The call exists from macOS 14.4. The build sets no minimum macOS, so the
+compiler takes the build host's version, and the run-time check of the call
+decides only in a build whose minimum is older than 14.4. There, on an older
+host, in a build whose SDK lacks the call, or in a build made with
+`-DELFUSE_FUTEX_NO_SHARED_PARK`, a shared word is waited on in the buckets
+like a private one, and no wake crosses processes.
+
 Atomicity: the bucket mutex is held across the futex word read and the
-waiter enqueue, so the compare-and-wait is a single critical section.
+waiter enqueue, so the compare-and-wait is a single critical section. A
+waiter asleep on a shared word drops the mutex first and relies on the
+wait-on-address call, which compares and enqueues in one step.
 
 ### Lock Map
 

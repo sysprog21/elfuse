@@ -434,6 +434,12 @@ $(BUILD_DIR)/test-rlimit-fsize: tests/test-rlimit-fsize.c | $(BUILD_DIR)
 	@echo "  CROSS   $< (with -lpthread)"
 	$(Q)$(CROSS_COMPILE)gcc $(CROSS_TEST_CFLAGS) -o $@ $< -lpthread
 
+# test-shared-futex-wake parks a second thread on a shared word to show the
+# operations of one process still meet it.
+$(BUILD_DIR)/test-shared-futex-wake: tests/test-shared-futex-wake.c | $(BUILD_DIR)
+	@echo "  CROSS   $< (with -lpthread)"
+	$(Q)$(CROSS_COMPILE)gcc $(CROSS_TEST_CFLAGS) -o $@ $< -lpthread
+
 # test-rlimit-cpu spins a worker thread under a sleeping leader to show the hard
 # limit ends the whole process.
 $(BUILD_DIR)/test-rlimit-cpu: tests/test-rlimit-cpu.c | $(BUILD_DIR)

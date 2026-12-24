@@ -82,6 +82,7 @@ typedef struct thread_entry {
     pthread_mutex_t *_Atomic futex_park_lock; /* Mutex of a condvar park */
     pthread_cond_t *_Atomic futex_park_cond;  /* Valid under that mutex */
     _Atomic uint32_t futex_kick;              /* A kick not answered yet */
+    void *_Atomic futex_park_word;            /* Word of a shared park */
 
     /* Thread-directed pending signals (Linux task->pending). tgkill/tkill and
      * pthread_kill queue here so only this thread consumes them. Written and

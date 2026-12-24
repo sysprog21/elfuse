@@ -56,6 +56,7 @@ ELFUSE_HOST_NOFILE_MIN ?= $(shell bash "$(CURDIR)/tests/test-config.sh" --host-n
         test-dir-backing-drain-error test-dir-union-fd-reuse \
         test-fstatfs-fd-identity test-fork-live-fd-exec test-fork-live-fd-ack \
         test-exec-punch test-slab-punch-fault \
+        test-futex-sleep-fault \
         test-fuse-open-lock \
         test-sigchld-late-drain \
         test-sigchld-autoreap-exit \
@@ -323,6 +324,7 @@ $(call run-lane,test-fork-live-fd-exec,a grandchild on the live slab file surviv
 $(call run-lane,test-fork-live-fd-ack,a grandchild on the live slab file misses later writes)
 $(call run-lane,test-exec-punch,execve in a fork child punches its inherited slab)
 $(call run-lane,test-slab-punch-fault,a failed slab punch falls back to memset)
+$(call run-lane,test-futex-sleep-fault,a shared futex wait survives failed sleeps on its word)
 $(call run-lane,test-fuse-open-lock,a FUSE open returns its slot and keeps the lock order)
 $(call run-lane,test-sigchld-late-drain,a late drain keeps SIGCHLD decisions and does not revive a reaped child)
 $(call run-lane,test-sigchld-autoreap-exit,an exiting parent that ignores SIGCHLD hands on no child it reaps)
@@ -2421,6 +2423,17 @@ test-slab-punch-fault: $(ELFUSE_BIN) $(TEST_DIR)/test-exec-fresh-memory
 		fi; \
 		if grep "guest_reset: pid [0-9]* punched" "$$tmpdir/$$f"; then \
 			echo "$$f: a punch succeeded under the fault"; exit 1; fi; \
+	done
+## An untimed wait on a shared futex word survives sleeps on it that fail
+# ELFUSE_FUTEX_SLEEP_FAULT fails the first 10 sleeps of each process. A waiter
+# that gives up the word after an error never returns, since the wake that comes
+# with the change of the word finds nobody asleep there. The test skips on a
+# host without the wait-on-address calls, as tests/lib/futex-host.sh reports it.
+test-futex-sleep-fault: $(ELFUSE_BIN) $(TEST_DIR)/test-shared-futex-wake
+	@. tests/lib/futex-host.sh; \
+	for f in enomem efault einval; do \
+		ELFUSE_FUTEX_SLEEP_FAULT=$$f $(ELFUSE_BIN) \
+			$(TEST_DIR)/test-shared-futex-wake sleep-fault || exit 1; \
 	done
 ## A FUSE open reserves its file slot first and keeps the lock order
 # slots fails each early return of the open more times than the slot table has

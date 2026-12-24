@@ -1,22 +1,20 @@
 /*
- * test-cntvct-thread.c -- EL0 timer counter access on cloned vCPUs
+ * EL0 timer counter access on cloned vCPUs
  *
  * Copyright 2026 elfuse contributors
  * SPDX-License-Identifier: Apache-2.0
  *
  * Linux exposes EL0 timer counter reads on AArch64. elfuse's vDSO fast path
  * depends on CNTVCT_EL0, so this test verifies worker vCPUs created by
- * clone(CLONE_THREAD) get the same virtual-counter configuration as the
- * bootstrap vCPU.
- *
- * This does not exercise elfuse's CLONE_VM-without-CLONE_THREAD worker path.
- * The production fix uses the same CNTKCTL_EL1_EL0_TIMER_EN constant for both
- * clone paths so they cannot drift, but this regression test stays on the
- * pthread/CLONE_THREAD path to remain valid on the QEMU reference lane too.
+ * clone(CLONE_THREAD) and by clone(CLONE_VM) get the same virtual-counter
+ * configuration as the bootstrap vCPU.
  */
 
 #include <pthread.h>
+#include <sched.h>
+#include <signal.h>
 #include <stdint.h>
+#include <sys/wait.h>
 
 #include "test-harness.h"
 
@@ -93,12 +91,37 @@ static void test_clone_thread_vcpu_timers(void)
     expect_timer_sample("clone(CLONE_THREAD) vCPU", &sample);
 }
 
+static int read_timer_vm_child(void *arg)
+{
+    read_timer_thread(arg);
+    return 0;
+}
+
+/* CLONE_VM without CLONE_THREAD: a child process that shares this memory. */
+static void test_clone_vm_vcpu_timers(void)
+{
+    TEST("clone(CLONE_VM) vCPU EL0 timers");
+
+    static _Alignas(16) char stack[64 * 1024];
+    timer_sample_t sample = {0};
+    pid_t pid = clone(read_timer_vm_child, stack + sizeof(stack),
+                      CLONE_VM | SIGCHLD, &sample);
+    int status = 0;
+    if (pid < 0 || waitpid(pid, &status, 0) != pid || status != 0) {
+        FAIL("clone or waitpid failed");
+        return;
+    }
+
+    expect_timer_sample("clone(CLONE_VM) vCPU", &sample);
+}
+
 int main(void)
 {
     printf("test-cntvct-thread: EL0 timer cloned vCPU tests\n\n");
 
     test_main_vcpu_timers();
     test_clone_thread_vcpu_timers();
+    test_clone_vm_vcpu_timers();
 
     SUMMARY("test-cntvct-thread");
     return fails ? 1 : 0;

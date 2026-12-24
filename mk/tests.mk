@@ -7,7 +7,7 @@
 # src/elfuse-limits.h.
 ELFUSE_HOST_NOFILE_MIN ?= $(shell bash "$(CURDIR)/tests/test-config.sh" --host-nofile)
 
-.PHONY: test-hello test-all check check-syscall-coverage check-eintr-contract check-lock-order check-atomics check-bench-report check-ascii check-usbdev-departed check-svc-tails check-skill-refs check-proof-targets test-gdbstub test-coreutils test-busybox test-shim-futex-stats test-vcpu-watchdog \
+.PHONY: test-hello test-all check check-syscall-coverage check-eintr-contract check-lock-order check-atomics check-bench-report check-ascii check-usbdev-departed check-svc-tails check-skill-refs check-proof-targets test-gdbstub test-coreutils test-busybox test-shim-futex-stats test-mmap-sparse test-vcpu-watchdog \
         test-static-bins \
         test-dynamic test-dynamic-coreutils test-glibc-dynamic \
         test-glibc-coreutils test-perf \
@@ -364,6 +364,7 @@ check: $(ELFUSE_BIN) $(TEST_DEPS) check-syscall-coverage check-eintr-contract ch
 	$(call run-lane,test-usb-sysfs-sysroot-caseexact,the /dev/bus backing run on a case-sensitive volume)
 	$(call run-lane,test-usage-synopsis,usage synopsis renderings)
 	$(call run-lane,test-shebang-host,shebang parser unit test)
+	$(call run-lane,test-mmap-sparse,anonymous mmap reuse and residency)
 	$(call run-lane,test-shim-futex-stats,futex EL1 fast path is live)
 	$(call run-lane,test-gva-contracts,proved/gva.h call-site contract checks)
 	$(call run-lane,test-proctitle-host,proctitle argv-tail regression)
@@ -1678,6 +1679,12 @@ $(BUILD_DIR)/busybox: | $(BUILD_DIR)
 	cp "$$tmpdir/root/usr/bin/busybox" "$@"; \
 	chmod 0755 "$@"; \
 	rm -rf "$$tmpdir"
+
+test-mmap-sparse: $(ELFUSE_BIN) $(TEST_DIR)/test-mmap-hint \
+		$(BUILD_DIR)/test-mmap-sparse-host
+	@$(BUILD_DIR)/test-mmap-sparse-host
+	@ELFUSE_SPARSE_ZERO=1 $(ELFUSE_BIN) --timeout 30 $(TEST_DIR)/test-mmap-hint
+	@$(call RUN_OPTIONAL_SKIP77,python3 tests/test-mmap-sparse.py $(ELFUSE_BIN) $(TEST_DIR)/test-mmap-hint,test-mmap-sparse)
 
 ## Verify the futex EL1 fast path actually served the calls, via shim counters
 test-shim-futex-stats: $(ELFUSE_BIN) $(TEST_DIR)/test-shim-futex-fast \

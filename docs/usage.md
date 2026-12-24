@@ -341,6 +341,30 @@ That has a few direct implications:
   [internals.md](internals.md), section "USB Device Passthrough", for the
   per-ioctl gaps.
 
+## Sparse anonymous mappings
+
+With `ELFUSE_SPARSE_ZERO=1`, elfuse can punch holes when mmap clears a
+private anonymous mapping of at least 1 MiB. The mapping must use the
+shared file-backed slab in `/tmp` or a cloned snapshot. Reservations
+with `PROT_NONE` and fresh, nonfixed `MAP_NORESERVE` mappings defer
+allocation and skip this step. An accessible `MAP_FIXED` replacement
+clears the range even with `MAP_NORESERVE`.
+
+elfuse punches full host pages and clears partial pages in memory.
+A private fork mapping or an anonymous slab uses ordinary clearing.
+If fork hands a child the live slab file because cloning failed, the
+parent also uses ordinary clearing, even after execve. This preserves
+pages the child has yet to copy.
+
+If an mmap punch fails, the process switches to ordinary clearing for
+this and all later mmap requests. Run with `--verbose` to see the first
+error.
+
+This can reduce resident memory for sparse allocations. Each punch holds
+the mmap lock and can delay other threads. On an M5, 18 remaps of 32 MiB
+took 317 ms with punching and 20 ms with ordinary clearing. The option
+only affects mmap. Neither munmap nor `MADV_DONTNEED` punches holes.
+
 ## Diagnostic Environment Variables
 
 Off by default, and useful when a guest misbehaves rather than in normal use:

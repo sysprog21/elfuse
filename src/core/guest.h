@@ -1332,6 +1332,14 @@ int guest_invalidate_ptes(guest_t *g, uint64_t start, uint64_t end);
  */
 int guest_update_perms(guest_t *g, uint64_t start, uint64_t end, int perms);
 
+/* A parent keeps shm_fd after handing its live file to a fork child. A hole
+ * would discard bytes the child has yet to copy, even across execve.
+ */
+static inline bool guest_slab_can_punch(const guest_t *g)
+{
+    return g->shm_fd >= 0 && !g->slab_no_punch;
+}
+
 /* Reset guest memory for execve. Zeros the ELF, brk, stack and mmap regions,
  * the page table pool, the shim and the Rosetta kbuf, and resets brk and mmap
  * allocation state. The kbuf, and everything else when the slab is an inherited

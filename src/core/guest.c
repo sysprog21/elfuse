@@ -1883,7 +1883,7 @@ static uint64_t slab_zero(guest_t *g, uint64_t gpa, uint64_t len, bool punch)
     uint64_t lo = ALIGN_UP(gpa, host_page);
     uint64_t hi = ALIGN_DOWN(gpa + len, host_page);
 
-    if (punch && g->shm_fd >= 0 && !g->slab_no_punch && hi > lo) {
+    if (punch && guest_slab_can_punch(g) && hi > lo) {
         struct fpunchhole hole = {
             .fp_offset = (off_t) lo,
             .fp_length = (off_t) (hi - lo),

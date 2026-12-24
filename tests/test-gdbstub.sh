@@ -154,6 +154,7 @@ run_raw_rsp_script()
         timeout "$timeout_sec" python3 - "$GDB_PORT" "${1:-single}" 2>&1 << 'PY'
 import socket
 import sys
+import time
 
 port = int(sys.argv[1])
 sock = socket.create_connection(("127.0.0.1", port), timeout=5)
@@ -222,6 +223,18 @@ if sys.argv[2] == "batch":
         if ack or body != "1":
             raise RuntimeError(f"unexpected batched reply: {ack!r} {body!r}")
     print("batched_replies=8")
+
+if sys.argv[2] == "interrupt":
+    # A Ctrl-C that finds the vCPU outside the guest's own code must stop it too.
+    # One that is lost shows as a receive that times out.
+    for i in range(20):
+        send_packet("c")
+        time.sleep(0.02 + 0.0007 * i)
+        sock.sendall(b"\x03")
+        _, body, _ = recv_packet()
+        if not body.startswith("T"):
+            raise RuntimeError(f"unexpected stop reply: {body!r}")
+    print("interrupts=20")
 
 sock.close()
 PY
@@ -544,6 +557,17 @@ if [ "$RAW_RSP_RC" -eq 0 ] \
     ok=1
 fi
 report "buffered packets: reply without further socket input" $ok
+stop_elfuse
+
+# Test 19: Ctrl-C stops a guest that is in and out of syscalls.
+start_elfuse "$TESTDIR/test-signal-spin" syscall-loop
+run_raw_rsp_script interrupt
+ok=0
+if [ "$RAW_RSP_RC" -eq 0 ] \
+    && echo "$RAW_RSP_OUT" | grep -q "^interrupts=20$"; then
+    ok=1
+fi
+report "interrupt: Ctrl-C stops a loop that makes syscalls" $ok
 stop_elfuse
 
 # Summary

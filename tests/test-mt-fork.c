@@ -7,9 +7,11 @@
  *
  * Creates N worker threads that write to shared memory, then forks from the
  * main thread. Verifies the child's snapshot is consistent (no torn writes from
- * partially-quiesced workers).
+ * partially-quiesced workers). The second case does so with workers that make
+ * syscalls, which a fork can catch between the guest and the host.
  *
- * Syscalls: clone(220), futex(98), clone/fork, exit(93), write(64)
+ * Syscalls: clone(220), futex(98), clone/fork, exit(93), write(64),
+ *           sched_yield(124), wait4(260)
  */
 
 #include <stdbool.h>
@@ -52,6 +54,74 @@ static int worker_fn(void *arg)
 
     raw_syscall1(93, 0); /* exit thread */
     return 0;
+}
+
+#define ROUNDS 20
+
+/* Two counters on pages of their own, one step apart at most. */
+static struct {
+    _Alignas(16384) volatile uint64_t first;
+    _Alignas(16384) volatile uint64_t second;
+} counters[N_WORKERS];
+static volatile int stop_counting = 0;
+static char counting_stacks[N_WORKERS][8192] __attribute__((aligned(16)));
+
+static void counting_fn(long id)
+{
+    while (!stop_counting) {
+        raw_syscall0(124); /* sched_yield */
+        for (int i = 0; i < 2000; i++) {
+            counters[id].first++;
+            counters[id].second++;
+        }
+    }
+    raw_syscall1(93, 0); /* exit thread */
+}
+
+/* A worker that still runs while the fork copies memory leaves the child two
+ * counters that are many steps apart. elfuse stops waiting for a worker after
+ * 100 ms, which a busy host can use up, so a few torn copies are let pass; when
+ * the workers do not stop at all, nearly every copy is torn.
+ */
+static void test_workers_with_syscalls(long flags)
+{
+    TEST("mt-fork: workers that make syscalls");
+    for (long i = 0; i < N_WORKERS; i++) {
+        long ret = raw_syscall5(
+            220, flags,
+            (long) (counting_stacks[i] + sizeof(counting_stacks[i])), 0, 0, 0);
+        if (ret < 0) {
+            stop_counting = 1;
+            FAIL("clone worker failed");
+            return;
+        }
+        if (ret == 0)
+            counting_fn(i);
+    }
+    for (int i = 0; i < N_WORKERS; i++)
+        while (counters[i].second == 0)
+            raw_syscall0(124); /* sched_yield */
+
+    int torn = 0, failed = 0;
+    for (int round = 0; round < ROUNDS && !failed; round++) {
+        long child = raw_syscall5(220, 17, 0, 0, 0, 0); /* SIGCHLD (fork) */
+        if (child == 0) {
+            int bad = 0;
+            for (int i = 0; i < N_WORKERS; i++)
+                bad |= counters[i].first - counters[i].second > 1;
+            raw_syscall1(94, bad); /* exit_group */
+        }
+        int status = 0;
+        if (child < 0 ||
+            raw_syscall4(260, child, (long) &status, 0, 0) != child)
+            failed = 1;
+        torn += status != 0;
+    }
+    stop_counting = 1;
+    if (torn)
+        printf("%d of %d torn: ", torn, ROUNDS);
+    EXPECT_TRUE(!failed && torn <= ROUNDS / 4,
+                "fork copied memory that a worker was writing");
 }
 
 int main(void)
@@ -135,6 +205,8 @@ int main(void)
         PASS();
     else
         FAIL("child saw torn write");
+
+    test_workers_with_syscalls(flags);
 
 out:
     stop_writing = 1;

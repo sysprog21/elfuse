@@ -459,6 +459,11 @@ $(BUILD_DIR)/test-usbdev-urb-loopback: \
 	@echo "  CROSS   $< (with -lpthread)"
 	$(Q)$(CROSS_COMPILE)gcc $(CROSS_TEST_CFLAGS) -o $@ $< -lpthread
 
+# test-noreserve-fault races two threads for the first touch of one mapping.
+$(BUILD_DIR)/test-noreserve-fault: tests/test-noreserve-fault.c | $(BUILD_DIR)
+	@echo "  CROSS   $< (with -lpthread)"
+	$(Q)$(CROSS_COMPILE)gcc $(CROSS_TEST_CFLAGS) -o $@ $< -lpthread
+
 # test-eventfd-semaphore-contended races two blocking readers on one eventfd.
 $(BUILD_DIR)/test-eventfd-semaphore-contended: \
 		tests/test-eventfd-semaphore-contended.c | $(BUILD_DIR)

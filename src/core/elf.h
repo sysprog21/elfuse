@@ -133,6 +133,9 @@ typedef struct {
 
 /* API */
 
+/* Open a retained executable descriptor above the host standard streams. */
+int elf_open_image(const char *path, bool nofollow);
+
 /* Load and parse an ELF64 file. Validates header, extracts PT_LOAD info.
  * Returns 0 on success, -1 on failure. Does NOT copy to guest yet.
  */

@@ -150,8 +150,12 @@ static int fork_child_restore_layout(guest_t *g, const ipc_header_t *hdr)
                   (unsigned long long) hdr->ttbr0);
         return -1;
     }
-    /* Only the high layout ends the stack at MMAP_BASE. */
-    if (hdr->layout_high != (hdr->stack_top == MMAP_BASE)) {
+    if (!fork_ipc_arenas_valid(hdr, g->mmap_limit, g->interp_base)) {
+        log_error("fork-child: invalid guest arena boundaries");
+        return -1;
+    }
+    /* A relocated Rosetta stack can end at MMAP_BASE too. */
+    if (hdr->layout_high != (!hdr->is_rosetta && hdr->stack_top == MMAP_BASE)) {
         log_error("fork-child: layout_high %d with stack_top 0x%llx",
                   hdr->layout_high, (unsigned long long) hdr->stack_top);
         return -1;
@@ -163,6 +167,8 @@ static int fork_child_restore_layout(guest_t *g, const ipc_header_t *hdr)
     g->stack_top = hdr->stack_top;
     g->layout_high = hdr->layout_high;
     g->start_stack = hdr->start_stack;
+    g->mmap_rx_base = hdr->mmap_rx_base;
+    g->mmap_rw_base = hdr->mmap_rw_base;
     g->mmap_next = hdr->mmap_next;
     g->mmap_end = hdr->mmap_end;
     g->pt_pool_next = hdr->pt_pool_next;
@@ -1910,12 +1916,21 @@ static void fork_build_header(const guest_t *g,
         .stack_top = g->stack_top,
         .layout_high = g->layout_high,
         .start_stack = g->start_stack,
-        .mmap_next = g->mmap_next,
-        .mmap_end = g->mmap_end,
+        .mmap_rx_base = g->mmap_rx_base,
+        .mmap_rw_base = g->mmap_rw_base,
+
+        /* RX gap search can spill into the RW range. Partition the marks at the
+         * RW floor without dropping the spill.
+         */
+        .mmap_next =
+            g->mmap_next > g->mmap_rx_next ? g->mmap_next : g->mmap_rx_next,
+        .mmap_end = g->mmap_end > g->mmap_rx_end ? g->mmap_end : g->mmap_rx_end,
         .pt_pool_next = g->pt_pool_next,
         .ttbr0 = g->ttbr0,
-        .mmap_rx_next = g->mmap_rx_next,
-        .mmap_rx_end = g->mmap_rx_end,
+        .mmap_rx_next = g->mmap_rx_next < g->mmap_rw_base ? g->mmap_rx_next
+                                                          : g->mmap_rw_base,
+        .mmap_rx_end =
+            g->mmap_rx_end < g->mmap_rw_base ? g->mmap_rx_end : g->mmap_rw_base,
         .mmap_below_image = g->mmap_below_image,
         .mmap_above_image = g->mmap_above_image,
         .mmap_above_limit = g->mmap_above_limit,

@@ -343,7 +343,7 @@ static bool build_boot_regions(mem_region_t *regions,
     }
 
     /* Rosetta guests never load the x86_64 ELF or its interpreter into guest
-     * memory; rosetta itself reads the target via fd 3 once it is running.
+     * memory; rosetta itself reads the target via AT_EXECFD once it is running.
      * Adding those segments to the page-table builder would emit ghost L2/L3
      * entries at the binary's x86_64 link address (typically 0x400000) pointing
      * into uninitialized primary-buffer GPAs. The rosetta image's own segments
@@ -363,15 +363,15 @@ static bool build_boot_regions(mem_region_t *regions,
                             guest_heap_premap_end(g), MEM_PERM_RW) ||
         !append_boot_region(regions, nregions, g->stack_base, g->stack_top,
                             MEM_PERM_RW) ||
-        !append_boot_region(regions, nregions, MMAP_RX_BASE,
-                            MMAP_RX_INITIAL_END, MEM_PERM_RX) ||
-        !append_boot_region(regions, nregions, MMAP_BASE, MMAP_INITIAL_END,
-                            MEM_PERM_RW)) {
+        !append_boot_region(regions, nregions, g->mmap_rx_base,
+                            g->mmap_rx_base + BLOCK_2MIB, MEM_PERM_RX) ||
+        !append_boot_region(regions, nregions, g->mmap_rw_base,
+                            g->mmap_rw_base + BLOCK_2MIB, MEM_PERM_RW)) {
         return false;
     }
 
-    g->mmap_rx_end = MMAP_RX_INITIAL_END;
-    g->mmap_end = MMAP_INITIAL_END;
+    g->mmap_rx_end = g->mmap_rx_base + BLOCK_2MIB;
+    g->mmap_end = g->mmap_rw_base + BLOCK_2MIB;
     return true;
 }
 
@@ -427,7 +427,7 @@ int guest_bootstrap_prepare(guest_t *g,
     t0 = startup_trace_now_ns();
 
     /* Opened once and kept, so that /proc/self/exe is the file mapped here. */
-    int elf_fd = open(elf_host_path, O_RDONLY | O_CLOEXEC);
+    int elf_fd = elf_open_image(elf_host_path, false);
     if (elf_fd < 0) {
         log_error("failed to load ELF: %s: %s", elf_host_path, strerror(errno));
         goto fail;
@@ -474,27 +474,13 @@ int guest_bootstrap_prepare(guest_t *g,
     memset(&rr, 0, sizeof(rr));
 
     if (want_rosetta) {
-        /* Rosetta path: no x86_64 ELF segments are loaded into guest memory
-         * (rosetta itself does that lazily once it starts running). brk and
-         * stack use the same defaults the aarch64 path falls back to when the
-         * binary sits at low VAs; the x86_64 binary's load_max would be
-         * meaningless here because nothing of it actually lives in primary
-         * buffer GPA space.
+        /* The translator maps the target at run time. Leave its fixed address
+         * range free of the initial guest mappings.
          */
         boot->elf_load_base = 0;
         g->elf_load_min = ELF_DEFAULT_BASE;
-
-        /* load_max 0, because the x86_64 image lives behind a fd rather than in
-         * guest memory: the break does not follow it. That floors to
-         * BRK_BASE_DEFAULT and clamps the stack to STACK_TOP_DEFAULT, which is
-         * the layout this site used to spell out, and now cannot drift from the
-         * one every other image gets. It cannot fail at load_max 0, the way
-         * compute_infra_layout's underflow check cannot fire today; both are
-         * checked so a later change to the layout constants is caught here
-         * rather than in the guest.
-         */
-        if (!guest_place_image(g, 0, 0)) {
-            log_error("no room for the guest stack");
+        if (!guest_rosetta_image_placement(&boot->elf_info, g->mmap_limit, g)) {
+            log_error("no room for the Rosetta layout");
             goto fail;
         }
     } else {
@@ -608,7 +594,7 @@ int guest_bootstrap_prepare(guest_t *g,
         /* /proc/self/maps for a rosetta guest reports the rosetta translator as
          * a single anonymous region covering [VA, VA+size). The original x86_64
          * binary is not loaded into guest memory; rosetta exposes it via the
-         * guest fd rosetta_finalize pre-opens (published as AT_EXECFD).
+         * guest fd rosetta_finalize installs (published as AT_EXECFD).
          */
         register_elf_segment_regions(g, &rr.rosetta_info, 0,
                                      g->rosetta_guest_base - g->rosetta_va_base,
@@ -645,22 +631,19 @@ int guest_bootstrap_prepare(guest_t *g,
 
     proc_set_shim(shim_bin, (unsigned int) shim_bin_len);
 
-    /* Not for Rosetta: an open of /proc/self/exe there opens the translator
-     * (proc_open_self_exe).
+    /* Rosetta takes the target via AT_EXECFD. Its /proc/self/exe opens the
+     * translator (proc_open_self_exe).
      */
-    if (want_rosetta) {
-        close(elf_fd);
-        elf_fd = -1;
-    }
     char comm[PROC_COMM_SIZE];
     proc_comm_from_path(comm, started_as);
-    proc_set_elf_path(elf_name, elf_fd, comm);
-    elf_fd = -1;
+    proc_set_elf_path(elf_name, want_rosetta ? -1 : elf_fd, comm);
+    if (!want_rosetta)
+        elf_fd = -1;
     if (sysroot)
         proc_set_sysroot(sysroot);
     startup_trace_step("runtime_init", t0);
 
-    /* rosetta_finalize pre-opens the x86_64 binary at the lowest free guest fd
+    /* rosetta_finalize installs the x86_64 binary at the lowest free guest fd
      * >= 3 (published as AT_EXECFD), constructs the binfmt_misc argv
      * ([ROSETTA_PATH, binary, original_argv[1..]]), refreshes
      * /proc/self/cmdline, and installs the TTBR0 kbuf alias. The aarch64 path
@@ -673,15 +656,14 @@ int guest_bootstrap_prepare(guest_t *g,
     if (want_rosetta) {
         t0 = startup_trace_now_ns();
         char staged_bss[PATH_MAX];
-        if (rosetta_stage_bss(&boot->elf_info, elf_host_path, -1, staged_bss) <
-            0) {
+        if (rosetta_stage_bss(&boot->elf_info, &elf_fd, staged_bss) < 0) {
             log_error("rosetta: failed to prepare BSS in %s: %s", elf_host_path,
                       strerror(errno));
             goto fail;
         }
         const bool staged = staged_bss[0] != '\0';
         const char *target = staged ? staged_bss : elf_host_path;
-        if (rosetta_finalize(g, 0, target, staged || elf_host_path_temp,
+        if (rosetta_finalize(g, &elf_fd, target, staged || elf_host_path_temp,
                              elf_guest_path, guest_argc, guest_argv, &rr,
                              verbose, &rosetta_argc, &rosetta_argv, NULL,
                              &rosetta_execfd) < 0) {
@@ -889,6 +871,8 @@ int guest_bootstrap_create_vcpu(guest_t *g,
 }
 
 int guest_bootstrap_rosetta_post_reset(guest_t *g,
+                                       int *image_fd,
+                                       const elf_info_t *target,
                                        const char *elf_host_path,
                                        bool elf_host_path_temp,
                                        const char *elf_guest_path,
@@ -904,23 +888,14 @@ int guest_bootstrap_rosetta_post_reset(guest_t *g,
                                        uint64_t *out_stack_pointer,
                                        uint64_t *out_ttbr0)
 {
-    if (!g || !elf_host_path || !elf_guest_path || !elf_name || !started_as ||
-        !comm || !out_entry_point || !out_stack_pointer || !out_ttbr0)
+    if (!g || !image_fd || !target || !elf_host_path || !elf_guest_path ||
+        !elf_name || !started_as || !comm || !out_entry_point ||
+        !out_stack_pointer || !out_ttbr0)
         return -1;
 
-    /* Re-anchor brk/stack to the Rosetta defaults. guest_reset already restored
-     * mmap_next/mmap_end/mmap_rx_* to their initial values, but brk/stack were
-     * tuned for the previous image, so reset them here. The x86_64 target
-     * binary lives behind fd 3, not in guest memory, so brk_base does not move
-     * with the target's load_max.
-     */
     g->elf_load_min = ELF_DEFAULT_BASE;
-
-    /* Same placement, and the same unreachable-today failure, as the bootstrap
-     * site above.
-     */
-    if (!guest_place_image(g, 0, 0)) {
-        log_error("no room for the guest stack");
+    if (!guest_rosetta_image_placement(target, g->mmap_limit, g)) {
+        log_error("no room for the Rosetta layout");
         return -1;
     }
 
@@ -963,7 +938,7 @@ int guest_bootstrap_rosetta_post_reset(guest_t *g,
     int rosetta_argc = 0;
     const char **rosetta_argv = NULL;
     int rosetta_execfd = -1;
-    if (rosetta_finalize(g, 0, elf_host_path, elf_host_path_temp,
+    if (rosetta_finalize(g, image_fd, elf_host_path, elf_host_path_temp,
                          elf_guest_path, guest_argc, guest_argv, &rr, verbose,
                          &rosetta_argc, &rosetta_argv, NULL,
                          &rosetta_execfd) < 0) {

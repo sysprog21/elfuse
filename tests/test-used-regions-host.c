@@ -11,6 +11,7 @@
 
 #include <stdbool.h>
 #include <stdio.h>
+#include <string.h>
 
 #include "core/guest.h"
 #include "core/host-sigbus.h"
@@ -237,8 +238,121 @@ static void check_capacity(void)
     EXPECT_TRUE(n == 15 && n < MAX_USED_REGIONS, "not the 15 regions");
 }
 
+static int copies_at(const used_region_t *out, int n, uint64_t addr)
+{
+    int copies = 0;
+    for (int i = 0; i < n; i++)
+        copies += addr >= out[i].offset && addr - out[i].offset < out[i].size;
+    return copies;
+}
+
+/* A mapping starting below the RW floor can extend past mmap_next. mprotect can
+ * leave the tail in a separate region.
+ */
+static void check_rosetta_crossing(void)
+{
+    const uint64_t rw = g.mmap_rw_base;
+    const uint64_t tail = rw + (1ULL << 30);
+    used_region_t out[MAX_USED_REGIONS + 2];
+    int capacity = ARRAY_SIZE(out);
+
+    TEST("Rosetta copies both pages across the RW floor");
+    g.nregions = 1;
+    g.regions[0] = (guest_region_t) {.start = rw - 4096,
+                                     .end = rw + 4096,
+                                     .gpa_base = rw - 4096,
+                                     .backing_fd = -1,
+                                     .touched = true};
+    int n = guest_get_used_regions(&g, 0, out, capacity);
+    EXPECT_TRUE(copies_at(out, n, rw - 4096) == 1 && copies_at(out, n, rw) == 1,
+                "lost or duplicated a crossing page");
+
+    TEST("Rosetta copies a merged span across both sides of the RW copy");
+    g.mmap_next = rw + BLOCK_2MIB;
+    g.regions[0].end = g.mmap_next + 4096;
+    n = guest_get_used_regions(&g, 0, out, capacity);
+    EXPECT_TRUE(copies_at(out, n, rw - 4096) == 1 &&
+                    copies_at(out, n, rw) == 1 &&
+                    copies_at(out, n, g.mmap_next) == 1,
+                "lost or duplicated part of a merged span");
+
+    TEST("Rosetta copies a split tail past the RW cursor");
+    g.regions[0].end = tail + 4096;
+    g.regions[0].touched = false;
+    guest_region_set_prot(&g, tail, tail + 4096, MEM_PERM_RW);
+    n = guest_get_used_regions(&g, 0, out, capacity);
+    EXPECT_TRUE(g.nregions == 2 && copies_at(out, n, rw) == 1 &&
+                    !copies_at(out, n, tail - 4096) &&
+                    copies_at(out, n, tail) == 1,
+                "missing tail, duplicate RW page or copied reservation");
+
+    TEST("Rosetta sends a fixed page above mmap_limit once");
+    uint64_t high = g.mmap_limit + BLOCK_2MIB;
+    g.mmap_above_limit = (guest_span_t) {high, high + 4096};
+    g.regions[1].start = g.regions[1].gpa_base = high;
+    g.regions[1].end = high + 4096;
+    n = guest_get_used_regions(&g, 0, out, capacity);
+    EXPECT_TRUE(copies_at(out, n, high) == 1, "lost or duplicated high page");
+}
+
+static void check_rosetta_layout(void)
+{
+    memset(&g, 0, sizeof(g));
+    g.is_rosetta = true;
+    const uint64_t limit = 56ULL << 30;
+    const uint64_t ends[] = {9ULL << 30, 30ULL << 30, 49ULL << 30};
+    elf_info_t target = {.e_type = ET_EXEC, .load_min = ELF_DEFAULT_BASE};
+    for (size_t i = 0; i < sizeof(ends) / sizeof(ends[0]); i++) {
+        TEST("Rosetta arena spacing on a 36-bit slab");
+        target.load_max = ends[i];
+        EXPECT_TRUE(guest_rosetta_image_placement(&target, limit, &g) &&
+                        g.brk_base >= target.load_max &&
+                        g.mmap_rx_base + BLOCK_2MIB <= g.mmap_rw_base &&
+                        g.mmap_rw_base + BLOCK_2MIB <= limit,
+                    "no room for the two seed blocks");
+    }
+
+    TEST("Rosetta preserves touched pages and skips untouched reservations");
+    const uint64_t first = ELF_DEFAULT_BASE;
+    g.guest_size = 64ULL << 30;
+    g.mmap_limit = limit;
+    g.interp_base = 60ULL << 30;
+    g.nregions = 2;
+    g.regions[0] = (guest_region_t) {.start = first,
+                                     .end = first + 4096,
+                                     .gpa_base = first,
+                                     .backing_fd = -1,
+                                     .touched = true};
+    g.regions[1] = (guest_region_t) {.start = first + 4096,
+                                     .end = g.brk_base,
+                                     .gpa_base = first + 4096,
+                                     .backing_fd = -1};
+    used_region_t out[MAX_USED_REGIONS + 2];
+    int capacity = MAX_USED_REGIONS + 2;
+    int n = guest_get_used_regions(&g, 0, out, capacity);
+    EXPECT_TRUE(guest_used_regions_capacity(&g) == capacity && n > 0 &&
+                    n < capacity &&
+                    count_range(out, n, first, first + 4096) == 1 &&
+                    !count_range(out, n, first + 4096, g.brk_base),
+                "unexpected sparse copy");
+    check_rosetta_crossing();
+
+    TEST("Rosetta rejects an incomplete region tracker");
+    g.regions_tracker_stale = true;
+    EXPECT_TRUE(guest_get_used_regions(&g, 0, out, capacity) == -1,
+                "accepted a stale region tracker");
+
+    TEST("Rosetta rejects space for just one arena");
+    target.load_max = limit - (MMAP_RX_BASE - BRK_BASE_DEFAULT) - BLOCK_2MIB;
+    EXPECT_TRUE(!guest_rosetta_image_placement(&target, limit, NULL),
+                "accepted an image with only one seed block left");
+}
+
 int main(void)
 {
+    g.brk_base = BRK_BASE_DEFAULT;
+    g.mmap_rx_base = MMAP_RX_BASE;
+    g.mmap_rw_base = MMAP_BASE;
     g.elf_load_min = ELF_DEFAULT_BASE;
     g.brk_current = ELF_DEFAULT_BASE;
     g.mmap_next = MMAP_BASE;
@@ -262,6 +376,7 @@ int main(void)
     check_high_layout();
 
     check_capacity();
+    check_rosetta_layout();
 
     SUMMARY("test-used-regions-host");
     return fails ? 1 : 0;

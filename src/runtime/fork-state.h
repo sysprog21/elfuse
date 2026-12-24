@@ -20,7 +20,7 @@
 /* Fork IPC protocol identity. Bump this whenever the header layout or ordered
  * fork payload changes incompatibly.
  */
-#define FORK_IPC_PROTOCOL_MAGIC 0x454C4742U /* "ELGB" */
+#define FORK_IPC_PROTOCOL_MAGIC 0x454C4743U /* "ELGC" */
 
 #define IPC_MAGIC_HEADER FORK_IPC_PROTOCOL_MAGIC
 #define IPC_MAGIC_SENTINEL 0x454C4F4BU /* "ELOK" */
@@ -37,6 +37,7 @@ typedef struct {
     uint64_t stack_top;
     bool layout_high;
     uint64_t start_stack;
+    uint64_t mmap_rx_base, mmap_rw_base;
     uint64_t mmap_next, mmap_end, pt_pool_next, ttbr0;
     uint64_t mmap_rx_next;
     uint64_t mmap_rx_end;
@@ -85,6 +86,25 @@ typedef struct {
      */
     linux_rlimit64_t rlimits[LINUX_RLIMIT_COUNT];
 } ipc_header_t;
+
+/* Validate both seeded blocks before trusting any restored allocator cursor. */
+static inline bool fork_ipc_arenas_valid(const ipc_header_t *h,
+                                         uint64_t limit,
+                                         uint64_t interp_base)
+{
+    uint64_t rx = h->mmap_rx_base, rw = h->mmap_rw_base;
+    uint64_t ceiling = guest_high_va_backing_limit(interp_base, h->kbuf_gpa);
+    return ceiling <= interp_base - INFRA_RESERVE && rx >= MMAP_RX_BASE &&
+           rw >= MMAP_BASE && rx < rw && rw - rx >= BLOCK_2MIB && rw < limit &&
+           limit - rw >= BLOCK_2MIB &&
+           ((rx | rw | h->mmap_end | h->mmap_rx_end) & (BLOCK_2MIB - 1)) == 0 &&
+           h->brk_base <= h->stack_base && h->stack_base < h->stack_top &&
+           (h->layout_high || h->stack_top <= rx) && h->mmap_rx_next >= rx &&
+           h->mmap_rx_next <= rw && h->mmap_next >= rw &&
+           h->mmap_next <= ceiling && h->mmap_rx_end >= rx + BLOCK_2MIB &&
+           h->mmap_rx_end <= rw && h->mmap_end >= rw + BLOCK_2MIB &&
+           h->mmap_end <= ceiling;
+}
 
 typedef struct {
     uint64_t elr_el1, sp_el0;

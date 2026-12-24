@@ -287,8 +287,62 @@ bool guest_place_image(guest_t *g, uint64_t load_min, uint64_t load_max)
 uint64_t guest_heap_premap_end(const guest_t *g)
 {
     if (!guest_layout_is_high(g))
-        return MMAP_RX_BASE;
+        return g->mmap_rx_base;
     return ALIGN_UP(g->brk_base, BLOCK_2MIB) + BRK_MIN_WINDOW;
+}
+
+/* Rosetta reserves the span of a fixed-address executable before mapping its
+ * segments. A reservation covering the heap, stack or a seeded mmap arena fails
+ * even if the overlapping address falls between two PT_LOADs.
+ */
+bool guest_rosetta_image_placement(const elf_info_t *target,
+                                   uint64_t limit,
+                                   guest_t *out)
+{
+    uint64_t lo = target->load_min, hi = target->load_max;
+    uint64_t brk = BRK_BASE_DEFAULT, stack = STACK_TOP_DEFAULT;
+    uint64_t rx = MMAP_RX_BASE, rw = MMAP_BASE;
+    /* The seeded heap, stack and RX arena form one contiguous window. */
+    bool overlaps = (lo < MMAP_RX_INITIAL_END && brk < hi) ||
+                    (lo < MMAP_INITIAL_END && rw < hi);
+    uint64_t image_end;
+    if (target->e_type == ET_EXEC &&
+        (hi > limit || !align_up_ok(hi, BLOCK_2MIB, &image_end)))
+        return false;
+    if (target->e_type == ET_EXEC && overlaps) {
+        /* Preserve the default distances from the break to the stack and
+         * executable arena. Keep the writable arena at its usual address while
+         * the relocated executable arena still fits below it.
+         */
+        brk = image_end;
+        uint64_t shift = brk - BRK_BASE_DEFAULT;
+        if (!window_fits(shift, MMAP_RX_INITIAL_END, limit))
+            return false;
+        stack = shift + STACK_TOP_DEFAULT;
+        rx = shift + MMAP_RX_BASE;
+        if (rx + BLOCK_2MIB > rw) {
+            if (window_fits(shift, MMAP_INITIAL_END, limit)) {
+                rw = shift + MMAP_BASE;
+            } else {
+                /* On a narrow IPA the usual spacing may exceed the slab. Split
+                 * the tail between both arenas, keeping a full seed block on
+                 * each side of the boundary.
+                 */
+                rw = ALIGN_DOWN(rx + (limit - rx) / 2, BLOCK_2MIB);
+                if (rw < rx + BLOCK_2MIB || limit - rw < BLOCK_2MIB)
+                    return false;
+            }
+        }
+    }
+    if (out) {
+        out->layout_high = false;
+        out->brk_base = out->brk_current = brk;
+        out->stack_top = stack;
+        out->stack_base = stack - STACK_SIZE;
+        out->mmap_rx_base = out->mmap_rx_next = rx;
+        out->mmap_rw_base = out->mmap_next = rw;
+    }
+    return true;
 }
 
 /* Compute infrastructure placement from guest_size. */
@@ -476,8 +530,8 @@ int guest_init(guest_t *g, uint64_t size, uint32_t ipa_bits)
     g->elf_load_min = ELF_DEFAULT_BASE;
     g->brk_base = BRK_BASE_DEFAULT;
     g->brk_current = BRK_BASE_DEFAULT;
-    g->mmap_next = MMAP_BASE;
-    g->mmap_rx_next = MMAP_RX_BASE;
+    g->mmap_rw_base = g->mmap_next = MMAP_BASE;
+    g->mmap_rx_base = g->mmap_rx_next = MMAP_RX_BASE;
 
     /* Query the maximum IPA size supported by the hardware/kernel. macOS 15+ on
      * Apple Silicon reports 40 bits (1TiB). Older versions or fallback yields
@@ -663,8 +717,8 @@ int guest_map_shm(guest_t *g,
     g->elf_load_min = ELF_DEFAULT_BASE;
     g->brk_base = BRK_BASE_DEFAULT;
     g->brk_current = BRK_BASE_DEFAULT;
-    g->mmap_next = MMAP_BASE;
-    g->mmap_rx_next = MMAP_RX_BASE;
+    g->mmap_rw_base = g->mmap_next = MMAP_BASE;
+    g->mmap_rx_base = g->mmap_rx_next = MMAP_RX_BASE;
     g->guest_size = size;
     g->ipa_bits = ipa_bits;
 
@@ -2007,9 +2061,9 @@ void guest_reset(guest_t *g)
     g->pt_pool_next = g->pt_pool_base;
     g->brk_base = BRK_BASE_DEFAULT;
     g->brk_current = BRK_BASE_DEFAULT;
-    g->mmap_next = MMAP_BASE;
+    g->mmap_rw_base = g->mmap_next = MMAP_BASE;
     g->mmap_end = MMAP_INITIAL_END;
-    g->mmap_rx_next = MMAP_RX_BASE;
+    g->mmap_rx_base = g->mmap_rx_next = MMAP_RX_BASE;
     g->mmap_rx_end = MMAP_RX_INITIAL_END;
     g->mmap_below_image = (guest_span_t) {0};
     g->mmap_above_image = (guest_span_t) {0};
@@ -2045,11 +2099,11 @@ static int append_span(used_region_t *out,
     return n + 1;
 }
 
-/* append_span without what [MMAP_RX_BASE, mmap_rx_next) sends, which leaves up
- * to two regions. Under the high layout that range can grow past the image, the
- * heap and the stack, and in either layout past MMAP_BASE. mmap_raise_mark
- * keeps it out of a span only when the mapping starts inside it, and as it was
- * then; mmap_rx_next may have passed the mapping since.
+/* append_span without what [g->mmap_rx_base, mmap_rx_next) sends, which leaves
+ * up to two regions. Under the high layout that range can grow past the image,
+ * the heap and the stack, and in either layout past g->mmap_rw_base.
+ * mmap_raise_mark keeps it out of a span only when the mapping starts inside
+ * it, and as it was then; mmap_rx_next may have passed the mapping since.
  */
 static int append_span_outside_rx(const guest_t *g,
                                   used_region_t *out,
@@ -2058,9 +2112,9 @@ static int append_span_outside_rx(const guest_t *g,
                                   const guest_span_t *span,
                                   uint64_t floor)
 {
-    if (g->mmap_rx_next <= MMAP_RX_BASE)
+    if (g->mmap_rx_next <= g->mmap_rx_base)
         return append_span(out, n, max, span, floor);
-    const guest_span_t low = {span->start, MIN(span->end, MMAP_RX_BASE)};
+    const guest_span_t low = {span->start, MIN(span->end, g->mmap_rx_base)};
     n = append_span(out, n, max, &low, floor);
     return append_span(out, n, max, span, MAX(floor, g->mmap_rx_next));
 }
@@ -2093,52 +2147,83 @@ int guest_get_used_regions(const guest_t *g,
         n++;
     }
 
-    /* ELF + brk region: from elf_load_min (set by ELF loader) to brk_current.
-     * The lower bound is the actual ELF load address, not ELF_DEFAULT_BASE:
-     * ET_EXECs linked below 0x400000 (e.g. at 0x200000) have segments below the
-     * legacy default and would otherwise be silently dropped from the legacy
-     * fork-IPC copy.
-     */
-    const guest_span_t image = {g->elf_load_min, g->brk_current};
-    n = append_span_outside_rx(g, out, n, max, &image, 0);
+    if (guest_needs_sparse_copy(g)) {
+        /* Rosetta reserves the gaps between PT_LOADs as untouched PROT_NONE.
+         * Copy tracked mappings outside the RX and RW ranges sent below. A
+         * mapping that started below the RW floor can have a tail beyond both
+         * cursors, even after mprotect splits it into separate records. Stop at
+         * the high-VA backing ceiling: the translator and kbuf have their own
+         * copies, and the RW range covers high-VA backing.
+         */
+        if (g->regions_tracker_stale || max < guest_used_regions_capacity(g))
+            return -1;
+        uint64_t top = guest_high_va_backing_limit(g->interp_base, g->kbuf_gpa);
+        uint64_t cursor = MAX(g->mmap_next, g->mmap_rx_next);
+        for (int i = 0; i < g->nregions; i++) {
+            const guest_region_t *r = &g->regions[i];
+            if (r->start >= top)
+                break;
+            if (!r->touched && !r->prot && r->backing_fd < 0)
+                continue;
+            uint64_t end = MIN(r->end, top);
+            if (!window_fits(r->gpa_base, end - r->start, g->guest_size))
+                return -1;
+            const guest_span_t span = {r->gpa_base,
+                                       r->gpa_base + (end - r->start)};
+            const guest_span_t low = {span.start,
+                                      MIN(span.end, g->mmap_rw_base)};
+            n = append_span_outside_rx(g, out, n, max, &low, 0);
+            n = append_span(out, n, max, &span, cursor);
+        }
+    } else {
+        /* ELF + brk region: from elf_load_min (set by ELF loader) to
+         * brk_current. The lower bound is the actual ELF load address, not
+         * ELF_DEFAULT_BASE: ET_EXECs linked below 0x400000 (e.g. at 0x200000)
+         * have segments below the legacy default and would otherwise be
+         * silently dropped from the legacy fork-IPC copy.
+         */
+        const guest_span_t image = {g->elf_load_min, g->brk_current};
+        n = append_span_outside_rx(g, out, n, max, &image, 0);
 
-    /* What mmap, fixed or not, and mremap place below MMAP_BASE outside the
-     * mmap RX range, such as box64's x86_64 image at 0x400000 under a high
-     * image. The span above the image starts at the break at the earliest,
-     * since the ELF + brk range above already covers what lies below it.
-     */
-    n = append_span_outside_rx(g, out, n, max, &g->mmap_below_image, 0);
-    n = append_span_outside_rx(g, out, n, max, &g->mmap_above_image,
-                               g->brk_current);
+        /* What mmap, fixed or not, and mremap place below g->mmap_rw_base
+         * outside the mmap RX range, such as box64's x86_64 image at 0x400000
+         * under a high image. The span above the image starts at the break at
+         * the earliest, since the ELF + brk range above already covers what
+         * lies below it.
+         */
+        n = append_span_outside_rx(g, out, n, max, &g->mmap_below_image, 0);
+        n = append_span_outside_rx(g, out, n, max, &g->mmap_above_image,
+                                   g->brk_current);
 
-    /* Fixed mappings above mmap_limit, which [MMAP_BASE, mmap_next) misses. */
-    n = append_span_outside_rx(g, out, n, max, &g->mmap_above_limit,
-                               g->mmap_next);
+        /* Stack (dynamic position, stored in guest_t) */
+        const guest_span_t stack = {g->stack_base, g->stack_top};
+        n = append_span_outside_rx(g, out, n, max, &stack, 0);
 
-    /* Stack (dynamic position, stored in guest_t) */
-    const guest_span_t stack = {g->stack_base, g->stack_top};
-    n = append_span_outside_rx(g, out, n, max, &stack, 0);
+        /* The sparse walk already covers fixed mappings above mmap_limit. */
+        n = append_span_outside_rx(g, out, n, max, &g->mmap_above_limit,
+                                   g->mmap_next);
+    }
 
     /* mmap RW region (up to high-water mark). With the gap-finding allocator,
      * mmap_next is a high-water mark; freed regions within this range may
      * contain PROT_NONE pages (zero-fill, no cost to copy). This is
      * conservative but correct for fork state transfer.
      */
-    const guest_span_t rw = {MMAP_BASE, g->mmap_next};
+    const guest_span_t rw = {g->mmap_rw_base, g->mmap_next};
     n = append_span_outside_rx(g, out, n, max, &rw, 0);
 
     /* mmap RX region (code mappings from dynamic linker) */
-    if (n < max && g->mmap_rx_next > MMAP_RX_BASE) {
-        out[n].offset = MMAP_RX_BASE;
-        out[n].size = g->mmap_rx_next - MMAP_RX_BASE;
+    if (n < max && g->mmap_rx_next > g->mmap_rx_base) {
+        out[n].offset = g->mmap_rx_base;
+        out[n].size = g->mmap_rx_next - g->mmap_rx_base;
         n++;
     }
 
     /* Rosetta image and TTBR1 kbuf live near the top of the primary buffer
      * (between the mmap RW high-water mark and the infra reserve), so the
-     * MMAP_BASE..mmap_next range above misses them. Snapshot each as its own
-     * block so the fork child inherits the translator image and the kernel-VA
-     * scratchpad without rebuilding either.
+     * g->mmap_rw_base..mmap_next range above misses them. Snapshot each as its
+     * own block so the fork child inherits the translator image and the
+     * kernel-VA scratchpad without rebuilding either.
      */
     if (g->is_rosetta) {
         if (n < max && g->rosetta_guest_base && g->rosetta_size) {

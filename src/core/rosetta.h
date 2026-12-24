@@ -13,10 +13,9 @@
  *   (0x800000000000). The primary-buffer placement is required because HVF o
  *   Apple Silicon caps Stage-2 hv_vm_map at the hardware-default IPA width (36
  *   bits on M1), so a separate high-IPA mapping is not viable.
- * - rosetta_finalize() runs after guest_build_page_tables(), installing TTBR0
- *   kbuf user-VA alias, builds the vDSO, registers semantic regions for
- *   /proc/self/maps, pre-opens the x86_64 binary at the lowest free guest fd
- *   >= 3, constructs binfmt_misc-style argv, and refreshes proc state.
+ * - rosetta_finalize() installs the kbuf alias after page-table setup.
+ *   It assigns the validated image the lowest free guest fd >= 3, builds the
+ *   binfmt_misc argument vector, and publishes the command line.
  *
  * Bootstrap-side wiring (placement, kbuf, page-tables, binary fd, binfmt argv,
  * TTBR0 kbuf alias, VZ probe ioctls, rosettad socket bridge and AOT cache) is
@@ -70,16 +69,6 @@
 #define ROSETTA_VZ_SIG_LEN 69
 #define ROSETTAD_SOCKET_PATH "/run/rosettad/rosetta.sock"
 
-/* Record the x86_64 binary path for both Rosetta consumers:
- * - VZ_CAPS exposes a 42-byte inline path field to rosetta itself. When the
- *   host path is longer or identifies an owned temporary file, publish a
- *   guest fd alias.
- * - The host-side translate subprocess needs the full original path. Subsequent
- * calls overwrite the previous value (execve into a different x86_64 binary).
- */
-void rosettad_set_binary_path(const char *path,
-                              bool take_ownership,
-                              int bin_guest_fd);
 void rosettad_clear_binary_path(void);
 
 /* Snapshot the published paths into caller-supplied buffers under the setter's
@@ -191,16 +180,12 @@ int rosetta_prepare(guest_t *g,
                     bool verbose,
                     rosetta_result_t *result);
 
-/* Second-pass rosetta setup, runs after guest_build_page_tables(): install the
- * TTBR0 user-VA alias for the kbuf, pre-open the x86_64 binary at the lowest
- * free guest fd >= 3 (returned via out_execfd for AT_EXECFD), build the
- * binfmt_misc argv ([ROSETTA_PATH, binary, original argv[1..]]) for
- * build_linux_stack to consume, and refresh proc state. The remaining runtime
- * blocker after this stage is high-VA mmap support for Rosetta's own internal
- * fixed-address allocations.
+/* Install the kbuf alias and transfer the validated image to the guest fd
+ * table. On success, *image_fd is -1 and *out_execfd is the guest's AT_EXECFD.
+ * The caller retains *image_fd on failure.
  */
 int rosetta_finalize(guest_t *g,
-                     hv_vcpu_t vcpu,
+                     int *image_fd,
                      const char *binary_host_path,
                      bool binary_host_path_temp,
                      const char *binary_guest_path,
@@ -214,15 +199,12 @@ int rosetta_finalize(guest_t *g,
                      int *out_execfd);
 
 /* Prepare the main executable when a writable BSS-only segment starts inside a
- * guest page. Rosetta opens PT_INTERP and shared libraries itself. Pass the
- * already open ELF fd (with a private file offset), or -1 to open source_path
- * only if a copy is needed.
- *
- * Return -1 with errno on failure. On success a nonempty staged_path belongs to
- * the caller until finalize takes ownership. An empty path means the original
- * image can be used.
+ * guest page. The caller owns a valid *image_fd with a private file offset. On
+ * successful staging, close it and replace it with the staged descriptor. The
+ * caller owns both that descriptor and staged_path until finalize takes
+ * ownership. Leave the descriptor unchanged when the original image can be used
+ * (empty staged_path) or on failure (-1 with errno).
  */
 int rosetta_stage_bss(const elf_info_t *info,
-                      const char *source_path,
-                      int source_fd,
+                      int *image_fd,
                       char staged_path[PATH_MAX]);

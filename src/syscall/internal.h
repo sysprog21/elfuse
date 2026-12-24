@@ -975,6 +975,19 @@ void *dir_stream_open_inherited(int host_fd);
 /* Convert macOS errno to negative Linux errno. */
 int64_t linux_errno(void);
 
+/* lseek with LINUX_SEEK_DATA or LINUX_SEEK_HOLE on a file system that cannot
+ * find holes (generic_file_llseek): the file is all data up to @size, where the
+ * one hole starts.
+ *
+ * Returns the new position or -LINUX_ENXIO.
+ */
+static inline int64_t seek_all_data(int64_t offset, int64_t size, int whence)
+{
+    if (offset < 0 || offset >= size)
+        return -LINUX_ENXIO;
+    return whence == LINUX_SEEK_DATA ? offset : size;
+}
+
 /* Translate Linux AT_* flags to macOS equivalents. For unlinkat, fstatat,
  * linkat, fchmodat, fchownat, utimensat.
  */

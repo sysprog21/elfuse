@@ -231,6 +231,13 @@ run_elfuse_region_copy_bounded_low()
     region_copy_bounded "below MMAP_RX_BASE" 0 256 64 "$@"
 }
 
+# The same range as run_elfuse_region_copy_bounded, for a small static guest,
+# whose own regions there stay far below 64 MiB.
+run_elfuse_region_copy_bounded_high()
+{
+    region_copy_bounded "above MMAP_BASE" 8192 1099511627776 64 "$@"
+}
+
 # Like run_elfuse with --verbose, but prints elfuse's log instead of the guest's
 # output, for a run whose log has to show that a case was reached.
 run_elfuse_log()
@@ -1136,6 +1143,24 @@ run_unit_tests()
     HIGHBASE_STACK_END=$stack_end test_rc "$runner" "test-highbase-image" 0 \
         "$bindir/test-highbase-image"
     test_rc "$runner" "test-fork-rx-span" 0 "$bindir/test-fork-rx-span"
+    test_rc "$runner" "test-fork-top-page" 0 "$bindir/test-fork-top-page"
+
+    # The region copy has to send what the guest did not map itself: the vDSO,
+    # which a signal handler returns through, and the dynamic linker.
+    if [ "$runner" = "run_elfuse" ]; then
+        test_check run_elfuse_region_copy "test-fork (region-copy fork)" \
+            "child SIGUSR1 handler ran -- PASS" "$bindir/test-fork"
+        if [ -d "$GUEST_SYSROOT" ] && [ -f "$GUEST_DYNAMIC_COREUTILS/bash" ]; then
+            test_check run_elfuse_region_copy \
+                "dynamic bash (region-copy fork)" "sub: hi" \
+                --sysroot "$GUEST_SYSROOT" "$GUEST_DYNAMIC_COREUTILS/bash" \
+                -c 'sub=$(echo hi) && echo "sub: $sub"'
+        else
+            test_report skip "dynamic bash (region-copy fork)" \
+                " (no $GUEST_DYNAMIC_COREUTILS/bash or sysroot)"
+            skip=$((skip + 1))
+        fi
+    fi
 
     # A fork child logs the regions it receives only on the region-copy path, so
     # the lane fails if the knob stops reaching it, or if a fixed mapping near
@@ -1145,6 +1170,19 @@ run_unit_tests()
             "test-highbase-image (region-copy fork)" \
             "fork-child regions above MMAP_BASE under 4096 MiB" \
             "$bindir/test-highbase-image"
+
+        # A page in the dynamic linker's place and one near the top must not
+        # make the region copy send all between them.
+        test_check run_elfuse_region_copy_bounded_high \
+            "test-fork-top-page (region-copy fork)" \
+            "fork-child regions above MMAP_BASE under 64 MiB" \
+            "$bindir/test-fork-top-page"
+
+        # The default fork cannot copy such a mapping yet, so only the region
+        # copy runs this case.
+        test_check run_elfuse_region_copy \
+            "test-fork-top-page past-eof (region-copy fork)" " 0 failed" \
+            "$bindir/test-fork-top-page" past-eof
 
         # Under the region copy, a fixed page inside the mmap RX range must not
         # make the fork send all between the heap and that range.

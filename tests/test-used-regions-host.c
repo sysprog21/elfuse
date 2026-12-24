@@ -5,29 +5,45 @@
  * guest_get_used_regions on the two spans it clips to a floor: the one above
  * the image to brk_current, the one above mmap_limit to mmap_next. Also on the
  * two spans beside the image, and on a high image and its stack, when the mmap
- * RX range covers part of them. Runs on the host against the real guest.c,
- * without a VM.
+ * RX range covers part of them. And on what is mapped from the dynamic linker's
+ * base up, a file mapping that MADV_DONTNEED filled, the vDSO page, and the
+ * number of regions at most. Runs on the host against the real guest.c and
+ * mem.c, without a VM.
  */
 
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 #include "core/guest.h"
 #include "core/host-sigbus.h"
+#include "core/vdso.h"
 #include "debug/log.h"
+#include "runtime/thread.h"
+#include "syscall/internal.h"
+#include "syscall/linux-wire.h"
+#include "syscall/mem.h"
 #include "utils.h"
 
 #include "test-harness.h"
 
 int passes = 0, fails = 0;
 
-/* guest.c externs the code under test does not reach. */
+/* guest.c and mem.c externs the code under test does not reach. */
 void log_impl(int level, const char *file, int line, const char *fmt, ...)
 {
     (void) level;
     (void) file;
     (void) line;
     (void) fmt;
+}
+
+int64_t linux_errno(void)
+{
+    return -LINUX_EIO;
 }
 
 host_sigbus_recovery_t *signal_host_sigbus_recovery(void)
@@ -212,6 +228,124 @@ static void check_high_layout(void)
                 "range lost or listed twice");
 }
 
+static void set_region(int i, uint64_t start, uint64_t end, uint64_t gpa)
+{
+    g.regions[i] = (guest_region_t) {
+        .start = start, .end = end, .gpa_base = gpa, .prot = LINUX_PROT_READ};
+    g.nregions = i + 1;
+}
+
+/* Mappings above interp_base. The dynamic linker's two segments are one range,
+ * and a mapping 2 MiB or more above another starts a new one.
+ */
+static void check_above_infra(void)
+{
+    const uint64_t base = 4 * MMAP_BASE, fixed = base + MMAP_BASE;
+    g.interp_base = base;
+    g.guest_size = base + 2 * MMAP_BASE;
+    g.nregions = 0;
+
+    used_region_t out[MAX_USED_REGIONS];
+    int others = guest_get_used_regions(&g, 0, out, MAX_USED_REGIONS);
+    set_region(0, base, base + 0xa0000, base);
+    set_region(1, base + 0xaf000, base + 0xb4000, base + 0xaf000);
+    TEST("the dynamic linker is one range over its segments");
+    EXPECT_TRUE(lists(others, base, base + 0xb4000),
+                "dynamic linker not listed");
+
+    TEST("a fixed page far above it is a range of its own");
+    set_region(2, fixed, fixed + 4096, fixed);
+    EXPECT_TRUE(lists(others + 1, fixed, fixed + 4096), "page not listed");
+
+    /* The bytes of a Rosetta high-VA region lie at its gpa_base. */
+    TEST("an untouched reservation and a high-VA region are not listed");
+    set_region(3, fixed + BLOCK_2MIB, fixed + 2 * BLOCK_2MIB,
+               fixed + BLOCK_2MIB);
+    g.regions[3].prot = LINUX_PROT_NONE;
+    set_region(4, fixed + 4 * BLOCK_2MIB, fixed + 5 * BLOCK_2MIB, MMAP_BASE);
+    EXPECT_TRUE(lists(others + 1, fixed, fixed + 4096), "listed");
+
+    TEST("a page written before it became PROT_NONE is listed");
+    g.regions[3].touched = true;
+    EXPECT_TRUE(lists(others + 1, fixed, fixed + 2 * BLOCK_2MIB),
+                "written page not listed");
+
+    TEST("a gap of exactly 2 MiB starts a new range");
+    set_region(3, fixed + 4096 + BLOCK_2MIB, fixed + 2 * BLOCK_2MIB,
+               fixed + 4096 + BLOCK_2MIB);
+    EXPECT_TRUE(
+        lists(others + 2, fixed + 4096 + BLOCK_2MIB, fixed + 2 * BLOCK_2MIB),
+        "gap sent");
+
+    TEST("the fourth range takes every mapping that is left");
+    for (int i = 0; i < 6; i++) {
+        uint64_t at = base + (uint64_t) i * 4 * BLOCK_2MIB;
+        set_region(i, at, at + 4096, at);
+    }
+    EXPECT_TRUE(lists(others + 3, base + 12 * BLOCK_2MIB,
+                      base + 20 * BLOCK_2MIB + 4096),
+                "wrong last range");
+
+    /* As after a munmap split that dropped a tail from a full table. */
+    TEST("a stale region table sends all from the linker's base up");
+    g.nregions = 1;
+    g.regions_tracker_stale = true;
+    EXPECT_TRUE(lists(others, base, g.guest_size), "not one whole range");
+    g.regions_tracker_stale = false;
+    g.nregions = 0;
+}
+
+/* MADV_DONTNEED reads the file again, so a private mapping that is still
+ * PROT_NONE holds bytes that a fork has to send.
+ */
+static void check_dropped_file(void)
+{
+    enum { PAGE = 4096, LEN = 4 * PAGE };
+    const uint64_t at = g.interp_base + BLOCK_2MIB;
+    used_region_t out[MAX_USED_REGIONS];
+    static const char bytes[LEN] = {[PAGE] = 0x5a};
+    char name[] = "/tmp/elfuse-used-regions-XXXXXX";
+
+    TEST("a PROT_NONE file mapping is listed once MADV_DONTNEED filled it");
+    int fd = mkstemp(name);
+    unlink(name);
+    g.host_base = mmap(NULL, g.guest_size, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    if (g.host_base == MAP_FAILED || write(fd, bytes, LEN) != LEN) {
+        FAIL("setup");
+        return;
+    }
+    int others = guest_get_used_regions(&g, 0, out, MAX_USED_REGIONS);
+    set_region(0, at, at + LEN, at);
+    g.regions[0].prot = LINUX_PROT_NONE;
+    g.regions[0].flags = LINUX_MAP_PRIVATE;
+    g.regions[0].backing_fd = fd;
+    bool before = lists(others, at, at);
+    int64_t rc =
+        sys_madvise(&g, g.ipa_base + at + PAGE, PAGE, LINUX_MADV_DONTNEED);
+    EXPECT_TRUE(before && rc == 0 &&
+                    ((const char *) g.host_base)[at + PAGE] == 0x5a &&
+                    lists(others, at, at + LEN),
+                "listed before, or not after");
+
+    TEST("one page dropped leaves the mapping one region");
+    EXPECT_TRUE(g.nregions == 1, "split");
+
+    munmap(g.host_base, g.guest_size);
+    g.host_base = NULL;
+    close(fd);
+    g.nregions = 0;
+}
+
+static void check_vdso(void)
+{
+    used_region_t out[MAX_USED_REGIONS];
+    int n = guest_get_used_regions(&g, 0, out, MAX_USED_REGIONS);
+    TEST("the vDSO page is listed");
+    EXPECT_TRUE(count_range(out, n, VDSO_BASE, VDSO_BASE + VDSO_SIZE) == 1,
+                "vDSO page not listed");
+}
+
 /* Every region at once, with the image, the stack and the span below the image
  * split in two. The span above the image starts at the break, past the RX
  * range.
@@ -223,6 +357,12 @@ static void check_capacity(void)
     const guest_span_t around = {MMAP_RX_BASE - BLOCK_2MIB,
                                  RX_NEXT + BLOCK_2MIB};
     g.pt_pool_next = g.pt_pool_base + 4096;
+    g.interp_base = 4 * MMAP_BASE;
+    g.guest_size = g.interp_base + MMAP_BASE;
+    for (int i = 0; i < 4; i++) {
+        uint64_t at = g.interp_base + (uint64_t) i * 2 * BLOCK_2MIB;
+        set_region(i, at, at + 4096, at);
+    }
     g.elf_load_min = g.stack_base = around.start;
     g.brk_current = g.stack_top = around.end;
     g.mmap_next = MMAP_BASE + BLOCK_2MIB;
@@ -234,7 +374,7 @@ static void check_capacity(void)
     g.is_rosetta = true;
     g.rosetta_guest_base = g.rosetta_size = g.kbuf_gpa = BLOCK_2MIB;
     int n = guest_get_used_regions(&g, 4096, out, 2 * MAX_USED_REGIONS);
-    EXPECT_TRUE(n == 15 && n < MAX_USED_REGIONS, "not the 15 regions");
+    EXPECT_TRUE(n == 20 && n < MAX_USED_REGIONS, "not the 20 regions");
 }
 
 int main(void)
@@ -261,6 +401,12 @@ int main(void)
     printf("high layout, around the mmap RX range\n");
     check_high_layout();
 
+    printf("from the dynamic linker's base up\n");
+    check_above_infra();
+    check_dropped_file();
+
+    printf("the vDSO page and the capacity\n");
+    check_vdso();
     check_capacity();
 
     SUMMARY("test-used-regions-host");

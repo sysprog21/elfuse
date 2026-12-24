@@ -5310,6 +5310,12 @@ int64_t sys_madvise(guest_t *g, uint64_t addr, uint64_t length, int advice)
             uint64_t rgpa = r->gpa_base + (zstart - r->start);
             memset(host_ptr_for_gpa(g, rgpa), 0, zend - zstart);
             if (!(r->flags & LINUX_MAP_ANONYMOUS)) {
+                /* A PROT_NONE mapping holds file bytes from here on. Mark all
+                 * of it: marking the range alone would split the region, and
+                 * each piece takes a table entry and a descriptor.
+                 */
+                g->regions[i].touched = true;
+
                 /* Restore file-backed pages from the current backing image.
                  * read_file_range_to_guest resolves the destination through
                  * rgpa, so high-VA file mappings (gpa_base != start) land on

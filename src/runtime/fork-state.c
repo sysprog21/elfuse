@@ -194,6 +194,41 @@ int fork_ipc_recv_fds(int sock, int *fds, int max_count, int *out_count)
     return 0;
 }
 
+/* Copy guest memory for the child, with zeros for each host page that cannot be
+ * read. Such a page lies past the end of a file mapped MAP_SHARED, and the
+ * child maps the file again, so it gets the SIGBUS that the parent would.
+ */
+static void copy_readable(uint8_t *dst, const uint8_t *src, size_t len)
+{
+    const size_t page = (size_t) sysconf(_SC_PAGESIZE);
+    size_t done = 0;
+    while ((done += guest_host_copy_partial(dst + done, src + done,
+                                            len - done)) < len) {
+        size_t skip = page - ((uintptr_t) (src + done) & (page - 1));
+        if (skip > len - done)
+            skip = len - done;
+        memset(dst + done, 0, skip);
+        done += skip;
+    }
+}
+
+/* Whether a live file overlay lies in the @len bytes at slab offset @gpa. Only
+ * there can a read of the slab fail. An overlay has the same address in the
+ * guest and in the slab.
+ */
+static bool overlay_in_range(const guest_t *g, uint64_t gpa, size_t len)
+{
+    for (int i = 0; i < g->nregions; i++) {
+        const guest_region_t *r = &g->regions[i];
+        if (r->overlay_active && r->overlay_start < gpa + len &&
+            r->overlay_end > gpa)
+            return true;
+    }
+    return false;
+}
+
+#define REGION_COPY_CHUNK ((size_t) 1024 * 1024)
+
 int fork_ipc_send_memory_regions_locked(int ipc_sock,
                                         const guest_t *g,
                                         bool use_shm)
@@ -219,28 +254,40 @@ int fork_ipc_send_memory_regions_locked(int ipc_sock,
     if (fork_ipc_write_all(ipc_sock, &num_regions, sizeof(num_regions)) < 0)
         return -1;
 
+    uint8_t *buf = malloc(REGION_COPY_CHUNK);
+    if (!buf)
+        return -1;
+    int rc = -1;
     for (int i = 0; i < nregions; i++) {
         ipc_region_header_t rhdr = {
             .offset = used[i].offset,
             .size = used[i].size,
         };
         if (fork_ipc_write_all(ipc_sock, &rhdr, sizeof(rhdr)) < 0)
-            return -1;
+            goto out;
 
-        uint8_t *src = (uint8_t *) g->host_base + used[i].offset;
+        const uint8_t *src = (const uint8_t *) g->host_base + used[i].offset;
         size_t remaining = used[i].size;
         while (remaining > 0) {
-            size_t chunk = remaining > ((size_t) 1024 * 1024)
-                               ? ((size_t) 1024 * 1024)
-                               : remaining;
-            if (fork_ipc_write_all(ipc_sock, src, chunk) < 0)
-                return -1;
+            size_t chunk =
+                remaining > REGION_COPY_CHUNK ? REGION_COPY_CHUNK : remaining;
+            const uint8_t *from = src;
+            if (overlay_in_range(g, used[i].offset + used[i].size - remaining,
+                                 chunk)) {
+                copy_readable(buf, src, chunk);
+                from = buf;
+            }
+            if (fork_ipc_write_all(ipc_sock, from, chunk) < 0)
+                goto out;
             src += chunk;
             remaining -= chunk;
         }
     }
+    rc = 0;
 
-    return 0;
+out:
+    free(buf);
+    return rc;
 }
 
 int fork_ipc_recv_memory_regions(int ipc_fd, guest_t *g)

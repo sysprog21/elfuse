@@ -7,10 +7,6 @@
  * A fork child forks a grandchild and then calls execve, which discards the
  * child's memory. The grandchild must keep its own copy, including pages that
  * it first reads after the execve.
- *
- * The lane sets ELFUSE_FORK_CLONE_FAULT=nested, so the grandchild maps the
- * child's live slab file and not a clone of it. A hole punched in that file
- * would zero the pages the grandchild has not copied.
  */
 
 #include <stdint.h>
@@ -126,6 +122,6 @@ int main(int argc, char **argv)
         FAIL(msg);
     }
 
-    SUMMARY("test-fork-live-fd-exec");
+    SUMMARY("test-fork-nested-exec");
     return fails ? 1 : 0;
 }

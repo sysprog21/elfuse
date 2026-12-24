@@ -8,10 +8,8 @@
 # Measures the per-fork wall-clock cost of clone(SIGCHLD) (subshell fork without
 # exec) at a few resident-memory levels, on the same host, comparing:
 #
-#   - aarch64-musl static busybox  (CoW shm fast path in forkipc.c)
-#   - x86_64-musl  static busybox  (Rosetta helper path; APFS clonefile-backed
-#                                   CoW snapshot when available, otherwise
-#                                   legacy region-copy fallback)
+#   - aarch64-musl static busybox  (CoW memory entries in forkipc.c)
+#   - x86_64-musl  static busybox  (the same, through Rosetta)
 #
 # Issue #45 tracks the fork-cost gap that this benchmark quantifies.
 #
@@ -199,11 +197,11 @@ if [ "$have_rosetta" = 1 ]; then
         > /dev/null 2>&1 || true
 fi
 
-report "aarch64 (CoW shm fast path)" "$ARM_DIR" "$ITERS"
+report "aarch64" "$ARM_DIR" "$ITERS"
 
 if [ "$have_rosetta" = 1 ]; then
     rosetta_iters="${ROSETTA_ITERATIONS:-$((ITERS / 10 > 2 ? ITERS / 10 : 2))}"
-    report "x86_64-via-Rosetta (clonefile CoW when available)" "$X86_DIR" \
+    report "x86_64-via-Rosetta" "$X86_DIR" \
         "$rosetta_iters" --timeout "$VCPU_TIMEOUT"
 fi
 
@@ -214,8 +212,6 @@ printf '    isolates the per-fork cost from elfuse + sh bring-up.\n'
 printf '  - rss is the size of an inflated parent-sh variable, which\n'
 printf '    sits in the parent guest brk and crosses the fork IPC.\n'
 printf '  - Both architecture columns should stay roughly flat against rss\n'
-printf '    when the CoW shm path succeeds. Rosetta forks first snapshot the\n'
-printf '    shm fd with APFS clonefile, then send that snapshot via SCM_RIGHTS.\n'
-printf '    If clonefile is unavailable, Rosetta falls back to the legacy\n'
-printf '    region-copy path and the x86_64 column should scale with rss.\n'
+printf '    while the host grants the memory entries. Otherwise the fork uses\n'
+printf '    the legacy region-copy path and scales with rss.\n'
 printf '  - See issue #45 for context.\n'

@@ -14,9 +14,9 @@
  */
 
 /* An APFS clone of @src_fd: O(metadata), and independent of the source once
- * either side writes. It has the source's mode, whatever the umask. @oflags is
- * the access mode of the descriptor returned (O_RDONLY or O_RDWR); it is
- * close-on-exec. @what names the directory, as /tmp/elfuse-<what>-XXXXXX.
+ * either side writes. It has the source's mode, whatever the umask. The
+ * descriptor returned is read-only and close-on-exec. @what names the
+ * directory, as /tmp/elfuse-<what>-XXXXXX.
  *
  * fclonefileat needs the destination on the same APFS volume as the source.
  * /tmp is APFS on every shipped macOS Apple Silicon configuration; a /tmp
@@ -25,7 +25,7 @@
  *
  * Returns the fd, or -1 with errno set (non-APFS /tmp, EXDEV, ENOSPC, ...).
  */
-int anon_file_clone(int src_fd, const char *what, int oflags);
+int anon_file_clone(int src_fd, const char *what);
 
 /* An empty file, returned read-write, with a second, read-only descriptor of it
  * in @ro_fd that has its own file offset. Both are close-on-exec.

@@ -8,12 +8,8 @@
  * cost time in proportion to what the parent wrote: spawning and reaping a
  * child that exits at once is timed before and after the parent writes MAP_MIB.
  *
- * Under elfuse this needs /tmp on APFS: elsewhere the slab file cannot be
- * cloned, the child's reset falls back to memset, and the time grows although
- * nothing is wrong. The guest cannot see which path ran, so the test cannot
- * skip itself; tests/test-matrix.sh skips it when /tmp is not on APFS. It
- * cannot see the host's load either, so growth over the limit has its own exit
- * status and the runner decides whether load explains it.
+ * The test cannot see the host's load, so growth over the limit has its own
+ * exit status and the runner decides whether load explains it.
  */
 
 #include <errno.h>

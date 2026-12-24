@@ -40,6 +40,7 @@
 #include "core/shim-globals.h"
 #include "core/vdso.h"
 
+#include "runtime/fork-snapshot.h"
 #include "runtime/futex.h"
 #include "runtime/thread.h"
 
@@ -2956,6 +2957,7 @@ static bool proc_guest_child_exited(int64_t guest_pid)
  */
 static void proc_deferred_reap_poll(void)
 {
+    bool reaped = false;
     pthread_mutex_lock(&pid_lock);
     for (size_t i = 0; i < proc_table_capacity; i++) {
         if (!proc_table[i].host_reap_pending)
@@ -2981,6 +2983,7 @@ static void proc_deferred_reap_poll(void)
         pthread_mutex_unlock(&pid_lock);
         int st;
         pid_t r = wait4(host_pid, &st, WNOHANG, NULL);
+        reaped |= r > 0;
         pthread_mutex_lock(&pid_lock);
 
         /* Restore the claim when the child was still running (r == 0), so a
@@ -2999,6 +3002,8 @@ static void proc_deferred_reap_poll(void)
             proc_table[i].host_reap_pending = true;
     }
     pthread_mutex_unlock(&pid_lock);
+    if (reaped)
+        fork_snapshot_prune();
 }
 
 /* Polls @entry's host process with WNOHANG and, when the status is terminal,
@@ -3692,6 +3697,8 @@ int64_t sys_wait4(guest_t *g,
     int64_t rc = wait4_once(g, pid, status_gva, options, rusage_gva);
     if (rc > 0 || rc == -LINUX_EFAULT || signal_sigchld_autoreap())
         proc_drain_signal_transport(false);
+    if (rc > 0)
+        fork_snapshot_prune();
     return rc;
 }
 
@@ -3705,6 +3712,8 @@ int64_t sys_waitid(guest_t *g,
     int64_t rc = waitid_once(g, idtype, id, infop_gva, options, &reported);
     if (reported || signal_sigchld_autoreap())
         proc_drain_signal_transport(false);
+    if (reported)
+        fork_snapshot_prune();
     return rc;
 }
 

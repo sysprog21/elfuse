@@ -289,10 +289,11 @@ static void host_ignore_fatal_signals(void)
     /* A host write past this process's own RLIMIT_FSIZE raises SIGXFSZ, whose
      * default action kills elfuse. The guest's limit lives in the guest table
      * and never reaches the host, and sys_rlimit_init lifts the host soft limit
-     * to the hard one, so a host limit is only reached by guest_init sizing the
-     * slab file, or by a guest that raised its own limit past the host hard
-     * limit. Ignoring it turns either into EFBIG: the guest sees a failed
-     * write, and guest_init falls back to an anonymous slab.
+     * to the hard one, so a host limit is only reached by a guest that raised
+     * its own limit past the host hard limit, or by a file of elfuse's own,
+     * such as the one that takes a shared anonymous mapping at fork. Ignoring
+     * it turns that into EFBIG: the guest sees a failed write, or a fork that
+     * shares no such mapping.
      */
     signal(SIGXFSZ, SIG_IGN);
 

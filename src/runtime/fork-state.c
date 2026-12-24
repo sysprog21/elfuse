@@ -196,6 +196,47 @@ int fork_ipc_recv_fds(int sock, int *fds, int max_count, int *out_count)
     return 0;
 }
 
+/* Copy guest memory for the child, with zeros for each host page that cannot be
+ * read. Such a page lies past the end of a file mapped MAP_SHARED. The child
+ * maps the file again and so gets the SIGBUS that the parent would. When
+ * mmap_fork_restore_overlays cannot map it, or a full region table has lost the
+ * mapping, the child reads these zeros, where Linux raises SIGBUS.
+ */
+static void copy_readable(uint8_t *dst, const uint8_t *src, size_t len)
+{
+    const size_t page = (size_t) sysconf(_SC_PAGESIZE);
+    size_t done = 0;
+    while ((done += guest_host_copy_partial(dst + done, src + done,
+                                            len - done)) < len) {
+        size_t skip = page - ((uintptr_t) (src + done) & (page - 1));
+        if (skip > len - done)
+            skip = len - done;
+        memset(dst + done, 0, skip);
+        done += skip;
+    }
+}
+
+/* Whether a live file overlay lies in the @len bytes at slab offset @gpa. Only
+ * there can a read of the slab fail. An overlay has the same address in the
+ * guest and in the slab. It covers whole host pages, so it can begin before its
+ * region and end after it.
+ */
+static bool overlay_in_range(const guest_t *g, uint64_t gpa, size_t len)
+{
+    const uint64_t page = (uint64_t) sysconf(_SC_PAGESIZE);
+    const uint64_t end = ALIGN_UP(gpa + len, page);
+    for (int i = guest_region_first_end_above(g, ALIGN_DOWN(gpa, page));
+         i < g->nregions && g->regions[i].start < end; i++) {
+        const guest_region_t *r = &g->regions[i];
+        if (r->overlay_active && r->overlay_start < gpa + len &&
+            r->overlay_end > gpa)
+            return true;
+    }
+    return false;
+}
+
+#define REGION_COPY_CHUNK ((size_t) 1024 * 1024)
+
 static int send_used_regions(int ipc_sock,
                              const guest_t *g,
                              const used_region_t *used,
@@ -205,28 +246,42 @@ static int send_used_regions(int ipc_sock,
     if (fork_ipc_write_all(ipc_sock, &num_regions, sizeof(num_regions)) < 0)
         return -1;
 
+    uint8_t *buf = NULL; /* allocated for the first chunk with an overlay */
+    int rc = -1;
     for (int i = 0; i < nregions; i++) {
         ipc_region_header_t rhdr = {
             .offset = used[i].offset,
             .size = used[i].size,
         };
         if (fork_ipc_write_all(ipc_sock, &rhdr, sizeof(rhdr)) < 0)
-            return -1;
+            goto out;
 
-        uint8_t *src = (uint8_t *) g->host_base + used[i].offset;
+        const uint8_t *src = (const uint8_t *) g->host_base + used[i].offset;
         size_t remaining = used[i].size;
         while (remaining > 0) {
-            size_t chunk = remaining > ((size_t) 1024 * 1024)
-                               ? ((size_t) 1024 * 1024)
-                               : remaining;
-            if (fork_ipc_write_all(ipc_sock, src, chunk) < 0)
-                return -1;
+            size_t chunk =
+                remaining > REGION_COPY_CHUNK ? REGION_COPY_CHUNK : remaining;
+            const uint8_t *from = src;
+            /* A stale region table may have lost an overlay. */
+            if (g->regions_tracker_stale ||
+                overlay_in_range(g, used[i].offset + used[i].size - remaining,
+                                 chunk)) {
+                if (!buf && !(buf = malloc(REGION_COPY_CHUNK)))
+                    goto out;
+                copy_readable(buf, src, chunk);
+                from = buf;
+            }
+            if (fork_ipc_write_all(ipc_sock, from, chunk) < 0)
+                goto out;
             src += chunk;
             remaining -= chunk;
         }
     }
+    rc = 0;
 
-    return 0;
+out:
+    free(buf);
+    return rc;
 }
 
 int fork_ipc_send_memory_regions_locked(int ipc_sock,
@@ -264,6 +319,10 @@ int fork_ipc_send_memory_regions_locked(int ipc_sock,
     return rc;
 }
 
+/* Receive the regions into the child's slab, which is fresh and reads as zeros.
+ * A chunk of zeros is not stored, so the child spends no memory on it: with a
+ * stale region table the parent sends nearly 4 GiB of them.
+ */
 int fork_ipc_recv_memory_regions(int ipc_fd, guest_t *g)
 {
     uint32_t num_regions;
@@ -272,32 +331,40 @@ int fork_ipc_recv_memory_regions(int ipc_fd, guest_t *g)
         return -1;
     }
 
-    if (num_regions > 0)
-        log_debug("fork-child: receiving %u memory regions", num_regions);
+    if (num_regions == 0)
+        return 0;
+    log_debug("fork-child: receiving %u memory regions", num_regions);
 
+    uint8_t *buf = malloc(REGION_COPY_CHUNK);
+    if (!buf) {
+        log_error("fork-child: region buffer alloc failed");
+        return -1;
+    }
+    int rc = -1;
     for (uint32_t i = 0; i < num_regions; i++) {
         ipc_region_header_t rhdr = {0};
         if (fork_ipc_read_all(ipc_fd, &rhdr, sizeof(rhdr)) < 0) {
             log_error("fork-child: failed to read region header");
-            return -1;
+            goto out;
         }
 
         if (rhdr.offset > g->guest_size ||
             rhdr.size > g->guest_size - rhdr.offset) {
             log_error("fork-child: region out of bounds");
-            return -1;
+            goto out;
         }
 
         uint8_t *dst = (uint8_t *) g->host_base + rhdr.offset;
         size_t remaining = rhdr.size;
         while (remaining > 0) {
-            size_t chunk = remaining > ((size_t) 1024 * 1024)
-                               ? ((size_t) 1024 * 1024)
-                               : remaining;
-            if (fork_ipc_read_all(ipc_fd, dst, chunk) < 0) {
+            size_t chunk =
+                remaining > REGION_COPY_CHUNK ? REGION_COPY_CHUNK : remaining;
+            if (fork_ipc_read_all(ipc_fd, buf, chunk) < 0) {
                 log_error("fork-child: failed to read region data");
-                return -1;
+                goto out;
             }
+            if (buf[0] || memcmp(buf, buf + 1, chunk - 1))
+                memcpy(dst, buf, chunk);
             dst += chunk;
             remaining -= chunk;
         }
@@ -306,8 +373,11 @@ int fork_ipc_recv_memory_regions(int ipc_fd, guest_t *g)
                   (unsigned long long) rhdr.offset,
                   (unsigned long long) rhdr.size);
     }
+    rc = 0;
 
-    return 0;
+out:
+    free(buf);
+    return rc;
 }
 
 int fork_ipc_send_fd_table(int ipc_sock)

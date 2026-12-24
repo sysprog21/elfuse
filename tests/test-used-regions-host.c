@@ -5,24 +5,38 @@
  * guest_get_used_regions on the two spans it clips to a floor: the one above
  * the image to brk_current, the one above mmap_limit to mmap_next. Also on the
  * two spans beside the image, and on a high image and its stack, when the mmap
- * RX range covers part of them. Runs on the host against the real guest.c,
- * without a VM.
+ * RX range covers part of them. And on what is mapped from the dynamic linker's
+ * base up, the vDSO page, and the number of regions at most. Then one copy from
+ * slab to slab with a stale region table. Runs on the host against the real
+ * guest.c and fork-state.c, without a VM.
  */
 
+#include <setjmp.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "core/guest.h"
 #include "core/host-sigbus.h"
+#include "core/vdso.h"
 #include "debug/log.h"
+#include "runtime/fork-state.h"
+#include "runtime/thread.h"
+#include "syscall/linux-wire.h"
+#include "syscall/proc.h"
 #include "utils.h"
 
 #include "test-harness.h"
 
 int passes = 0, fails = 0;
 
-/* guest.c externs the code under test does not reach. */
+/* guest.c and fork-state.c externs, reduced to what the test needs. */
 void log_impl(int level, const char *file, int line, const char *fmt, ...)
 {
     (void) level;
@@ -31,9 +45,23 @@ void log_impl(int level, const char *file, int line, const char *fmt, ...)
     (void) fmt;
 }
 
+static host_sigbus_recovery_t sigbus_recovery;
+
 host_sigbus_recovery_t *signal_host_sigbus_recovery(void)
 {
-    return NULL;
+    return &sigbus_recovery;
+}
+
+static void on_sigbus(int sig)
+{
+    if (!sigbus_recovery.armed)
+        _exit(128 + sig);
+    _longjmp(sigbus_recovery.env, 1);
+}
+
+unsigned int proc_get_shim_size(void)
+{
+    return 0;
 }
 
 static guest_t g;
@@ -213,6 +241,170 @@ static void check_high_layout(void)
                 "range lost or listed twice");
 }
 
+static void set_region(int i, uint64_t start, uint64_t end)
+{
+    g.regions[i] = (guest_region_t) {.start = start,
+                                     .end = end,
+                                     .gpa_base = start,
+                                     .prot = LINUX_PROT_READ,
+                                     .backing_fd = -1};
+    g.nregions = i + 1;
+}
+
+/* Mappings above interp_base. The dynamic linker's two segments are one range,
+ * and a mapping 2 MiB or more above another starts a new one.
+ */
+static void check_above_infra(void)
+{
+    const uint64_t base = 4 * MMAP_BASE, fixed = base + MMAP_BASE;
+    g.interp_base = base;
+    g.guest_size = base + 2 * MMAP_BASE;
+    g.nregions = 0;
+
+    used_region_t out[MAX_USED_REGIONS];
+    int others = guest_get_used_regions(&g, 0, out, MAX_USED_REGIONS);
+    set_region(0, base, base + 0xa0000);
+    set_region(1, base + 0xaf000, base + 0xb4000);
+    TEST("the dynamic linker is one range over its segments");
+    EXPECT_TRUE(lists(others, base, base + 0xb4000),
+                "dynamic linker not listed");
+
+    TEST("a fixed page far above it is a range of its own");
+    set_region(2, fixed, fixed + 4096);
+    EXPECT_TRUE(lists(others + 1, fixed, fixed + 4096), "page not listed");
+
+    TEST("an untouched reservation is not listed");
+    set_region(3, fixed + BLOCK_2MIB, fixed + 2 * BLOCK_2MIB);
+    g.regions[3].prot = LINUX_PROT_NONE;
+    EXPECT_TRUE(lists(others + 1, fixed, fixed + 4096), "listed");
+
+    TEST("a page written before it became PROT_NONE is listed");
+    g.regions[3].touched = true;
+    EXPECT_TRUE(lists(others + 1, fixed, fixed + 2 * BLOCK_2MIB),
+                "written page not listed");
+
+    /* MADV_DONTNEED or msync may have read the file into it. */
+    TEST("an untouched file mapping is listed");
+    g.regions[3].touched = false;
+    g.regions[3].backing_fd = 0;
+    EXPECT_TRUE(lists(others + 1, fixed, fixed + 2 * BLOCK_2MIB),
+                "file mapping not listed");
+
+    TEST("a gap of exactly 2 MiB starts a new range");
+    set_region(3, fixed + 4096 + BLOCK_2MIB, fixed + 2 * BLOCK_2MIB);
+    EXPECT_TRUE(
+        lists(others + 2, fixed + 4096 + BLOCK_2MIB, fixed + 2 * BLOCK_2MIB),
+        "gap sent");
+
+    TEST("four ranges at most, the last one with what is left");
+    for (int i = 0; i < 6; i++) {
+        uint64_t at = base + (uint64_t) i * 4 * BLOCK_2MIB;
+        set_region(i, at, at + 4096);
+    }
+    EXPECT_TRUE(lists(others + 3, base + 12 * BLOCK_2MIB,
+                      base + 20 * BLOCK_2MIB + 4096),
+                "wrong last range");
+
+    TEST("the ranges end at the largest gaps, not at the lowest");
+    set_region(5, fixed, fixed + 4096);
+    EXPECT_TRUE(lists(others + 3, fixed, fixed + 4096), "small gap kept");
+
+    /* As after a munmap split that dropped a tail from a full table. */
+    TEST("a stale region table sends all from the linker's base up");
+    g.nregions = 1;
+    g.regions_tracker_stale = true;
+    EXPECT_TRUE(lists(others, base, g.guest_size), "not one whole range");
+    g.regions_tracker_stale = false;
+    g.nregions = 0;
+}
+
+/* Whether all @len bytes at @p are @byte. */
+static bool all_bytes(const uint8_t *p, uint8_t byte, size_t len)
+{
+    return p[0] == byte && memcmp(p, p + 1, len - 1) == 0;
+}
+
+/* A stale region table may have lost a shared mapping, here one that reaches
+ * past the end of its file, where a read of the slab fails. It lies in the
+ * second of the four chunks sent from interp_base up, after a chunk of marks
+ * and before a page of them. The last two chunks are zeros.
+ */
+static void check_stale_copy(void)
+{
+    const size_t page = (size_t) sysconf(_SC_PAGESIZE), chunk = 1 << 20;
+    const uint64_t guest_size = g.guest_size;
+    static guest_t child;
+    char name[] = "/tmp/elfuse-used-regions-XXXXXX";
+
+    TEST("a mapping lost by the region table does not fail the copy");
+    int fd = mkstemp(name);
+    unlink(name);
+    g.guest_size = child.guest_size = g.interp_base + 4 * chunk;
+    g.host_base = mmap(NULL, g.guest_size, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    child.host_base = mmap(NULL, g.guest_size, PROT_READ | PROT_WRITE,
+                           MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    uint8_t *from = (uint8_t *) g.host_base + g.interp_base;
+    const uint8_t *to = (uint8_t *) child.host_base + g.interp_base;
+    int fds[2];
+    if (g.host_base == MAP_FAILED || child.host_base == MAP_FAILED ||
+        ftruncate(fd, (off_t) page) != 0 || pwrite(fd, "file", 4, 0) != 4 ||
+        mmap(from + chunk, 2 * page, PROT_READ, MAP_SHARED | MAP_FIXED, fd,
+             0) == MAP_FAILED ||
+        socketpair(AF_UNIX, SOCK_STREAM, 0, fds) != 0) {
+        FAIL("setup");
+        return;
+    }
+    memset(from, 0x5a, chunk);
+    memset(from + chunk + 2 * page, 0x5a, page);
+
+    pid_t sender = fork();
+    if (sender == 0) {
+        close(fds[1]);
+        signal(SIGBUS, on_sigbus);
+        g.regions_tracker_stale = true;
+        _exit(fork_ipc_send_memory_regions_locked(fds[0], &g, false) != 0);
+    }
+    close(fds[0]);
+    int rc = fork_ipc_recv_memory_regions(fds[1], &child);
+    close(fds[1]);
+    int status = -1;
+    waitpid(sender, &status, 0);
+    EXPECT_TRUE(rc == 0 && status == 0, "copy failed");
+
+    TEST("chunks of zeros take no memory in the child");
+    char resident[BLOCK_2MIB / 4096] = {0};
+    int stored = 0;
+    rc = mincore((void *) (to + 2 * chunk), 2 * chunk, resident);
+    for (size_t i = 0; i < 2 * chunk / page; i++)
+        stored += resident[i] & MINCORE_INCORE;
+    EXPECT_TRUE(rc == 0 && stored == 0, "stored");
+
+    TEST("the child gets the bytes around the mapping");
+    EXPECT_TRUE(all_bytes(to, 0x5a, chunk) &&
+                    memcmp(to + chunk, "file", 4) == 0 &&
+                    all_bytes(to + chunk + 2 * page, 0x5a, page),
+                "bytes lost");
+
+    TEST("the child gets zeros past the end of the file");
+    EXPECT_TRUE(all_bytes(to + chunk + page, 0, page), "not zeros");
+
+    munmap(g.host_base, g.guest_size);
+    munmap(child.host_base, child.guest_size);
+    g.host_base = NULL;
+    g.guest_size = guest_size;
+    close(fd);
+}
+
+static void check_vdso(void)
+{
+    used_region_t out[MAX_USED_REGIONS];
+    int n = guest_get_used_regions(&g, 0, out, MAX_USED_REGIONS);
+    TEST("the vDSO page is listed");
+    EXPECT_TRUE(count_range(out, n, VDSO_BASE, VDSO_BASE + VDSO_SIZE) == 1,
+                "vDSO page not listed");
+}
+
 /* Every region at once, with the image, the stack and the span below the image
  * split in two. The span above the image starts at the break, past the RX
  * range.
@@ -224,6 +416,12 @@ static void check_capacity(void)
     const guest_span_t around = {MMAP_RX_BASE - BLOCK_2MIB,
                                  RX_NEXT + BLOCK_2MIB};
     g.pt_pool_next = g.pt_pool_base + 4096;
+    g.interp_base = 4 * MMAP_BASE;
+    g.guest_size = g.interp_base + MMAP_BASE;
+    for (int i = 0; i < 4; i++) {
+        uint64_t at = g.interp_base + (uint64_t) i * 2 * BLOCK_2MIB;
+        set_region(i, at, at + 4096);
+    }
     g.elf_load_min = g.stack_base = around.start;
     g.brk_current = g.stack_top = around.end;
     g.mmap_next = MMAP_BASE + BLOCK_2MIB;
@@ -233,8 +431,8 @@ static void check_capacity(void)
     g.mmap_above_limit =
         (guest_span_t) {MMAP_BASE + 2 * BLOCK_2MIB, MMAP_BASE + 3 * BLOCK_2MIB};
     int n = guest_get_used_regions(&g, 4096, out, 2 * MAX_USED_REGIONS);
-    EXPECT_TRUE(n == 13 && n + 1 == MAX_USED_REGIONS,
-                "not the 13 native regions");
+    EXPECT_TRUE(n == 18 && n + 1 == MAX_USED_REGIONS,
+                "not the 18 native regions");
 }
 
 static int copies_at(const used_region_t *out, int n, uint64_t addr)
@@ -431,6 +629,12 @@ int main(void)
     printf("high layout, around the mmap RX range\n");
     check_high_layout();
 
+    printf("from the dynamic linker's base up\n");
+    check_above_infra();
+    check_stale_copy();
+
+    printf("the vDSO page and the capacity\n");
+    check_vdso();
     check_capacity();
     check_rosetta_layout();
 

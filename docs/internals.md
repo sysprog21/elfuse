@@ -822,8 +822,8 @@ the backing file and sends the snapshot fd over `SCM_RIGHTS`:
   Later resets, and those of a process that was not forked, use `memset`,
   except for the Rosetta kbuf: it is mostly untouched, so every reset punches
   it when the slab has a backing file and the process has not stopped punching.
-  A region-copy fork child punches it too, although its copy wrote all of it:
-  on the host, `memset` clears that in about 1 ms and a hole takes 32 to 39 ms.
+  That holds in a region-copy fork child too, whose copy leaves out the 1 MiB
+  chunks that are all zeros.
 - A process stops punching for good when a punch fails with `ENOTTY`,
   `ENOTSUP` or `EOPNOTSUPP`, as on a file system that cannot punch, or when it
   has handed a fork child its live fd. That child maps the file `MAP_PRIVATE`,

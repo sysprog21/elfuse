@@ -604,8 +604,9 @@ typedef struct {
      * applying the new one to a tail no PTE work covered), a munmap split
      * dropping its tail, or sys_brk failing to add a heap record. After that
      * the tracker no longer faithfully reflects PTE state, so the mprotect fast
-     * path must fall back to unconditional PTE work and sys_brk must refuse to
-     * grow into a neighbor it can no longer see. Propagated across fork IPC
+     * path must fall back to unconditional PTE work, sys_brk must refuse to
+     * grow into a neighbor it can no longer see, and a region-copy fork sends
+     * nearly 4 GiB, or fails for an x86_64 guest. Propagated across fork IPC
      * with the semantic region snapshot so children inherit the same guard as
      * the parent, and cleared in guest_region_clear along with the table it
      * doubts, so it binds this image rather than the process.
@@ -1365,15 +1366,18 @@ typedef struct {
     uint64_t size;   /* Size in bytes */
 } used_region_t;
 
-/* Room for every native region guest_get_used_regions can list, plus one spare:
- * 13 regions, with the image, the stack and the span below the image split
- * around the mmap RX range. The span above the image starts at the break, so it
- * is not split when the image is. The fork fails when the spare is used, since
- * a full array may have dropped a region. check_capacity in
- * tests/test-used-regions-host.c lists all 13 and fails at any other count: add
- * a new region there too, so that make check fails before a fork does.
+/* Room for every native region guest_get_used_regions can list, plus one spare.
+ * The 18 regions are the page-table pool, the shim's code and its data (3), the
+ * vDSO page (4), four ranges above interp_base (8), the image, the stack and
+ * the span below the image, each split in two around the mmap RX range (14),
+ * the span above the image, which starts at the break and so is not split when
+ * the image is (15), the span above mmap_limit (16), and the mmap RW and RX
+ * ranges (18). The fork fails when the spare is used, since a full array may
+ * have dropped a region. check_capacity in tests/test-used-regions-host.c lists
+ * all 18 and fails at any other count: add a new region there too, so that make
+ * check fails before a fork does.
  */
-#define MAX_USED_REGIONS 14
+#define MAX_USED_REGIONS 19
 
 /* Rosetta sends each live mapping separately, plus the page tables, shim code,
  * shim data, translator and kbuf. Leave one spare as in the native case.

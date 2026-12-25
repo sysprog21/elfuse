@@ -4,10 +4,11 @@
  * Copyright 2026 elfuse contributors
  * SPDX-License-Identifier: Apache-2.0
  *
- * Linux exposes EL0 timer counter reads on AArch64. elfuse's vDSO fast path
- * depends on CNTVCT_EL0, so this test verifies worker vCPUs created by
- * clone(CLONE_THREAD) and by clone(CLONE_VM) get the same virtual-counter
- * configuration as the bootstrap vCPU.
+ * Linux exposes the virtual counter to EL0 on AArch64, and a read of the
+ * physical one raises SIGILL. elfuse's vDSO fast path depends on CNTVCT_EL0, so
+ * this test verifies worker vCPUs created by clone(CLONE_THREAD) and by
+ * clone(CLONE_VM) get the same virtual-counter configuration as the bootstrap
+ * vCPU.
  */
 
 #include <pthread.h>
@@ -15,6 +16,7 @@
 #include <signal.h>
 #include <stdint.h>
 #include <sys/wait.h>
+#include <unistd.h>
 
 #include "test-harness.h"
 
@@ -115,6 +117,28 @@ static void test_clone_vm_vcpu_timers(void)
     expect_timer_sample("clone(CLONE_VM) vCPU", &sample);
 }
 
+/* EL0 has no access to the physical counter: the read raises SIGILL. A child
+ * reads it, so the default action ends the child and not the test.
+ */
+static void test_physical_counter(void)
+{
+    TEST("CNTPCT_EL0 read raises SIGILL");
+
+    pid_t pid = fork();
+    if (pid == 0) {
+        __asm__ volatile("mrs xzr, cntpct_el0");
+        _exit(0);
+    }
+
+    int status = 0;
+    if (pid < 0 || waitpid(pid, &status, 0) != pid) {
+        FAIL("fork or waitpid failed");
+        return;
+    }
+    EXPECT_TRUE(WIFSIGNALED(status) && WTERMSIG(status) == SIGILL,
+                "the read did not end the child with SIGILL");
+}
+
 int main(void)
 {
     printf("test-cntvct-thread: EL0 timer cloned vCPU tests\n\n");
@@ -122,6 +146,7 @@ int main(void)
     test_main_vcpu_timers();
     test_clone_thread_vcpu_timers();
     test_clone_vm_vcpu_timers();
+    test_physical_counter();
 
     SUMMARY("test-cntvct-thread");
     return fails ? 1 : 0;

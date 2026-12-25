@@ -313,8 +313,8 @@ typedef struct {
      * src_generation is what makes the re-read safe. A close+reopen in the same
      * window puts a different description behind the same number, and
      * re-reading then would copy identity and flags from a file the caller
-     * never saw. When the generation has moved the snapshot is used as-is,
-     * which is the behaviour this field replaces rather than a new risk.
+     * never saw. When the generation has moved, the state comes from another
+     * name with the same ofd_id, and from the snapshot when there is none.
      */
     int src_guest_fd;
     uint64_t src_generation;

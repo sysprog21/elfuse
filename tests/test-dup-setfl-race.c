@@ -24,6 +24,13 @@
  * waits for it to acknowledge; only then must every name agree, because no
  * writer remains and the last sweep covered every slot that existed.
  *
+ * The second case is a dup against a close of its source. When the dup wins and
+ * the close then frees the source's number, the alias can take that very
+ * number, and must still carry the description's flag. In the third case
+ * another name stays open and sets the flag at that moment, so the dup has to
+ * take the flag from that name. The fourth is the third with a dup2 onto that
+ * other name.
+ *
  * Passes on real Linux, where one description simply has one flag.
  *
  * Syscalls exercised: pipe2(59), dup(23), fcntl(25), close(57), clone(220),
@@ -58,6 +65,9 @@ int passes = 0, fails = 0;
  */
 #define BUDGET_SEC 12
 
+/* What each of the three later cases gets, so that all fit the 30 seconds. */
+#define CLOSE_BUDGET_SEC 5
+
 /* Fewer rounds than this and the window was barely sampled, so a pass would say
  * nothing: report the host as too slow rather than a green result.
  */
@@ -65,13 +75,12 @@ int passes = 0, fails = 0;
 
 static int pipe_rd, pipe_wr;
 
-static bool over_budget(const struct timespec *t0)
+static bool over_budget(const struct timespec *t0, int seconds)
 {
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
-    return now.tv_sec - t0->tv_sec > BUDGET_SEC ||
-           (now.tv_sec - t0->tv_sec == BUDGET_SEC &&
-            now.tv_nsec >= t0->tv_nsec);
+    return now.tv_sec - t0->tv_sec > seconds ||
+           (now.tv_sec - t0->tv_sec == seconds && now.tv_nsec >= t0->tv_nsec);
 }
 
 /* pause_ack counts both edges of each request. Main waits for the flipper to
@@ -109,11 +118,155 @@ static bool wait_ack(unsigned want, const struct timespec *t0)
 {
     for (unsigned spins = 0;
          atomic_load(&pause_ack) < want && !atomic_load(&stop); spins++) {
-        if ((spins & 1023u) == 1023u && over_budget(t0))
+        if ((spins & 1023u) == 1023u && over_budget(t0, BUDGET_SEC))
             return false;
         sched_yield();
     }
     return true;
+}
+
+/* One round of a race: the closer, and the setter when there is one, wait for
+ * @go.
+ */
+struct contest {
+    int source, name;
+    bool set;
+    atomic_int ready;
+    atomic_bool go;
+};
+
+static void contest_wait(struct contest *c)
+{
+    atomic_fetch_add(&c->ready, 1);
+    while (!atomic_load(&c->go))
+        ;
+}
+
+static void *contest_close(void *arg)
+{
+    struct contest *c = arg;
+    contest_wait(c);
+    close(c->source);
+    return NULL;
+}
+
+/* Dup the read end of a nonblocking pipe while a sibling closes it, and count
+ * in @won the dups that got a descriptor. In every second round a lower number
+ * is free, so that the dup does not get the one that the close frees.
+ *
+ * Returns how many of those lost O_NONBLOCK, or -1 when a call failed. EBADF
+ * from the dup is the closer winning, not a failure.
+ */
+static int dups_against_close(int *won)
+{
+    int lost = 0;
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    *won = 0;
+    for (int i = 0; i < 2000 && !over_budget(&t0, CLOSE_BUDGET_SEC); i++) {
+        int p[2];
+        pthread_t t;
+        int lower = i % 2 ? dup(STDOUT_FILENO) : -1;
+        if (pipe2(p, O_NONBLOCK) != 0)
+            return -1;
+        if (lower >= 0)
+            close(lower);
+        struct contest c = {.source = p[0]};
+        int err = pthread_create(&t, NULL, contest_close, &c);
+        if (err != 0) {
+            close(p[0]);
+            close(p[1]);
+            errno = err;
+            return -1;
+        }
+        while (atomic_load(&c.ready) < 1)
+            ;
+        atomic_store(&c.go, true);
+        int d = dup(p[0]);
+        int dup_errno = errno;
+        pthread_join(t, NULL);
+        if (d < 0 && dup_errno != EBADF) {
+            close(p[1]);
+            errno = dup_errno;
+            return -1;
+        }
+        if (d >= 0) {
+            int fl = fcntl(d, F_GETFL);
+            if (fl < 0)
+                return -1;
+            (*won)++;
+            lost += !(fl & O_NONBLOCK);
+            close(d);
+        }
+        close(p[1]);
+    }
+    return lost;
+}
+
+static void *contest_set(void *arg)
+{
+    struct contest *c = arg;
+    contest_wait(c);
+    c->set = fcntl(c->name, F_SETFL, O_NONBLOCK) == 0;
+    return NULL;
+}
+
+/* Dup one of two names of a blocking pipe while a sibling closes that name and
+ * another sets O_NONBLOCK through the other name. With @onto the dup is a dup2
+ * onto that other name. Count in @won the dups that got a descriptor, without
+ * the rounds where F_SETFL failed: elfuse can answer EBADF while a dup2
+ * replaces the name.
+ *
+ * Returns how many of those disagree with the other name, or -1 with errno set
+ * when a call failed.
+ */
+static int dups_against_close_and_set(bool onto, int *won)
+{
+    int stale = 0;
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    *won = 0;
+    for (int i = 0; i < 2000 && !over_budget(&t0, CLOSE_BUDGET_SEC); i++) {
+        int p[2];
+        pthread_t t[2];
+        if (pipe(p) != 0)
+            return -1;
+        struct contest c = {.source = p[0], .name = dup(p[0])};
+        if (c.name < 0)
+            return -1;
+        int err = pthread_create(&t[0], NULL, contest_close, &c);
+        if (err != 0) {
+            errno = err;
+            return -1;
+        }
+        err = pthread_create(&t[1], NULL, contest_set, &c);
+        while (!err && atomic_load(&c.ready) < 2)
+            ;
+        atomic_store(&c.go, true);
+        int d = -1;
+        if (!err)
+            d = onto ? dup2(c.source, c.name) : dup(c.source);
+        int dup_errno = errno;
+        pthread_join(t[0], NULL);
+        if (!err)
+            pthread_join(t[1], NULL);
+        if (err != 0 || (d < 0 && dup_errno != EBADF)) {
+            errno = err ? err : dup_errno;
+            return -1;
+        }
+        if (d >= 0) {
+            int fl = fcntl(d, F_GETFL);
+            if (fl < 0)
+                return -1;
+            *won += c.set;
+            stale += c.set && !(fl & O_NONBLOCK);
+            if (!onto)
+                close(d);
+        }
+        close(c.name);
+        close(p[1]);
+    }
+    return stale;
 }
 
 int main(void)
@@ -139,7 +292,8 @@ int main(void)
     struct timespec t0;
     clock_gettime(CLOCK_MONOTONIC, &t0);
 
-    for (int r = 0; r < ROUNDS && stale_round < 0 && !over_budget(&t0); r++) {
+    for (int r = 0;
+         r < ROUNDS && stale_round < 0 && !over_budget(&t0, BUDGET_SEC); r++) {
         int n = 0;
         for (int i = 0; i < BATCH; i++) {
             int d = dup(pipe_wr);
@@ -204,6 +358,30 @@ int main(void)
 
     close(pipe_rd);
     close(pipe_wr);
+    int won, lost = dups_against_close(&won);
+    printf("    %d dups won against the close, %d without O_NONBLOCK\n", won,
+           lost);
+    TEST("a dup keeps O_NONBLOCK when its source is closed meanwhile");
+    if (lost < 0)
+        FAIL("a call failed");
+    else
+        EXPECT_TRUE(won >= MIN_ROUNDS && lost == 0,
+                    "the flag is gone, or too few dups won to tell");
+
+    for (int onto = 0; onto < 2; onto++) {
+        int stale = dups_against_close_and_set(onto, &won);
+        printf("    %d dups won against the close, %d with an old flag\n", won,
+               stale);
+        TEST(onto ? "a dup2 onto the other name keeps the flag set there"
+                  : "a dup sees a flag set through another name as its source "
+                    "closes");
+        if (stale < 0)
+            FAIL("a call failed");
+        else
+            EXPECT_TRUE(won >= MIN_ROUNDS && stale == 0,
+                        "the old flag stays, or too few dups won to tell");
+    }
+
     SUMMARY("test-dup-setfl-race");
     return fails ? 1 : 0;
 }

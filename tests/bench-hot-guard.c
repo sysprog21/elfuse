@@ -30,12 +30,12 @@
  *   build/bench-hot-guard       -- static glibc. Compiled without
  *       -DGUARD_USE_LIBC_CG: clock_gettime calls the vDSO trampoline
  *       directly via its function-pointer address resolved through
- *       AT_SYSINFO_EHDR. Static glibc never initializes
- *       dl_sysinfo_dso, so its libc clock_gettime wrapper falls back
- *       to raw SVC (~2000 ns/op) regardless of trampoline health --
- *       measuring it would fail the 50 ns ceiling for reasons that
- *       have nothing to do with the vDSO. Direct call isolates the
- *       trampoline.
+ *       AT_SYSINFO_EHDR. Static glibc before 2.31 does not set up
+ *       its vDSO pointers, so its libc clock_gettime wrapper falls
+ *       back to raw SVC (~2000 ns/op) regardless of trampoline
+ *       health. Measuring it would fail the 50 ns ceiling for
+ *       reasons that have nothing to do with the vDSO. Direct call
+ *       isolates the trampoline.
  *   build/bench-hot-guard-glibc -- dynamic glibc. Compiled with
  *       -DGUARD_USE_LIBC_CG so clock_gettime invokes the libc
  *       wrapper, which on glibc 2.41 + a correctly-stamped vDSO

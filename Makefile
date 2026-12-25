@@ -245,6 +245,12 @@ $(BUILD_DIR)/test-elf-headers-host: $(BUILD_DIR)/test-elf-headers-host.o \
 	@echo "  LD      $@"
 	$(Q)$(CC) $(CFLAGS) -o $@ $^
 
+## Build the vDSO clock anchor order host test (native macOS binary)
+$(BUILD_DIR)/test-vdso-anchor-host: $(BUILD_DIR)/test-vdso-anchor-host.o \
+		$(BUILD_DIR)/core/vdso.o $(BUILD_DIR)/debug/log.o | $(BUILD_DIR)
+	@echo "  LD      $@"
+	$(Q)$(CC) $(CFLAGS) -o $@ $^
+
 ## Build the teardown live-worker accounting host unit test (native macOS binary)
 # Links the in-tree thread.o so the real thread_destroy_all_vcpus logic runs.
 # It drives only the worker branches (main vCPU passed as not-valid), so no
@@ -622,7 +628,7 @@ $(BUILD_DIR)/test-sigchld-after-wait: tests/test-sigchld-after-wait.c | $(BUILD_
 	@echo "  CROSS   $< (with -lrt -lpthread)"
 	$(Q)$(CROSS_COMPILE)gcc $(CROSS_TEST_CFLAGS) -o $@ $< -lrt -lpthread
 
-# test-cntvct-thread verifies cloned vCPUs inherit EL0 timer access.
+# test-cntvct-thread verifies cloned and forked vCPUs get EL0 timer access.
 $(BUILD_DIR)/test-cntvct-thread: tests/test-cntvct-thread.c | $(BUILD_DIR)
 	@echo "  CROSS   $< (with -lpthread)"
 	$(Q)$(CROSS_COMPILE)gcc $(CROSS_TEST_CFLAGS) -o $@ $< -lpthread

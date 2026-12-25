@@ -4642,11 +4642,12 @@ static bool vcpu_handle_el0_fault(guest_t *g,
      * from a lower EL) are intentionally routed to the SIGSEGV path that
      * follows. Everything else the shim forwards on HVC #11 lands here as
      * SIGILL, and that is more than undefined instructions: src/core/shim.S
-     * dispatches 0x18 to HVC #12 and 0x3C to HVC #10 before the catch-all, so
-     * what arrives is 0x00, 0x32/0x33 (software step), and any class the shim
-     * does not recognize, which includes 0x07 (SIMD/FP access), 0x0E (illegal
-     * execution state) and the alignment classes. The message below says
-     * "non-abort" rather than naming one of them, and carries the EC.
+     * dispatches 0x18 to HVC #7 or #12, except for a read of the physical
+     * counter, and 0x3C to HVC #10 before the catch-all. So what arrives is
+     * 0x00, 0x18 for that read, 0x32/0x33 (software step), and any class the
+     * shim does not recognize, which includes 0x07 (SIMD/FP access), 0x0E
+     * (illegal execution state) and the alignment classes. The message below
+     * says "non-abort" rather than naming one of them, and carries the EC.
      *
      * If a future change adds a new lower-EL abort class (e.g. 0x21 / 0x25 for
      * higher exception levels) that should map to SIGSEGV, the test below needs

@@ -43,7 +43,9 @@ uint64_t vdso_build(guest_t *g);
  * observe an odd seq and bail without blocking; trampoline readers detect
  * mid-write tearing via their own LDAR snapshot/recheck. Callers
  * (sys_clock_gettime / sys_gettimeofday) only need to invoke this when an SVC
- * trap from the vDSO trampoline carries a trustworthy guest CNTVCT in X9.
+ * trap comes from the vDSO trampoline. guest_cntvct is the counter read right
+ * after the host clocks, so that the anchor is never ahead of them. A sample
+ * that is older than the stored anchor changes nothing.
  *
  * Overflow invariant: this function, the trampoline math, and
  * vdso_realtime_drift_exceeded all depend on VDSO_ANCHOR_AGE_SHIFT == 22

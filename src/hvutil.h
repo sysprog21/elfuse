@@ -49,11 +49,23 @@
 #define SCTLR_UCT (1ULL << 15) /* EL0 access to CTR_EL0 (cache type) */
 #define SCTLR_UCI (1ULL << 26) /* EL0 cache maintenance (IC IVAU, DC CVA*) */
 
-/* CNTKCTL_EL1 bits exposed to EL0. Linux enables both virtual and physical
- * counter reads for userspace; vDSO clock_gettime and runtime timer fast paths
- * depend on cloned vCPUs matching bootstrap's timer access configuration.
+/* CNTKCTL_EL1 bits exposed to EL0. Like Linux, enable only the virtual counter.
+ * A read of the physical one then traps to EL1, and the shim turns it into
+ * SIGILL. With EL0PCTEN set the read would exit to the host as an exception
+ * that ends elfuse. vDSO clock_gettime and runtime timer fast paths depend on
+ * cloned and forked vCPUs matching bootstrap's timer access configuration.
  */
-#define CNTKCTL_EL1_EL0_TIMER_EN 0x3ULL /* EL0VCTEN | EL0PCTEN */
+#define CNTKCTL_EL1_EL0_TIMER_EN 0x2ULL /* EL0VCTEN */
+
+/* Every path that creates a vCPU has to call this.
+ *
+ * Returns the HVF status because the callers handle a failure differently.
+ */
+static inline hv_return_t vcpu_enable_el0_timers(hv_vcpu_t vcpu)
+{
+    return hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_CNTKCTL_EL1,
+                               CNTKCTL_EL1_EL0_TIMER_EN);
+}
 
 /* RES1 bits in SCTLR_EL1: these MUST be 1 for correct behavior. Apple
  * Hypervisor.framework returns default SCTLR=0x0, so the setup code must set

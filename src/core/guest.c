@@ -8,8 +8,8 @@
  * Identity-mapped guest memory: GVA == GPA == offset into host_base. The guest
  * address space size is determined by the VM's configured IPA width (capped at
  * 40-bit = 1TiB): 64GiB for native aarch64 on M2 (36-bit), 1TiB for M3+
- * (40-bit). Reserved via mmap(MAP_ANON); macOS demand-pages physical memory on
- * first touch, so only used pages consume RAM. The slab is mapped RWX to
+ * (40-bit). Reserved by slab_map; macOS demand-pages physical memory on first
+ * touch, so only used pages consume RAM. The slab is mapped RWX to
  * Hypervisor.framework. The guest's own page tables (built here) enforce
  * per-region permissions using 2MiB block descriptors, which are mandatory for
  * transparent misaligned access. Page tables can be extended at runtime via
@@ -43,10 +43,12 @@
 
 #include "core/guest.h"
 #include "core/host-sigbus.h"
+#include "core/slab-map.h"
 #include "proved/align.h"
 #include "proved/gva.h"
 #include "core/startup-trace.h"
 #include "debug/log.h"
+#include "hvutil.h"
 #include "utils.h"
 #include "syscall/linux-wire.h" /* LINUX_MAP_*, LINUX_PROT_* */
 
@@ -170,11 +172,6 @@ static pthread_mutex_t pt_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* Track whether the 80% warning has been emitted (avoid log spam) */
 static _Atomic bool pt_pool_warned = false;
-
-/* Whether a failed slab punch has warned in this process. Relaxed: it orders
- * nothing, it only keeps the warning to one line.
- */
-static _Atomic bool slab_punch_warned = false;
 
 static size_t guest_host_page_size_cached(void)
 {
@@ -464,6 +461,16 @@ static void tlbi_range_probe_run(void)
         lse2_raw != 0;
 }
 
+/* Unmap both mappings of a slab of @size bytes. */
+static void slab_unmap(guest_t *g, uint64_t size)
+{
+    if (g->host_base)
+        munmap(g->host_base, size);
+    if (g->slab)
+        munmap(g->slab, size);
+    g->host_base = g->slab = NULL;
+}
+
 int guest_init(guest_t *g, uint64_t size, uint32_t ipa_bits)
 {
     uint64_t t0;
@@ -471,7 +478,6 @@ int guest_init(guest_t *g, uint64_t size, uint32_t ipa_bits)
     pthread_once(&tlbi_range_probe_once, tlbi_range_probe_run);
 
     memset(g, 0, sizeof(*g));
-    g->shm_fd = -1;
     g->ipa_base = GUEST_IPA_BASE;
     g->elf_load_min = ELF_DEFAULT_BASE;
     g->brk_base = BRK_BASE_DEFAULT;
@@ -543,9 +549,7 @@ int guest_init(guest_t *g, uint64_t size, uint32_t ipa_bits)
     }
 
     /* Bisecting slab retry: try the largest slab first, halve on each failure
-     * down to a known-safe 64 GiB floor. The shm_fd CoW upgrade is attempted on
-     * every successful slab so file-backed memory is preserved at any size HVF
-     * accepts.
+     * down to a known-safe 64 GiB floor.
      */
     static const uint32_t slab_attempt_bits[] = {40, 38, 36};
     bool mapped = false;
@@ -573,40 +577,20 @@ int guest_init(guest_t *g, uint64_t size, uint32_t ipa_bits)
             continue;
         g->pt_pool_next = g->pt_pool_base;
 
-        /* Reserve primary address space via mmap(MAP_ANON). macOS demand-pages
-         * this so an unused 1 TiB reservation costs no physical memory. Do NOT
-         * memset because that would touch every page and defeat demand paging.
+        /* macOS demand-pages the slab, so an unused 1 TiB reservation costs no
+         * physical memory. Do NOT memset because that would touch every page
+         * and defeat demand paging.
          */
         t0 = startup_trace_now_ns();
-        g->host_base = mmap(NULL, try_size, PROT_READ | PROT_WRITE,
-                            MAP_ANON | MAP_PRIVATE, -1, 0);
+        g->host_base = slab_map(NULL, try_size);
+        if (g->host_base)
+            g->slab = slab_alias(NULL, g->host_base, try_size);
         startup_trace_step("primary_mmap", t0);
-        if (g->host_base == MAP_FAILED) {
+        if (!g->slab) {
             perror("guest: mmap");
-            g->host_base = NULL;
+            slab_unmap(g, try_size);
             continue;
         }
-
-        /* Try the file-backed CoW upgrade. If any step fails, fall back
-         * silently to MAP_ANON; fork will then use the IPC region-copy path
-         * instead of SCM_RIGHTS fd passing.
-         */
-        t0 = startup_trace_now_ns();
-        int sfd = tmpfile_anon("slab");
-        if (sfd >= 0) {
-            if (ftruncate(sfd, (off_t) try_size) == 0) {
-                void *p = mmap(g->host_base, try_size, PROT_READ | PROT_WRITE,
-                               MAP_SHARED | MAP_FIXED, sfd, 0);
-                if (p != MAP_FAILED) {
-                    g->shm_fd = sfd;
-                } else {
-                    close(sfd);
-                }
-            } else {
-                close(sfd);
-            }
-        }
-        startup_trace_step("cow_shm_upgrade", t0);
 
         t0 = startup_trace_now_ns();
         ret = hv_vm_map(g->host_base, GUEST_IPA_BASE, try_size,
@@ -622,12 +606,7 @@ int guest_init(guest_t *g, uint64_t size, uint32_t ipa_bits)
 
         log_info("guest: hv_vm_map %u GiB failed (%d), trying smaller slab",
                  (unsigned) (try_size >> 30), (int) ret);
-        if (g->shm_fd >= 0) {
-            close(g->shm_fd);
-            g->shm_fd = -1;
-        }
-        munmap(g->host_base, try_size);
-        g->host_base = NULL;
+        slab_unmap(g, try_size);
     }
 
     if (!mapped) {
@@ -649,16 +628,9 @@ int guest_init(guest_t *g, uint64_t size, uint32_t ipa_bits)
     return 0;
 }
 
-int guest_map_shm(guest_t *g,
-                  int shm_fd,
-                  uint64_t size,
-                  uint32_t ipa_bits,
-                  bool retain_shared)
+int guest_init_fork(guest_t *g, uint64_t size, uint32_t ipa_bits)
 {
-    uint64_t t0;
-
     memset(g, 0, sizeof(*g));
-    g->shm_fd = -1; /* Child does not own the shm unless retain_shared */
     g->ipa_base = GUEST_IPA_BASE;
     g->elf_load_min = ELF_DEFAULT_BASE;
     g->brk_base = BRK_BASE_DEFAULT;
@@ -672,60 +644,14 @@ int guest_map_shm(guest_t *g,
     g->interp_base = size - 0x100000000ULL;
     g->mmap_limit = size - 0x200000000ULL;
     g->overflow_ipa_next = size;
-    if (!compute_infra_layout(g)) {
-        /* Layout computation may reject a malformed header (impossible
-         * guest_size / ipa_bits combination) before the mapping is set up;
-         * close the inherited shm fd here so the caller's contract -- this
-         * function takes ownership of shm_fd -- holds on every error path.
-         */
-        close(shm_fd);
-        return -1;
-    }
+    if (!compute_infra_layout(g))
+        return -1; /* a malformed header: impossible guest_size */
     g->pt_pool_next = g->pt_pool_base;
-
-    /* Two mapping modes:
-     *   retain_shared: shm_fd is an independent APFS clone of the parent's
-     *     memory (already isolated from the parent). Map MAP_SHARED so the
-     *     child's writes land in the clone file, then keep the fd so the child
-     *     can fclonefileat it for its own nested CoW fork. guest_destroy closes
-     *     it.
-     *   otherwise: shm_fd may be the parent's live fd (clonefile fallback). Map
-     *     MAP_PRIVATE so writes stay private to this process, then close the
-     * fd. macOS CoW is page-granular either way: only modified pages are
-     * duplicated.
-     */
-    int map_flags = retain_shared ? MAP_SHARED : MAP_PRIVATE;
-    t0 = startup_trace_now_ns();
-    g->host_base =
-        mmap(NULL, size, PROT_READ | PROT_WRITE, map_flags, shm_fd, 0);
-    startup_trace_step("shm_mmap", t0);
-    if (g->host_base == MAP_FAILED) {
-        perror("guest: mmap shm");
-        g->host_base = NULL;
-        close(shm_fd);
-        return -1;
-    }
-
-    if (retain_shared) {
-        g->shm_fd = shm_fd; /* Child owns the clone; guest_destroy closes it */
-        g->slab_inherited = true;
-    } else {
-        close(shm_fd); /* MAP_PRIVATE mapping keeps the pages alive */
-    }
+    g->slab_inherited = true;
     return 0;
 }
 
-void guest_unmap_shm(guest_t *g)
-{
-    munmap(g->host_base, g->guest_size);
-    g->host_base = NULL;
-    if (g->shm_fd >= 0) {
-        close(g->shm_fd);
-        g->shm_fd = -1;
-    }
-}
-
-int guest_create_shm_vm(guest_t *g)
+int guest_create_fork_vm(guest_t *g)
 {
     uint64_t size = g->guest_size;
     uint64_t t0;
@@ -742,21 +668,21 @@ int guest_create_shm_vm(guest_t *g)
             break;
         usleep(500000);
     }
-    startup_trace_step("hv_vm_create_shm", t0);
+    startup_trace_step("hv_vm_create_fork", t0);
     if (ret != HV_SUCCESS) {
-        log_error("guest: hv_vm_create (shm) failed: %d", (int) ret);
-        guest_unmap_shm(g);
+        log_error("guest: hv_vm_create (fork) failed: %d", (int) ret);
+        slab_unmap(g, size);
         return -1;
     }
 
     t0 = startup_trace_now_ns();
     ret = hv_vm_map(g->host_base, GUEST_IPA_BASE, size,
                     HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC);
-    startup_trace_step("hv_vm_map_shm", t0);
+    startup_trace_step("hv_vm_map_fork", t0);
     if (ret != HV_SUCCESS) {
-        log_error("guest: hv_vm_map (shm) failed: %d", (int) ret);
+        log_error("guest: hv_vm_map (fork) failed: %d", (int) ret);
         hv_vm_destroy();
-        guest_unmap_shm(g);
+        slab_unmap(g, size);
         return -1;
     }
 
@@ -768,7 +694,7 @@ int guest_create_shm_vm(guest_t *g)
     g->n_segments = 1;
 
     log_debug(
-        "guest: CoW fork: mapped %llu GiB from shm "
+        "guest: CoW fork: mapped %llu GiB "
         "(ipa=%u bits)",
         (unsigned long long) (size / (1024ULL * 1024 * 1024)), g->ipa_bits);
 
@@ -833,8 +759,7 @@ void guest_destroy(guest_t *g)
 
     hv_vm_destroy();
     if (g->host_base) {
-        munmap(g->host_base, g->guest_size);
-        g->host_base = NULL;
+        slab_unmap(g, g->guest_size);
 
         /* ELFUSE_TEARDOWN_DELAY_US=N, a test-only knob, keeps the host process
          * N microseconds past the unmap, as a slow teardown would.
@@ -849,11 +774,6 @@ void guest_destroy(guest_t *g)
         }
     }
     g->nregions = 0;
-    /* Close the shm fd if guest memory owns one (parent with shm backing) */
-    if (g->shm_fd >= 0) {
-        close(g->shm_fd);
-        g->shm_fd = -1;
-    }
 }
 
 /* Check whether a candidate IPA range [gpa, gpa+size) overlaps the primary
@@ -1837,101 +1757,39 @@ int guest_read_str_small(const guest_t *g, uint64_t gva, char *dst, size_t max)
 
 /* guest_reset. */
 
-/* ELFUSE_SLAB_PUNCH_FAULT=enotty|eopnotsupp|einval, a test-only knob read
- * once, fails every F_PUNCHHOLE in slab_zero with that errno, so both fallbacks
- * below run on APFS.
- *
- * Returns the errno, or 0 when unset. The test-slab-punch-fault lane drives it.
+/* Swap the whole primary slab for fresh zero pages. Stage 2 keeps the pages it
+ * mapped first, so each segment leaves the VM before its host memory changes.
+ * The caller has reaped every other vCPU and dropped the file overlays, so one
+ * segment covers the slab again.
  */
-static int slab_punch_fault(void)
+static void slab_replace(guest_t *g)
 {
-    static _Atomic int cached = -1; /* -1 = unread */
-    int v = atomic_load_explicit(&cached, memory_order_relaxed);
-    if (v < 0) {
-        const char *fault = getenv("ELFUSE_SLAB_PUNCH_FAULT");
-        v = !fault                         ? 0
-            : !strcmp(fault, "enotty")     ? ENOTTY
-            : !strcmp(fault, "eopnotsupp") ? EOPNOTSUPP
-            : !strcmp(fault, "einval")     ? EINVAL
-                                           : 0;
-        atomic_store_explicit(&cached, v, memory_order_relaxed);
+    for (int i = 0; i < g->n_segments; i++)
+        HV_CHECK(hv_vm_unmap(g->segments[i].ipa, g->segments[i].len));
+    if (!slab_map(g->host_base, g->guest_size) ||
+        !slab_alias(g->slab, g->host_base, g->guest_size)) {
+        log_fatal(
+            "execve failed after point of no return: "
+            "no fresh slab: %s",
+            strerror(errno));
+        exit(128);
     }
-    return v;
+    HV_CHECK(hv_vm_map(g->host_base, GUEST_IPA_BASE, g->guest_size,
+                       HV_MEMORY_READ | HV_MEMORY_WRITE | HV_MEMORY_EXEC));
+    g->segments[0] =
+        (hvf_segment_t) {.ipa = GUEST_IPA_BASE, .len = g->guest_size};
+    g->n_segments = 1;
 }
 
-/* Zero [gpa, gpa + len) of the primary slab.
- *
- * @punch says that a hole is expected to be cheaper than memset. An inherited
- * slab is a clone file with none of its pages cached, so memset would read each
- * one in before rewriting it, and it would fault in every page of a range the
- * guest barely used. Pages this process wrote are the opposite case, cheap to
- * memset and slow to punch, but a fork child's own pages are not told apart
- * from the inherited ones.
- *
- * A hole in shm_fd reads as zeros through the host VA and stage 2 alike, since
- * both map the file's pages, and a gpa is its file offset. The hole is rounded
- * in to whole host pages, so it never cuts a page the mapping holds, and memset
- * covers the bytes outside it. A host page is also whole blocks at the default
- * APFS block size of 4 KiB, which F_PUNCHHOLE needs.
- *
- * Returns the number of bytes punched.
- */
-static uint64_t slab_zero(guest_t *g, uint64_t gpa, uint64_t len, bool punch)
-{
-    uint8_t *host = (uint8_t *) g->host_base + gpa;
-    uint64_t host_page = guest_host_page_size_cached();
-    uint64_t lo = ALIGN_UP(gpa, host_page);
-    uint64_t hi = ALIGN_DOWN(gpa + len, host_page);
-
-    if (punch && g->shm_fd >= 0 && !g->slab_no_punch && hi > lo) {
-        struct fpunchhole hole = {
-            .fp_offset = (off_t) lo,
-            .fp_length = (off_t) (hi - lo),
-        };
-        int fault = slab_punch_fault();
-        if (!fault && fcntl(g->shm_fd, F_PUNCHHOLE, &hole) == 0) {
-            memset(host, 0, lo - gpa);
-            memset((uint8_t *) g->host_base + hi, 0, gpa + len - hi);
-            return hi - lo;
-        }
-
-        /* Only ENOTTY, ENOTSUP and EOPNOTSUPP (a separate value on macOS) mean
-         * the file system cannot punch at all (HFS+ and FAT answer ENOTTY), so
-         * only they stop later punches, and they would print this in every
-         * process on the guest's stderr. Any other error, such as EINVAL for a
-         * range that is not whole blocks, costs this one range a memset and
-         * warns once per process.
-         */
-        int err = fault ? fault : errno;
-        bool cannot_punch =
-            err == ENOTTY || err == ENOTSUP || err == EOPNOTSUPP;
-        bool warn =
-            !cannot_punch && !atomic_exchange_explicit(&slab_punch_warned, true,
-                                                       memory_order_relaxed);
-        log_impl(warn ? LOG_WARN : LOG_DEBUG, __FILE__, __LINE__,
-                 "guest_reset: pid %d F_PUNCHHOLE of 0x%llx bytes at 0x%llx "
-                 "failed (%s); zeroing in place",
-                 (int) getpid(), (unsigned long long) (hi - lo),
-                 (unsigned long long) lo, strerror(err));
-        if (cannot_punch)
-            g->slab_no_punch = true;
-    }
-    memset(host, 0, len);
-    return 0;
-}
-
-void guest_reset(guest_t *g)
+/* Clear the parts of the slab that this process image used. */
+static void slab_clear(guest_t *g)
 {
     /* Zero only actually-used memory regions. With a potentially 1TiB address
      * space, memset of the entire range would fault in all demand-paged memory
      * for no benefit. A region that was never accessible (e.g., a managed
      * runtime's heap reservation) was never written to, so it still reads as
-     * zeros.
-     */
-
-    /* Zero tracked regions (ELF segments, heap, stack, mmap allocations). Skip
-     * regions that were never accessible; one that mprotect made PROT_NONE
-     * still holds what was written before.
+     * zeros; one that mprotect made PROT_NONE still holds what was written
+     * before.
      *
      * Scrub by backing GPA, not by VA: identity-mapped regions have gpa_base ==
      * start, but high-VA regions (rosetta) carry their VA in start/end and the
@@ -1939,7 +1797,7 @@ void guest_reset(guest_t *g)
      * alone would silently skip high-VA backing and leak bytes across a
      * rosetta-to-rosetta execve.
      */
-    uint64_t tracked = 0;
+    uint8_t *base = g->host_base;
     for (int i = 0; i < g->nregions; i++) {
         guest_region_t *r = &g->regions[i];
         if (!r->touched || r->end <= r->start)
@@ -1948,48 +1806,29 @@ void guest_reset(guest_t *g)
         uint64_t gpa = r->gpa_base;
         if (gpa > g->guest_size || len > g->guest_size - gpa)
             continue; /* backing lies outside the primary slab */
-        tracked += slab_zero(g, gpa, len, g->slab_inherited);
+        memset(base + gpa, 0, len);
     }
-    uint64_t punched = tracked;
 
-    /* Zero page table pool (not tracked in region array) */
+    /* The page table pool and the shim are not in the region array. */
     if (g->pt_pool_next > g->pt_pool_base)
-        punched +=
-            slab_zero(g, g->pt_pool_base, g->pt_pool_next - g->pt_pool_base,
-                      g->slab_inherited);
+        memset(base + g->pt_pool_base, 0, g->pt_pool_next - g->pt_pool_base);
+    memset(base + g->shim_base, 0,
+           g->shim_data_base + BLOCK_2MIB - g->shim_base);
+}
 
-    /* Zero shim code + data (not tracked in region array by guest_reset
-     * callers; shim regions are added AFTER reset by the exec path)
+void guest_reset(guest_t *g)
+{
+    /* Clearing an inherited page copies it first, and clearing the Rosetta kbuf
+     * faults in all 256 MiB, of which Rosetta uses little.
      */
-    punched += slab_zero(g, g->shim_base,
-                         g->shim_data_base + BLOCK_2MIB - g->shim_base,
-                         g->slab_inherited);
-
-    /* Zero the Rosetta kbuf (not tracked either). The next x86_64 image reuses
-     * it, and a native one can map the range. Rosetta touches little of it, so
-     * a hole is cheaper than memset, which faults the untouched pages in. A
-     * region-copy fork child punches it too, although its copy has just written
-     * all 256 MiB, which memset clears in about 1 ms and a hole in 32 to 39 ms
-     * on the host. The host does not track which pages Rosetta wrote, so the
-     * whole range is cleared. A fork child takes kbuf_gpa from the fork header,
-     * so the range is checked against the slab as the tracked regions are.
-     */
-    if (g->kbuf_base && g->kbuf_gpa <= g->guest_size &&
-        KBUF_SIZE <= g->guest_size - g->kbuf_gpa)
-        punched += slab_zero(g, g->kbuf_gpa, KBUF_SIZE, true);
+    bool replace = g->slab_inherited || g->kbuf_base;
+    if (replace)
+        slab_replace(g);
+    else
+        slab_clear(g);
     g->slab_inherited = false; /* what lands next is the new image's own */
-
-    /* A memset leaves the same zeroes, so only this line shows that a lane
-     * reached the punch. The tracked regions get their own count, since the
-     * page-table pool, the shim and the kbuf are punched in the same reset; the
-     * host pid tells the processes of a lane apart.
-     */
-    if (punched)
-        log_debug(
-            "guest_reset: pid %d punched 0x%llx bytes of the slab, 0x%llx in "
-            "tracked regions",
-            (int) getpid(), (unsigned long long) punched,
-            (unsigned long long) tracked);
+    log_debug("guest_reset: pid %d %s the slab", (int) getpid(),
+              replace ? "replaced" : "cleared");
 
     /* Release overflow segments. The page tables that referenced them are about
      * to be rebuilt by the exec path, so the GPA space is no longer needed. New

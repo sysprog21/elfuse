@@ -14,13 +14,13 @@ ELFUSE_HOST_NOFILE_MIN ?= $(shell bash "$(CURDIR)/tests/test-config.sh" --host-n
         test-rosetta-cli test-rosetta-statics test-rosetta-failure-modes \
         test-rosetta-alpine test-rosetta-audit test-rosetta-jit \
         test-rosetta-glibc test-rosetta-madvise test-rosetta-msync \
-        test-rosetta-mremap test-rosetta-fixed-high test-rosetta-bss test-rosetta-kbuf-exec test-rosetta-all test-sharun bench-rosetta \
+        test-rosetta-mremap test-rosetta-fixed-high test-rosetta-cow-fork test-rosetta-bss test-rosetta-kbuf-exec test-rosetta-all test-sharun bench-rosetta \
         test-matrix test-matrix-elfuse-aarch64 test-matrix-qemu-aarch64 \
         test-full test-multi-vcpu test-rwx test-sysroot-rename \
         test-case-collision test-case-collision-fallback test-getdents64-overlong \
         test-sysroot-tmp-remove test-sysroot-host-fallback test-sysroot-case-exact \
         test-sysroot-create-paths test-fork-ipc-protocol-host \
-        test-used-regions-host \
+        test-fork-snapshot-host test-used-regions-host \
         test-vcpu-run-hooks-host test-identity-override-host \
         test-dynamic-array-host test-string-builder-host test-gdbstub-host \
         test-config test-runner \
@@ -54,8 +54,9 @@ ELFUSE_HOST_NOFILE_MIN ?= $(shell bash "$(CURDIR)/tests/test-config.sh" --host-n
         test-usbdev-ioctl-departed \
         test-dir-fd-budget-union \
         test-dir-backing-drain-error test-dir-union-fd-reuse \
-        test-fstatfs-fd-identity test-fork-live-fd-exec test-fork-live-fd-ack \
-        test-exec-punch test-slab-punch-fault \
+        test-fstatfs-fd-identity test-exec-replace \
+        test-host-sync-stall-lane test-fork-replaced-binary-lane \
+        test-fork-overlay-refused-lane \
         test-futex-sleep-fault \
         test-fuse-open-lock \
         test-sigchld-late-drain \
@@ -271,7 +272,7 @@ endef
 # The host unit binaries both suites run directly, as prerequisites.
 CHECK_HOST_UNIT_BINS := $(addprefix $(BUILD_DIR)/, \
         test-tlbi-encoder-host test-fork-ipc-protocol-host \
-        test-used-regions-host \
+        test-fork-snapshot-host test-used-regions-host \
         test-vcpu-run-hooks-host test-identity-override-host \
         test-teardown-live-vcpu-host test-stdio-nonblock-host \
         test-rlimit-unchanged-host test-casefold-host \
@@ -288,6 +289,7 @@ CHECK_HOST_UNIT_BINS := $(addprefix $(BUILD_DIR)/, \
 define CHECK_SHARED_LANES
 $(call run-host-unit,test-tlbi-encoder-host,TLBI RVAE1IS encoder unit test)
 $(call run-host-unit,test-fork-ipc-protocol-host,fork IPC protocol identity unit test)
+$(call run-host-unit,test-fork-snapshot-host,fork snapshot copies unit test)
 $(call run-host-unit,test-used-regions-host,used region enumeration unit test)
 $(call run-host-unit,test-vcpu-run-hooks-host,vCPU run-loop hook API unit test)
 $(call run-host-unit,test-identity-override-host,identity override unit test)
@@ -320,10 +322,10 @@ $(call run-lane,test-dir-fd-budget-union,a union directory fd costs one host des
 $(call run-lane,test-dir-backing-drain-error,a lost union listing is reported not truncated)
 $(call run-lane,test-dir-union-fd-reuse,a union walk answers for the directory it pinned)
 $(call run-lane,test-fstatfs-fd-identity,fstatfs answers for the descriptor it pinned)
-$(call run-lane,test-fork-live-fd-exec,a grandchild on the live slab file survives an execve)
-$(call run-lane,test-fork-live-fd-ack,a grandchild on the live slab file misses later writes)
-$(call run-lane,test-exec-punch,execve in a fork child punches its inherited slab)
-$(call run-lane,test-slab-punch-fault,a failed slab punch falls back to memset)
+$(call run-lane,test-exec-replace,execve in a fork child replaces its inherited slab)
+$(call run-lane,test-host-sync-stall-lane,a host flush does not stop the guest)
+$(call run-lane,test-fork-replaced-binary-lane,fork fails cleanly when another build replaced the binary)
+$(call run-lane,test-fork-overlay-refused-lane,fork fails cleanly when the child cannot map a shared file)
 $(call run-lane,test-futex-sleep-fault,a shared futex wait survives failed sleeps on its word)
 $(call run-lane,test-fuse-open-lock,a FUSE open returns its slot and keeps the lock order)
 $(call run-lane,test-sigchld-late-drain,a late drain keeps SIGCHLD decisions and does not revive a reaped child)
@@ -1492,6 +1494,9 @@ test-rosetta-mremap: $(ELFUSE_BIN)
 test-rosetta-fixed-high: $(ELFUSE_BIN)
 	$(call RUN_OPTIONAL_SKIP77,bash tests/test-rosetta-fixed-high.sh $(ELFUSE_BIN),test-rosetta-fixed-high)
 
+test-rosetta-cow-fork: $(ELFUSE_BIN)
+	$(call RUN_OPTIONAL_SKIP77,bash tests/test-rosetta-cow-fork.sh $(ELFUSE_BIN),test-rosetta-cow-fork)
+
 test-rosetta-bss: $(ELFUSE_BIN)
 	$(call RUN_OPTIONAL_SKIP77,python3 tests/test-rosetta-bss.py $(ELFUSE_BIN),test-rosetta-bss)
 
@@ -1526,7 +1531,8 @@ test-rosetta-all: test-rosetta-cli test-rosetta-failure-modes \
                   test-rosetta-statics test-rosetta-alpine \
                   test-rosetta-audit test-rosetta-jit test-rosetta-glibc \
                   test-rosetta-madvise test-rosetta-msync test-rosetta-mremap \
-                  test-rosetta-fixed-high test-rosetta-bss test-rosetta-kbuf-exec
+                  test-rosetta-fixed-high test-rosetta-cow-fork \
+                  test-rosetta-bss test-rosetta-kbuf-exec
 
 ## Wall-clock bench harness for x86_64-via-Rosetta workloads. Prints
 ## best-of-N samples plus the aarch64 reference where available. Set
@@ -1951,6 +1957,11 @@ test-rwx: $(BUILD_DIR)/test-rwx
 test-fork-ipc-protocol-host: $(BUILD_DIR)/test-fork-ipc-protocol-host
 	$(BUILD_DIR)/test-fork-ipc-protocol-host
 
+# Copies that fork snapshots leave
+## Run the host test for the copies below a fork child that waits
+test-fork-snapshot-host: $(BUILD_DIR)/test-fork-snapshot-host
+	$(BUILD_DIR)/test-fork-snapshot-host
+
 # Used region enumeration
 ## Run the host test for the spans a region-copy fork sends
 test-used-regions-host: $(BUILD_DIR)/test-used-regions-host
@@ -2283,147 +2294,32 @@ test-fstatfs-fd-identity: $(ELFUSE_BIN) $(TEST_DIR)/test-fstatfs-fd-identity
 	ELFUSE_FD_IDENTITY_WINDOW_US=120000 ELFUSE_USB_FIXTURE=1 \
 		$(ELFUSE_BIN) --sysroot "$$sysroot" \
 		$(TEST_DIR)/test-fstatfs-fd-identity /etc/hostname /sys/kernel
-## A grandchild on its parent's live slab file survives the parent's execve
-# ELFUSE_FORK_CLONE_FAULT fails the second fork's clone. The grep fails the lane
-# when the hook did not fire, because then no slab file needs protecting. The
-# hook needs the first fork to get a clone, so the lane skips when /tmp is not
-# on APFS. Not run without slab_no_punch: that punches the file the grandchild
-# maps, and a truncate in that state panicked the host. The lane fails when the
-# grandchild maps the file MAP_SHARED instead. It also fails when no process
-# logged that it set slab_no_punch before sending its live slab file, or when
-# that process logged a punch afterwards.
-test-fork-live-fd-exec: $(ELFUSE_BIN) $(TEST_DIR)/test-fork-live-fd-exec
-	@if ! bash tests/tmp-on-apfs.sh; then \
-		printf "$(YELLOW)SKIP$(RESET) %s (/tmp is not on APFS)\n" test-fork-live-fd-exec; \
-		exit 0; fi; \
-	$(SYSROOT_SCRATCH); \
-	ELFUSE_FORK_CLONE_FAULT=nested $(ELFUSE_BIN) --verbose \
-		$(TEST_DIR)/test-fork-live-fd-exec 2> "$$tmpdir/trace" || { \
-		rc=$$?; tail -n 100 "$$tmpdir/trace" >&2; exit $$rc; }; \
-	grep -q "failing a nested clone for a test" "$$tmpdir/trace" || { \
-		echo "the nested fork was not reached with a clone"; \
-		exit 1; }; \
-	p=$$(sed -n 's/.*clone: pid \([0-9]*\) sends its live slab fd, punching off.*/\1/p' \
-		"$$tmpdir/trace" | head -n 1); \
-	[ -n "$$p" ] || { \
-		echo "no fork turned punching off before sending its live slab fd"; \
-		exit 1; }; \
-	awk -v p="$$p" 'index($$0, "clone: pid " p " sends its live slab fd") { s = 1 } \
-		s && index($$0, "guest_reset: pid " p " punched") { bad = 1 } \
-		END { exit bad }' "$$tmpdir/trace" || { \
-		echo "pid $$p punched after sending its live slab fd"; exit 1; }
-## A grandchild on its parent's live slab file misses that parent's later writes
-# ELFUSE_FORK_CLONE_FAULT makes the second fork send the live slab file,
-# ELFUSE_FORK_MAP_DELAY_US holds the grandchild 300 ms before it maps the file,
-# and ELFUSE_FORK_IPC_BUF lets the fork payload, 32 to 64 KiB, fit in the
-# socket. Without the buffer, the parent waits for the grandchild to read the
-# payload, which it does after it maps, so the lane would pass without the wait
-# for the mapping. The second case needs a fork that copies file overlay bytes
-# into the slab file after an earlier fork sent it. The greps fail the lane when
-# a hook or that copy did not take effect for the fork that sends its live slab
-# file or the child that maps it. The hook needs a clone, so the lane skips when
-# /tmp is not on APFS.
-test-fork-live-fd-ack: $(ELFUSE_BIN) $(TEST_DIR)/test-fork-live-fd-ack
-	@if ! bash tests/tmp-on-apfs.sh; then \
-		printf "$(YELLOW)SKIP$(RESET) %s (/tmp is not on APFS)\n" test-fork-live-fd-ack; \
-		exit 0; fi; \
-	$(SYSROOT_SCRATCH); \
-	ELFUSE_FORK_CLONE_FAULT=nested ELFUSE_FORK_MAP_DELAY_US=300000 \
-	ELFUSE_FORK_IPC_BUF=262144 $(ELFUSE_BIN) --verbose \
-		$(TEST_DIR)/test-fork-live-fd-ack 2> "$$tmpdir/trace" || { \
-		rc=$$?; tail -n 100 "$$tmpdir/trace" >&2; exit $$rc; }; \
-	grep -q "failing a nested clone for a test" "$$tmpdir/trace" || { \
-		echo "the nested fork was not reached with a clone"; \
-		exit 1; }; \
-	p=$$(sed -n 's/.*clone: pid \([0-9]*\) sends its live slab fd.*/\1/p' \
-		"$$tmpdir/trace" | head -n 1); \
-	[ -n "$$p" ] || { echo "no fork sent its live slab fd"; exit 1; }; \
-	grep -q "clone: pid $$p set its fork socket buffers to" "$$tmpdir/trace" || { \
-		echo "pid $$p did not enlarge its fork socket buffers"; exit 1; }; \
-	grep -q "fork-child: holding .* before mapping the live fd of pid $$p$$" \
-		"$$tmpdir/trace" || { \
-		echo "the child on pid $$p's live fd was not held"; exit 1; }; \
-	awk '/clone: pid [0-9]+ sends its live slab fd/ { \
-		for (i = 1; i < NF; i++) if ($$i == "pid") sent[$$(i + 1)] = 1 } \
-		/clone: pid [0-9]+ copied .* overlay bytes/ { \
-		for (i = 1; i < NF; i++) if ($$i == "pid" && sent[$$(i + 1)]) ok = 1 } \
-		END { exit !ok }' "$$tmpdir/trace" || { \
-		echo "no fork copied overlay bytes after sending its live slab fd"; \
-		exit 1; }
-## execve in a fork child punches the slab it inherited
-# test-exec-fresh-memory also passes when guest_reset zeroes with memset, so the
-# lane checks the trace: at least two host processes, one for each of its execs
-# (posix_spawn, then fork and execve), punched at least the test's 128 MiB
-# mapping (MAP_MIB) in their tracked regions, none punched less, as when it
-# punched only untracked memory (the page-table pool, the shim, the Rosetta
-# kbuf) or only a small region, and no punch fell back to memset. A fork child
-# inherits a slab only from a clone, so the lane skips when /tmp is not on APFS.
-test-exec-punch: $(ELFUSE_BIN) $(TEST_DIR)/test-exec-fresh-memory
-	@if ! bash tests/tmp-on-apfs.sh; then \
-		printf "$(YELLOW)SKIP$(RESET) %s (/tmp is not on APFS)\n" test-exec-punch; \
-		exit 0; fi; \
-	$(SYSROOT_SCRATCH); \
+## execve in a fork child replaces the slab it inherited
+# test-exec-fresh-memory also passes when guest_reset clears with memset, which
+# copies each inherited page first, so the lane checks the trace: two host
+# processes, one for each of the test's execs (posix_spawn, then fork and
+# execve), replaced their slab.
+test-exec-replace: $(ELFUSE_BIN) $(TEST_DIR)/test-exec-fresh-memory
+	@$(SYSROOT_SCRATCH); \
 	$(ELFUSE_BIN) --verbose $(TEST_DIR)/test-exec-fresh-memory \
 		2> "$$tmpdir/trace" || { \
 		rc=$$?; tail -n 100 "$$tmpdir/trace" >&2; exit $$rc; }; \
-	set -- $$(awk -v want=$$((128 << 20)) ' \
-		function hex(s, i, n) { n = 0; s = tolower(substr(s, 3)); \
-			for (i = 1; i <= length(s); i++) \
-				n = n * 16 + index("0123456789abcdef", substr(s, i, 1)) - 1; \
-			return n } \
-		/guest_reset: pid [0-9]+ punched/ { \
-		for (i = 1; i < NF; i++) { \
-			if ($$i == "pid") p = $$(i + 1); \
-			if ($$i == "in" && $$(i + 1) == "tracked") t = hex($$(i - 1)); } \
-		if (t >= want) full[p] = 1; else short[p] = 1 } \
-		END { n = 0; z = 0; for (p in full) n++; for (p in short) z++; \
-		print n, z }' "$$tmpdir/trace"); \
-	[ "$$1" -ge 2 ] || { \
-		echo "$$1 of 2 execs punched the 128 MiB mapping"; \
-		exit 1; }; \
-	[ "$$2" -eq 0 ] || { \
-		echo "$$2 processes punched less than the 128 MiB mapping"; exit 1; }; \
-	if grep "F_PUNCHHOLE.*zeroing in place" "$$tmpdir/trace"; then \
-		echo "a punch fell back to memset"; exit 1; fi
-## A failed slab punch falls back to memset
-# ELFUSE_SLAB_PUNCH_FAULT fails every punch, and test-exec-fresh-memory checks
-# that the memset fallback still clears the old image. With enotty or eopnotsupp
-# each process logs one failure and then stops punching; with einval it fails
-# every range and warns once. Warnings are counted over the whole trace: two
-# processes write it, and a warning's level and its text can land on different
-# lines. Each value needs at least two processes that reached the fallback, one
-# for each of the test's execs, which fails the lane without the knob. A fork
-# child inherits a slab only from a clone, so the lane skips when /tmp is not on
-# APFS.
-test-slab-punch-fault: $(ELFUSE_BIN) $(TEST_DIR)/test-exec-fresh-memory
-	@if ! bash tests/tmp-on-apfs.sh; then \
-		printf "$(YELLOW)SKIP$(RESET) %s (/tmp is not on APFS)\n" test-slab-punch-fault; \
-		exit 0; fi; \
-	$(SYSROOT_SCRATCH); \
-	for f in enotty eopnotsupp einval; do \
-		ELFUSE_SLAB_PUNCH_FAULT=$$f $(ELFUSE_BIN) --verbose \
-			$(TEST_DIR)/test-exec-fresh-memory 2> "$$tmpdir/$$f" || { \
-			rc=$$?; tail -n 100 "$$tmpdir/$$f" >&2; exit $$rc; }; \
-		set -- $$(awk '/WARN +src\/core\/guest\.c:/ { w++ } \
-			/guest_reset: pid [0-9]+ F_PUNCHHOLE .* failed/ { \
-			for (i = 1; i < NF; i++) if ($$i == "pid") n[$$(i + 1)]++ } \
-			END { np = 0; many = 0; \
-			for (p in n) { np++; if (n[p] > 1) many++ } \
-			print np, many, w + 0 }' "$$tmpdir/$$f"); \
-		[ "$$1" -ge 2 ] || { \
-			echo "$$f: $$1 of 2 execs reached the fallback"; exit 1; }; \
-		if [ "$$f" != einval ]; then \
-			[ "$$2" -eq 0 ] && [ "$$3" -eq 0 ] || { \
-				echo "$$f: $$2 processes tried again, $$3 warnings"; \
-				exit 1; }; \
-		else \
-			[ "$$2" -eq "$$1" ] && [ "$$3" -eq "$$1" ] || { \
-				echo "einval: $$2 of $$1 processes tried again, $$3 warnings"; \
-				exit 1; }; \
-		fi; \
-		if grep "guest_reset: pid [0-9]* punched" "$$tmpdir/$$f"; then \
-			echo "$$f: a punch succeeded under the fault"; exit 1; fi; \
-	done
+	n=$$(sed -n 's/.*guest_reset: pid \([0-9]*\) replaced the slab.*/\1/p' \
+		"$$tmpdir/trace" | sort -u | wc -l); \
+	[ "$$n" -ge 2 ] || { \
+		echo "$$n of 2 execs replaced the slab"; exit 1; }
+## A host-wide flush leaves the guest running
+test-host-sync-stall-lane: $(ELFUSE_BIN) $(TEST_DIR)/test-host-sync-stall
+	$(call RUN_OPTIONAL_SKIP77,bash tests/test-host-sync-stall.sh $(ELFUSE_BIN) $(TEST_DIR)/test-host-sync-stall,test-host-sync-stall-lane)
+
+## fork fails, and does not hang, after another build replaced the binary
+test-fork-replaced-binary-lane: $(ELFUSE_BIN) $(TEST_DIR)/test-fork-replaced-binary
+	bash tests/test-fork-replaced-binary.sh $(ELFUSE_BIN) $(TEST_DIR)/test-fork-replaced-binary
+
+## fork fails when its child cannot map a shared file again
+test-fork-overlay-refused-lane: $(ELFUSE_BIN) $(TEST_DIR)/test-fork-overlay-refused
+	bash tests/test-fork-overlay-refused.sh $(ELFUSE_BIN) $(TEST_DIR)/test-fork-overlay-refused
+
 ## An untimed wait on a shared futex word survives sleeps on it that fail
 # ELFUSE_FUTEX_SLEEP_FAULT fails the first 10 sleeps of each process. A waiter
 # that gives up the word after an error never returns, since the wake that comes

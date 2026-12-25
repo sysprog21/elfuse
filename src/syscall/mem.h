@@ -102,10 +102,9 @@ int mmap_fork_abort_anon_shared(guest_t *g,
  * so the child observes parent writes (and vice-versa). Caller must hold no
  * locks; the child has not yet created worker vCPUs so no quiesce is needed.
  *
- * Per-region failures are logged and skipped.
- *
- * Returns 0 on full success or the last error encountered (best-effort: a
- * partial failure leaves snapshot semantics intact for the failed regions).
+ * Returns 0, or -LINUX_ENOMEM when any such region is left without its overlay.
+ * Its slab pages do not hold the file's bytes, so the child must not run. A
+ * file opened read-only has its bytes in the slab and does not count.
  */
 int mmap_fork_restore_overlays(guest_t *g,
                                const bool *parent_active,
@@ -116,9 +115,9 @@ int mmap_fork_restore_overlays(guest_t *g,
  * space. Where guest_reset zeroes a tracked region by writing through its host
  * VA, an overlay still installed there is the backing file's own page cache, so
  * those zeroes reach the file: a guest that mmaps a file MAP_SHARED and execs
- * truncates its contents to zero on the host. Where it punches the slab file
- * instead, the overlay would keep showing the host file. Removing the overlay
- * first restores plain slab backing, which both need.
+ * truncates its contents to zero on the host. Removing the overlay first
+ * restores plain slab backing. Where guest_reset replaces the slab, the new one
+ * covers the overlays too.
  *
  * Caller holds mmap_lock.
  *

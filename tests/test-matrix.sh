@@ -216,6 +216,12 @@ region_copy_bounded()
         END { if (n && !big) print "fork-child regions " where " under " max " MiB" }'
 }
 
+# A fork whose child cannot receive the memory entry.
+run_elfuse_region_copy_child()
+{
+    ELFUSE_FORK_REGION_COPY=child timeout 30 "$ELFUSE" --verbose "$@" 2>&1
+}
+
 # Regions at or above MMAP_BASE (8 GiB). A mark raised past mmap_limit makes the
 # region from MMAP_BASE nearly the whole guest, which only a timeout would
 # otherwise catch.
@@ -868,17 +874,8 @@ run_unit_tests()
     test_check "$runner" "test-exec-fresh-memory" "PASS" \
         "$bindir/test-exec-fresh-memory"
 
-    # When /tmp cannot clone, an execve in a fork child resets its memory by
-    # memset or a region copy, whose time grows with what the parent wrote, so a
-    # latency limit set for the clone path says nothing there.
-    if [ "$runner" = "run_elfuse" ] &&
-        ! bash "$REPO_ROOT/tests/tmp-on-apfs.sh"; then
-        test_report skip "test-exec-wait-latency" " (/tmp is not on APFS)"
-        skip=$((skip + 1))
-    else
-        test_latency "$runner" "test-exec-wait-latency" \
-            "$bindir/test-exec-wait-latency"
-    fi
+    test_latency "$runner" "test-exec-wait-latency" \
+        "$bindir/test-exec-wait-latency"
     test_rc "$runner" "test-process-lifecycle" 0 \
         "$bindir/test-process-lifecycle"
     test_check "$runner" "test-cloexec" "PASS" "$bindir/test-cloexec"
@@ -1113,6 +1110,10 @@ run_unit_tests()
 
     printf "\nCoW fork isolation\n"
     test_check "$runner" "test-cow-fork" "PASS" "$bindir/test-cow-fork"
+    test_check "$runner" "test-fork-nested-exec" "PASS" \
+        "$bindir/test-fork-nested-exec"
+    test_check "$runner" "test-fork-nested-write" "PASS" \
+        "$bindir/test-fork-nested-write"
     test_rc "$runner" "test-fork-synthetic-fd" 0 "$bindir/test-fork-synthetic-fd"
 
     printf "\nO_PATH semantics\n"
@@ -1157,6 +1158,13 @@ run_unit_tests()
             "test-fork-rx-span (region-copy fork)" \
             "fork-child regions below MMAP_RX_BASE under 64 MiB" \
             "$bindir/test-fork-rx-span"
+
+        # A child that cannot receive the memory entry says so, and the fork
+        # copies the memory. The child logs that only on this path.
+        test_check run_elfuse_region_copy_child \
+            "test-cow-fork (child without a port)" \
+            "fork-child: receiving [0-9]+ memory regions" \
+            "$bindir/test-cow-fork"
     fi
 
     printf "\nmremap\n"
@@ -1470,6 +1478,10 @@ run_rosetta_x86_64_suites()
         run_summary_suite "rosetta-fixed-high" \
             bash "${REPO_ROOT}/tests/test-rosetta-fixed-high.sh" "$ELFUSE" || rc=1
 
+        printf "\nRosetta fork isolation\n"
+        run_summary_suite "rosetta-cow-fork" \
+            bash "${REPO_ROOT}/tests/test-rosetta-cow-fork.sh" "$ELFUSE" || rc=1
+
         printf "\nRosetta unaligned BSS\n"
         run_summary_suite "rosetta-bss" \
             python3 "${REPO_ROOT}/tests/test-rosetta-bss.py" "$ELFUSE" || rc=1
@@ -1477,7 +1489,7 @@ run_rosetta_x86_64_suites()
         local suite
         for suite in rosetta-statics rosetta-alpine rosetta-audit rosetta-jit \
             rosetta-execfd rosetta-glibc rosetta-madvise rosetta-msync \
-            rosetta-mremap rosetta-fixed-high rosetta-bss; do
+            rosetta-mremap rosetta-fixed-high rosetta-cow-fork rosetta-bss; do
             skip_suite "$suite" "Rosetta translator not installed"
         done
     fi

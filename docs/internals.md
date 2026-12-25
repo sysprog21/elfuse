@@ -226,7 +226,7 @@ infra + 0xE00000 - 0xFFFFFF:  shim data + EL1 stack (2 MiB L2 block, RW;
 interp_base      - varies:    Dynamic linker (g->interp_base, --sysroot only)
 ```
 
-The reserve is demand-paged (`MAP_ANON`), so its unused page-table-pool pages
+The reserve is demand-paged, so its unused page-table-pool pages
 cost no host RAM despite the generous virtual reservation. The pool holds
 ~3558 L3 pages (~7 GiB of split address space), enough for the many V8
 isolates a Node `worker_threads` pool or cluster spins up.
@@ -793,63 +793,83 @@ reaper is currently provided.
 
 ### CoW Fork Path
 
-When `g->shm_fd >= 0` the guest memory is file-backed (`mkstemp` +
-`unlink`, `MAP_SHARED`). Fork takes an APFS `fclonefileat` snapshot of
-the backing file and sends the snapshot fd over `SCM_RIGHTS`:
+The guest slab is one anonymous kernel object (`slab_map()` in
+`src/core/slab-map.c`), not a file. When the kernel refuses that object, the
+slab is anonymous `mmap` memory. At fork the parent makes one copy-on-write
+Mach memory entry (`mach_make_memory_entry_64` with `MAP_MEM_VM_COPY`) for the
+whole slab, and the child maps it as its own
+(`src/runtime/fork-snapshot.c`):
 
-- The snapshot decouples the parent and child: subsequent parent writes
-  cannot be observed by the child even before the child maps it. APFS
-  copy-on-write keeps the snapshot cheap.
-- Parent stays on `MAP_SHARED` and does NOT remap -- HVF caches the host
-  VA->PA mapping from `hv_vm_map`, and a `MAP_FIXED` remap does not
-  update Stage-2, so a remapping parent would observe stale pages.
-- Child maps the snapshot fd `MAP_SHARED` with zero data copy, and keeps the
-  fd so that it can clone the file again for its own forks.
-- The child's first `execve` punches holes in that file instead of zeroing
-  it (`guest_reset()`), which avoids reading each inherited page in first.
-  Later resets, and those of a process that was not forked, use `memset`,
-  except for the Rosetta kbuf: it is mostly untouched, so every reset punches
-  it when the slab has a backing file and the process has not stopped punching.
-  A region-copy fork child punches it too, although its copy wrote all of it:
-  on the host, `memset` clears that in about 1 ms and a hole takes 32 to 39 ms.
-- A process stops punching for good when a punch fails with `ENOTTY`,
-  `ENOTSUP` or `EOPNOTSUPP`, as on a file system that cannot punch, or when it
-  has handed a fork child its live fd. That child maps the file `MAP_PRIVATE`,
-  and macOS keeps the mapping's bytes across a write to the file, so `memset`
-  is safe. A hole is not: it zeroes the pages the mapping has not copied (both
-  measured on APFS).
-- When `fclonefileat` fails, a native guest's child maps the parent's live
-  fd `MAP_PRIVATE` instead, and closes it. The child is isolated only from that
-  `mmap` on, so it sends one byte once the file is mapped, and the parent waits
-  for that byte before it sends the rest of the state or resumes the guest.
-- The IPC header sets `has_shm = 1` and `num_regions = 0`, skipping memory
-  serialization entirely.
-- Child calls `guest_map_shm()` and `guest_create_shm_vm()` instead of
-  `guest_init()`, and must restore `g->ttbr0` from the IPC header:
-  `guest_map_shm` zeroes the struct, and without `ttbr0` page-table walks
-  fail for all high VAs.
+- Neither side copies a page until one of them writes it, and neither sees the
+  other's later writes. The parent's own mapping does not move, so the stage-2
+  mapping that `hv_vm_map` cached stays valid.
+- The entry is a Mach port right, which the fork socket cannot carry. The child
+  inherits a send right to a port of the parent (`mach_ports_register` around
+  `posix_spawn`), sends it a right to a port of its own, and receives the entry
+  there. Each wait also polls the fork socket for a hangup, which says that the
+  peer died. Reading for the end of file would not do: the registers are still
+  unread there while the child waits.
+- The IPC header sets `has_snapshot = 1` when the parent has an entry. The child
+  answers with one byte that says whether it has that port. Without one, the
+  parent uses the copy path below; with one, the region payload is empty.
+- The parent waits for that byte after the header and the registers, not before.
+  When another build has replaced the binary since the parent started, the child
+  reads the header of its own build, which can be longer, before it compares the
+  magic. A parent that waited earlier would never send the rest.
+- The child calls `guest_init_fork()`, `fork_snapshot_map()` and
+  `guest_create_fork_vm()` instead of `guest_init()`, and must restore
+  `g->ttbr0` from the IPC header: `guest_init_fork` zeroes the struct, and
+  without `ttbr0` page-table walks fail for all high VAs.
+- The first `execve` of a fork child swaps the slab for a fresh object
+  (`guest_reset()`), because clearing an inherited page would copy it first.
+  An image that used the Rosetta kbuf is swapped too, since the 256 MiB are
+  mostly untouched. Any other `execve` clears the used ranges with `memset`.
 - `MAP_SHARED|MAP_ANONYMOUS` regions are promoted to a memfd-style
   overlay before fork (`mmap_fork_prepare_anon_shared_locked`) and
   reattached in the child via SCM_RIGHTS (`mmap_fork_restore_overlays`) so
   cross-fork shared-memory coherence is preserved.
+- The entry holds none of the bytes of a live file overlay, so a child that
+  cannot map such a file again ends before it runs, and the `fork` normally
+  fails with `ENOMEM`.
 
-This path is roughly 50x faster than the legacy IPC copy path on large
-guest memories.
+The kernel keeps each fork's copy between the parent's slab and the slabs of
+older children, also after that fork's child has exited. It merges such a copy
+only when an older child writes to a shared page, so a child that sleeps would
+keep, for each later fork, what the parent wrote since the one before. A fork
+child therefore sends its task port to its parent and its grandparent once it has
+mapped the slab. At each fork, `settle_descendants()` maps one page of each of
+those slabs copy-on-write, writes to its own copy and drops it, which makes the
+kernel merge. A descendant further down is not covered once the processes in
+between have exited. The reported page is a second mapping of a slab page.
+`execve` puts an unwritable page in its place (`fork_snapshot_retire()`), and
+the processes that got the report then drop the descendant.
 
-Rosetta guests use the snapshot too, but never the live fd: their forks
-failed on it, for a cause that is not known. When `fclonefileat` fails,
-Rosetta forks use the legacy IPC copy path.
+The slab is mapped twice in each process: at `host_base`, where file mappings are
+placed over it, and at `slab`, where nothing is. When a file mapping goes away,
+`hvf_restore_slab_backing()` maps the same pages from `slab` again. A host page
+is 16 KiB, so the pages next to a 4 KiB mapping keep their bytes that way.
 
-macOS rejects `MAP_PRIVATE` on `shm_open` fds (`EINVAL`), so the backing
-file is created via `mkstemp` + `unlink`.
+Two choices look arbitrary and are not:
+
+- The slab is not a file. Once 512 MiB of a mapped file and a page near its end
+  are in memory, macOS looks up every page offset of the whole file when it
+  flushes it, and holds up page faults on it meanwhile. launchd calls `sync`
+  every 30 s, and with a 1 TiB file each call stopped a running guest for 1 to
+  5 s. A fork that cloned such a file took about 1.2 s.
+- The object comes from `mach_memory_object_memory_entry_64`. `mmap` splits 1
+  TiB into 8192 map entries, which adds about 7 ms to a fork and 15 ms to a fork
+  with an `execve` (M5 Pro, macOS 27.3). An object from `MAP_MEM_NAMED_CREATE`
+  is copied in full at fork.
 
 ### Legacy IPC Copy Path
 
-When `g->shm_fd < 0`, the parent serializes used memory regions in 1 MiB
-chunks over the socket pair, the child calls `guest_init()` and receives the
-data into fresh guest memory. CLOEXEC semantics follow POSIX: all FDs
-(including those marked CLOEXEC) are inherited across `fork`. CLOEXEC takes
-effect at `execve` (see `src/syscall/exec.c` step 4).
+When the host refuses a memory entry, the child cannot receive one, or
+`ELFUSE_FORK_REGION_COPY` rules it out, the parent sends the ranges that
+`guest_get_used_regions()` lists in 1 MiB chunks over the socket pair, the
+child calls `guest_init()` and receives the data into fresh guest memory.
+CLOEXEC semantics follow POSIX: all FDs (including those marked CLOEXEC) are
+inherited across `fork`. CLOEXEC takes effect at `execve` (see
+`src/syscall/exec.c` step 4).
 
 ### `clone(CLONE_VM)`
 
@@ -2367,9 +2387,8 @@ Runtime integration:
   under `$HOME/.cache/elfuse-rosettad/`. First launch warms the cache;
   subsequent launches reuse translations.
 
-Fork interaction: Rosetta forks use the APFS snapshot like native ones.
-When `fclonefileat` fails they use the legacy IPC copy path, never the
-parent's live fd (see "CoW Fork Path").
+Fork interaction: Rosetta forks use the same snapshot as native ones (see
+"CoW Fork Path").
 
 Dynamic linking under Rosetta is supported. For x86_64 guests with a
 `PT_INTERP` header, elfuse does not load the ELF segments or the
@@ -2417,7 +2436,7 @@ why, against the specifics of this codebase rather than in the abstract.
 
 ### Where The Safety Boundary Falls
 
-The central data structure is a slab of guest memory obtained from `mmap`,
+The central data structure is a slab of guest memory from `slab_map()`,
 which the guest rewrites at will from another vCPU thread. Host access goes
 through bounds-checked accessors over that slab: `guest_ptr`, `guest_ptr_w`,
 `guest_ptr_avail`, `guest_ptr_bound`, `guest_read`, and `guest_write` (see

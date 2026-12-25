@@ -31,9 +31,10 @@
 #define PREVIOUS_ELFX_MAGIC 0x454C4658U
 #define PREVIOUS_ELFW_MAGIC 0x454C4657U
 #define PREVIOUS_ELGA_MAGIC 0x454C4741U
+#define PREVIOUS_ELGB_MAGIC 0x454C4742U
 
-_Static_assert(FORK_IPC_PROTOCOL_MAGIC == 0x454C4742U,
-               "fork IPC protocol magic must remain ELGB until the next "
+_Static_assert(FORK_IPC_PROTOCOL_MAGIC == 0x454C4743U,
+               "fork IPC protocol magic must remain ELGC until the next "
                "incompatible wire-format change");
 _Static_assert(IPC_MAGIC_HEADER == FORK_IPC_PROTOCOL_MAGIC,
                "header magic must be the protocol identity");
@@ -68,6 +69,9 @@ _Static_assert(FORK_IPC_PROTOCOL_MAGIC != PREVIOUS_ELFW_MAGIC,
                "the image descriptor requires rejecting ELFW peers");
 _Static_assert(FORK_IPC_PROTOCOL_MAGIC != PREVIOUS_ELGA_MAGIC,
                "the span above mmap_limit requires rejecting ELGA peers");
+_Static_assert(FORK_IPC_PROTOCOL_MAGIC != PREVIOUS_ELGB_MAGIC,
+               "memory entries in place of the slab file require rejecting "
+               "ELGB peers");
 _Static_assert(IPC_MAGIC_SENTINEL != FORK_IPC_PROTOCOL_MAGIC,
                "process-state sentinel must not alias the header protocol");
 
@@ -77,12 +81,14 @@ _Static_assert(offsetof(ipc_header_t, ipa_bits) == sizeof(uint32_t),
                "ipa_bits must immediately follow magic; there is no version "
                "slot in the fork IPC header");
 
-/* Enforce the bool typing of has_shm / is_rosetta / layout_high via _Generic so
- * a silent widening to uint8_t / uint32_t (which would still match
+/* Enforce the bool typing of has_snapshot / is_rosetta / layout_high via
+ * _Generic so a silent widening to uint8_t / uint32_t (which would still match
  * sizeof(bool)) fails the build instead of accidentally re-shaping the wire.
  */
-_Static_assert(_Generic(((ipc_header_t *) 0)->has_shm, bool: 1, default: 0),
-               "has_shm must remain a bool field");
+_Static_assert(_Generic(((ipc_header_t *) 0)->has_snapshot,
+                   bool: 1,
+                   default: 0),
+               "has_snapshot must remain a bool field");
 _Static_assert(_Generic(((ipc_header_t *) 0)->is_rosetta, bool: 1, default: 0),
                "is_rosetta must remain a bool field");
 _Static_assert(_Generic(((ipc_header_t *) 0)->layout_high, bool: 1, default: 0),

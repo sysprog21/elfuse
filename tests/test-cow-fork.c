@@ -12,6 +12,7 @@
  * Syscalls exercised: clone/fork, waitpid, pipe, read, write, mmap, brk
  */
 
+#include <signal.h>
 #include <stdbool.h>
 #include <string.h>
 #include <stdlib.h>
@@ -21,6 +22,10 @@
 #include <sys/syscall.h>
 
 #include "test-harness.h"
+
+#ifndef CLONE_PIDFD
+#define CLONE_PIDFD 0x00001000
+#endif
 
 int passes = 0, fails = 0;
 
@@ -299,6 +304,90 @@ static void test_brk_isolation(void)
                 "brk not isolated");
 }
 
+/* Test 6: the child does not see what the parent writes after the fork */
+
+/* The child only reads the page, after the parent has written it again: a write
+ * of its own would give it a private copy and hide a leak.
+ */
+static bool parent_write_hidden(volatile int *page)
+{
+    int go[2];
+    if (pipe(go) != 0)
+        return false;
+
+    *page = 1;
+    pid_t pid = fork();
+    if (pid == 0) {
+        char c;
+        close(go[1]);
+        bool woken = read(go[0], &c, 1) == 1;
+        _exit(woken && *page == 1 ? 0 : 1);
+    }
+    close(go[0]);
+    *page = 2;
+    bool sent = pid > 0 && write(go[1], "", 1) == 1;
+    close(go[1]);
+
+    int status;
+    return sent && waitpid(pid, &status, 0) == pid && status == 0 && *page == 2;
+}
+
+static void test_parent_write(void)
+{
+    TEST("fork: later parent write");
+    volatile int *page = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+                              MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (page == MAP_FAILED) {
+        FAIL("mmap");
+        return;
+    }
+    EXPECT_TRUE(parent_write_hidden(page), "the child sees it");
+
+    TEST("fork: the same in a fork child");
+    pid_t pid = fork();
+    if (pid == 0)
+        _exit(parent_write_hidden(page) ? 0 : 1);
+    int status;
+    EXPECT_TRUE(pid > 0 && waitpid(pid, &status, 0) == pid && status == 0,
+                "the grandchild sees it");
+    munmap((void *) page, 4096);
+}
+
+/* Test 7: a fork that fails late leaves shared memory as it was */
+
+static void test_failed_fork(void)
+{
+    TEST("fork: shared memory after EFAULT");
+
+    /* The second half stays unwritten, and has to read as zero after the undo.
+     */
+    size_t len = 1 << 20;
+    unsigned char *shared = mmap(NULL, 2 * len, PROT_READ | PROT_WRITE,
+                                 MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if (shared == MAP_FAILED) {
+        FAIL("mmap");
+        return;
+    }
+    memset(shared, 0x5A, len);
+
+    /* The pidfd is stored after the child has been set up, so a bad pointer
+     * fails the fork at that point.
+     */
+    long pid = syscall(SYS_clone, CLONE_PIDFD | SIGCHLD, 0, (int *) 8, 0, 0);
+    if (pid == 0)
+        _exit(0);
+    if (pid != -1 || errno != EFAULT) {
+        FAIL("clone with a bad pidfd pointer");
+        return;
+    }
+
+    size_t kept = 0;
+    while (kept < 2 * len && shared[kept] == (kept < len ? 0x5A : 0))
+        kept++;
+    EXPECT_TRUE(kept == 2 * len, "shared memory changed");
+    munmap(shared, 2 * len);
+}
+
 /* Main */
 
 int main(void)
@@ -310,6 +399,8 @@ int main(void)
     test_mmap_isolation();
     test_large_cow();
     test_brk_isolation();
+    test_parent_write();
+    test_failed_fork();
 
     SUMMARY("test-cow-fork");
     return fails > 0 ? 1 : 0;

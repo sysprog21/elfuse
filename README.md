@@ -68,7 +68,7 @@ boot-time overhead those tools impose.
 `elfuse` is C11 plus a small amount of aarch64 assembly. In short:
 
 - Most of the hazard sits inside the safety boundary, not outside it. Guest
-  memory is an `mmap`-ed slab the guest rewrites from another vCPU thread, so
+  memory is one mapped slab the guest rewrites from another vCPU thread, so
   host access already runs through bounds-checked accessors (`guest_ptr`,
   `guest_read`, `guest_write`). Rust would enforce that discipline rather
   than leave it to convention, which is a real gain, but the checks inside

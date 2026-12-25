@@ -188,10 +188,9 @@ Notes:
 
 - `--gdb` is rejected for x86_64 guests: the stub serves the aarch64
   view Rosetta produces, not the original x86_64 architectural state.
-- When the guest memory file cannot be cloned, for example because
-  `/tmp` is not on APFS, `fork` in an x86_64 guest copies the used
-  memory region by region and is slower. An aarch64 guest does not need
-  that copy.
+- When macOS refuses the copy-on-write memory entry that `fork` uses, or
+  the child cannot receive it, `fork` copies the used memory range by
+  range and is slower. This holds for x86_64 and aarch64 guests.
 - Two Rosetta-internal divergences are documented and not papered
   over: `SA_RESETHAND` is shadowed by Rosetta's own signal-handler
   state, and `clone(..., CLONE_SETTLS, tls=0, ...)` can hang.

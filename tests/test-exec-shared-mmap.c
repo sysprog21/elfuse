@@ -10,9 +10,8 @@
  * of two ways. A process that filled its own memory writes through the region's
  * host VA, and for an overlaid region that is the backing file's own page
  * cache: without mmap_exec_drop_overlays running first, those zeroes reach the
- * file. A fork child punches the slab file, and an overlay left in place would
- * still show the host file there. The checks run once in each, the fork child
- * first.
+ * file. A fork child replaces its slab, overlays included. The checks run once
+ * in each, the fork child first.
  *
  * Checked in the image after the exec: the file still holds what the pre-exec
  * image wrote, writes into a fresh anonymous mapping at the address the shared

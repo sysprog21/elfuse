@@ -2696,7 +2696,7 @@ static int proc_copy_image(int held, const struct stat *st)
 {
     image_copy_fault_t fault = image_copy_fault();
     if (fault == IMAGE_COPY_FAULT_NONE || fault == IMAGE_COPY_FAULT_NOVOL) {
-        int clone = anon_file_clone(held, "exe", O_RDONLY);
+        int clone = anon_file_clone(held, "exe");
         if (clone >= 0)
             return clone;
     }

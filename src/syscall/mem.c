@@ -25,6 +25,7 @@
 #include "utils.h"
 
 #include "core/host-sigbus.h"
+#include "core/slab-map.h"
 #include "core/vdso.h"
 
 #include "proved/align.h"
@@ -93,7 +94,7 @@ static size_t host_page_size_cached(void)
  * set to the end of the allocation. munmap/mremap rewinds the hint when a lower
  * address is freed. Stored in guest_t so multiple guest instances in one
  * process (test harnesses, future multi-VM use) cannot cross-pollute each
- * other's allocator state. Reset to 0 by guest_init, guest_map_shm (via
+ * other's allocator state. Reset to 0 by guest_init, guest_init_fork (via
  * memset), and guest_reset.
  */
 
@@ -2414,11 +2415,11 @@ static int rollback_fresh_mmap_allocation(guest_t *g,
  * Initially the slab is one segment (set up by guest_init). MAP_SHARED
  * file-backed mmap may need to overlay a sub-range of the slab with a real host
  * mmap MAP_FIXED|MAP_SHARED of the file fd. HVF caches the host VA->PA mapping
- * at hv_vm_map time and a plain MAP_FIXED overlay does not refresh it (see
- * comment in src/runtime/forkipc.c for the empirical evidence). To force HVF to
- * re-walk the host page tables after the overlay, the affected segment is
- * hv_vm_unmap'd, the file is mmap'd MAP_FIXED|MAP_SHARED into its host VA, and
- * the segment is hv_vm_map'd again.
+ * at hv_vm_map time and a plain MAP_FIXED overlay does not refresh it: the
+ * guest then goes on with the old pages while the host sees the new ones. To
+ * force HVF to re-walk the host page tables after the overlay, the affected
+ * segment is hv_vm_unmap'd, the file is mmap'd MAP_FIXED|MAP_SHARED into its
+ * host VA, and the segment is hv_vm_map'd again.
  *
  * HVF rejects sub-range hv_vm_unmap of a larger map (HV_BAD_ARGUMENT).
  * Therefore, before applying the first overlay inside a large segment, the
@@ -2452,31 +2453,18 @@ static int hvf_segment_find(const guest_t *g, uint64_t ipa)
     return -1;
 }
 
-/* Restore the slab backing for [ipa, ipa+len) in the host VA. Used to undo a
- * previous file overlay. Maps shm_fd MAP_SHARED if the slab is shm-backed (so
- * subsequent fork CoW snapshots see consistent content), otherwise
- * MAP_ANON|MAP_PRIVATE. The IPA is unmapped from the guest's perspective by the
- * caller (page tables invalidated, region removed), so the content of the
- * restored backing is not directly observable to the guest until a subsequent
- * mmap targets the same IPA.
+/* Show the slab's own pages at [ipa, ipa+len) in the host VA again, where a
+ * file overlay hid them. They hold what they held before the overlay.
  *
  * The caller must ensure no HVF segment currently covers [ipa, ipa+len).
  * Returns 0 on success, -errno on failure.
  */
 static int hvf_restore_slab_backing(guest_t *g, uint64_t ipa, uint64_t len)
 {
-    void *target = (uint8_t *) g->host_base + ipa;
-    void *p;
-    if (g->shm_fd >= 0) {
-        p = mmap(target, len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED,
-                 g->shm_fd, (off_t) ipa);
-    } else {
-        p = mmap(target, len, PROT_READ | PROT_WRITE,
-                 MAP_ANON | MAP_PRIVATE | MAP_FIXED, -1, 0);
-    }
-    if (p == MAP_FAILED)
-        return linux_errno();
-    return 0;
+    return slab_alias((uint8_t *) g->host_base + ipa, (uint8_t *) g->slab + ipa,
+                      len)
+               ? 0
+               : -LINUX_ENOMEM;
 }
 
 /* Split the segment that exactly contains [aligned_start, aligned_end) so that
@@ -2695,14 +2683,27 @@ static int hvf_apply_file_overlay_quiesced(guest_t *g,
                       HVF_SEGMENT_FLAGS) == HV_SUCCESS)
             continue;
 
-        /* Restore slab backing so the host VA stops referencing the caller's
+        /* HVF caches the host pages of a mapped segment, so the ones that did
+         * map have to go before the memory under them changes.
+         */
+        bool unmapped = true;
+        for (int j = 0; j < i; j++)
+            unmapped &=
+                hv_vm_unmap(segments[j].ipa, segments[j].len) == HV_SUCCESS;
+
+        /* Restore the slab pages so the host VA stops referencing the caller's
          * file fd (which they expect to take back), then re-issue hv_vm_map so
          * the IPA range is not left without stage-2 entries. Without the second
          * hv_vm_map, sibling vCPUs would page-fault on this IPA after
          * thread_resume_siblings with no chance of recovery short of process
          * exit.
          */
-        hvf_restore_slab_backing(g, ipa, len);
+        if (!unmapped || hvf_restore_slab_backing(g, ipa, len) < 0) {
+            /* The guest would go on writing into the caller's file. */
+            log_fatal("hvf: cannot undo a file mapping at 0x%llx",
+                      (unsigned long long) ipa);
+            abort();
+        }
         hvf_remap_segments_best_effort(g, segments, nsegments);
         return -LINUX_EIO;
     }
@@ -6421,13 +6422,16 @@ int mmap_fork_restore_overlays(guest_t *g,
                                const uint64_t *parent_ovl_end)
 {
     mmap_lock_acquire();
-    int rc = 0;
 
     for (int i = 0; i < g->nregions; i++) {
         if (!parent_active[i])
             continue;
         guest_region_t *r = &g->regions[i];
-        if (r->backing_fd < 0)
+
+        /* An mmap of a file opened read-only copies the bytes into the slab,
+         * though it marks the region overlay_active too.
+         */
+        if (r->backing_fd < 0 || !overlay_fd_writable(r->backing_fd))
             continue;
         if (r->overlay_active)
             continue; /* already re-installed via a sibling region */
@@ -6469,26 +6473,9 @@ int mmap_fork_restore_overlays(guest_t *g,
         int err = hvf_apply_file_overlay(g, ovl_s, ovl_e - ovl_s, r->backing_fd,
                                          (off_t) file_off);
         if (err < 0) {
-            /* -LINUX_EACCES is the writable-fd gate in hvf_apply_file_overlay
-             * rejecting a read-only backing fd (foot's fontconfig caches,
-             * shared library file-backed regions, etc.). The fallback to
-             * snapshot semantics is correct for those: the child reads the
-             * pre-fork bytes and never writes back, which is what the parent
-             * already did. Log at debug level so the success path stays quiet.
-             * Any other failure is unexpected and stays at warn.
-             */
-            if (err == -LINUX_EACCES)
-                log_debug(
-                    "fork-child: read-only backing fd, skipping overlay "
-                    "[0x%llx, 0x%llx) (snapshot semantics)",
-                    (unsigned long long) ovl_s, (unsigned long long) ovl_e);
-            else
-                log_warn(
-                    "fork-child: overlay re-install [0x%llx, 0x%llx) failed: "
-                    "%d",
-                    (unsigned long long) ovl_s, (unsigned long long) ovl_e,
-                    err);
-            rc = err;
+            log_warn(
+                "fork-child: overlay re-install [0x%llx, 0x%llx) failed: %d",
+                (unsigned long long) ovl_s, (unsigned long long) ovl_e, err);
             continue;
         }
 
@@ -6507,6 +6494,17 @@ int mmap_fork_restore_overlays(guest_t *g,
             mark_overlay_metadata_range(g, g->regions[j].start,
                                         g->regions[j].end, ovl_s, ovl_e);
         }
+    }
+
+    /* Whatever the reason, any other region without its overlay reads the slab
+     * pages from before the parent mapped the file.
+     */
+    int rc = 0;
+    for (int i = 0; i < g->nregions; i++) {
+        const guest_region_t *r = &g->regions[i];
+        if (parent_active[i] && !r->overlay_active &&
+            overlay_fd_writable(r->backing_fd))
+            rc = -LINUX_ENOMEM;
     }
 
     mmap_lock_release();

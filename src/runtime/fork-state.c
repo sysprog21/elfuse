@@ -196,9 +196,9 @@ int fork_ipc_recv_fds(int sock, int *fds, int max_count, int *out_count)
 
 int fork_ipc_send_memory_regions_locked(int ipc_sock,
                                         const guest_t *g,
-                                        bool use_shm)
+                                        bool use_snapshot)
 {
-    if (use_shm) {
+    if (use_snapshot) {
         uint32_t zero_regions = 0;
         return fork_ipc_write_all(ipc_sock, &zero_regions,
                                   sizeof(zero_regions));
@@ -1249,18 +1249,22 @@ int fork_ipc_recv_process_state(int ipc_fd,
         return -1;
     }
 
-    /* Re-install MAP_SHARED overlays for every region the parent had as
-     * overlay_active and that now carries a backing fd. Failures here fall back
-     * to snapshot semantics for the affected region; the child still boots and
-     * can run.
+    /* Map the file again for every region that the parent had as
+     * overlay_active. The slab does not hold the file's bytes, and a child on
+     * its own copy would no longer share its writes, so a failure ends it.
      */
+    int restored = 0;
     if (g->nregions > 0)
-        (void) mmap_fork_restore_overlays(g, parent_active, parent_ovl_start,
-                                          parent_ovl_end);
+        restored = mmap_fork_restore_overlays(g, parent_active,
+                                              parent_ovl_start, parent_ovl_end);
     free(parent_had_fd);
     free(parent_active);
     free(parent_ovl_start);
     free(parent_ovl_end);
+    if (restored < 0) {
+        log_error("fork-child: a shared file mapping is missing");
+        return -1;
+    }
 
     if (fork_ipc_read_all(ipc_fd, sig, sizeof(*sig)) < 0) {
         log_error("fork-child: failed to read signal state");

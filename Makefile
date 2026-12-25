@@ -28,11 +28,13 @@ SRCS := \
     core/guest-env.c \
     core/launch.c \
     core/rosetta.c \
+    core/slab-map.c \
     core/sysroot.c \
     runtime/thread.c \
     runtime/futex.c \
     runtime/forkipc.c \
     runtime/fork-state.c \
+    runtime/fork-snapshot.c \
     runtime/procemu.c \
     runtime/procemu-pty.c \
     runtime/usb-sysfs.c \
@@ -203,11 +205,19 @@ $(BUILD_DIR)/test-fork-ipc-protocol-host: \
 	@echo "  LD      $@"
 	$(Q)$(CC) $(CFLAGS) -o $@ $^
 
+## Build the fork snapshot host test (native macOS binary)
+# Includes the in-tree fork-snapshot.c, whose list of descendants is private.
+$(BUILD_DIR)/test-fork-snapshot-host: \
+		$(BUILD_DIR)/test-fork-snapshot-host.o \
+		$(BUILD_DIR)/core/slab-map.o | $(BUILD_DIR)
+	@echo "  LD      $@"
+	$(Q)$(CC) $(CFLAGS) -o $@ $^
+
 ## Build the used-region enumeration host test (native macOS binary)
-# Links the in-tree guest.o. No VM is created, so no HVF entitlement is needed;
+# Links the in-tree guest.o and slab-map.o. No VM is created, so no HVF entitlement is needed;
 # the framework only resolves guest.o's hv_* references.
 $(BUILD_DIR)/test-used-regions-host: $(BUILD_DIR)/test-used-regions-host.o \
-		$(BUILD_DIR)/core/guest.o | $(BUILD_DIR)
+		$(BUILD_DIR)/core/guest.o $(BUILD_DIR)/core/slab-map.o | $(BUILD_DIR)
 	@echo "  LD      $@"
 	$(Q)$(CC) $(CFLAGS) -o $@ $^ $(HVF_LDFLAGS)
 

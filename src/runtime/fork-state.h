@@ -20,7 +20,7 @@
 /* Fork IPC protocol identity. Bump this whenever the header layout or ordered
  * fork payload changes incompatibly.
  */
-#define FORK_IPC_PROTOCOL_MAGIC 0x454C4742U /* "ELGB" */
+#define FORK_IPC_PROTOCOL_MAGIC 0x454C4743U /* "ELGC" */
 
 #define IPC_MAGIC_HEADER FORK_IPC_PROTOCOL_MAGIC
 #define IPC_MAGIC_SENTINEL 0x454C4F4BU /* "ELOK" */
@@ -28,7 +28,7 @@
 typedef struct {
     uint32_t magic;
     uint32_t ipa_bits;
-    bool has_shm;
+    bool has_snapshot; /* the parent has a memory entry to send */
     int64_t child_pid, parent_pid;
     uint64_t guest_size;
     uint64_t elf_load_min;
@@ -70,14 +70,6 @@ typedef struct {
      */
     uint64_t clone_flags;
     uint64_t ctid_gva;
-
-    /* Nonzero when the shm fd sent below is an independent fclonefileat clone
-     * (not the parent's live fd). Only then may the child map it MAP_SHARED and
-     * retain it for its own nested CoW fork; the live-fd fallback must stay
-     * MAP_PRIVATE so the child does not share writes with the parent.
-     */
-    uint32_t shm_is_clone;
-    uint32_t _pad2;
 
     /* Guest rlimit table (sys.h), indexed by Linux resource number. The child
      * restores it after installing inherited FDs so descriptors above a lowered
@@ -144,7 +136,7 @@ int fork_ipc_recv_fds(int sock, int *fds, int max_count, int *out_count);
  */
 int fork_ipc_send_memory_regions_locked(int ipc_sock,
                                         const guest_t *g,
-                                        bool use_shm);
+                                        bool use_snapshot);
 int fork_ipc_recv_memory_regions(int ipc_fd, guest_t *g);
 
 int fork_ipc_send_fd_table(int ipc_sock);

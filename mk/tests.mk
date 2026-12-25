@@ -53,6 +53,7 @@ ELFUSE_HOST_NOFILE_MIN ?= $(shell bash "$(CURDIR)/tests/test-config.sh" --host-n
         test-usbdev-urb-loopback test-usbdev-sync-clamp \
         test-usbdev-ioctl-loopback \
         test-usbdev-ioctl-departed \
+        test-render-node \
         test-dir-fd-budget-union \
         test-dir-backing-drain-error test-dir-union-fd-reuse \
         test-fstatfs-fd-identity test-fork-live-fd-exec test-fork-live-fd-ack \
@@ -319,6 +320,7 @@ $(call run-lane,test-usbdev-urb-loopback,the async URB engine over an IOKit loop
 $(call run-lane,test-usbdev-sync-clamp,synchronous usbdevfs IN counts bounded by the request)
 $(call run-lane,test-usbdev-ioctl-loopback,the usbdevfs fd contract with a service behind one node)
 $(call run-lane,test-usbdev-ioctl-departed,the usbdevfs ioctls this layer names on a device that has gone)
+$(call run-lane,test-render-node,the DRM render node over a modelled renderer)
 $(call run-lane,test-dir-fd-budget-union,a union directory fd costs one host descriptor)
 $(call run-lane,test-dir-backing-drain-error,a lost union listing is reported not truncated)
 $(call run-lane,test-dir-union-fd-reuse,a union walk answers for the directory it pinned)
@@ -2145,6 +2147,24 @@ test-usb-sysfs-overflow: $(ELFUSE_BIN) $(TEST_DIR)/test-usb-sysfs-overflow
 # surface get a lane that does not depend on what is plugged in.
 test-usbdev-ioctl: $(ELFUSE_BIN) $(TEST_DIR)/test-usbdev-ioctl
 	ELFUSE_USB_FIXTURE=1 $(ELFUSE_BIN) $(TEST_DIR)/test-usbdev-ioctl
+
+## The DRM render node over a modelled renderer
+# tests/render-model.py takes elfuse's place on the command line and runs it
+# with a vtest server of its own, so the lane needs no GPU.
+test-render-node: $(ELFUSE_BIN) $(TEST_DIR)/test-render-node
+	RENDER_MODEL_BIN=$(ELFUSE_BIN) python3 tests/render-model.py \
+		$(TEST_DIR)/test-render-node model $$(sysctl -n kern.maxfilesperproc)
+	RENDER_MODEL_BIN=$(ELFUSE_BIN) python3 tests/render-model.py \
+		$(TEST_DIR)/test-render-node slow
+	RENDER_MODEL_BIN=$(ELFUSE_BIN) python3 tests/render-model.py --virgl \
+		$(TEST_DIR)/test-render-node virgl
+	RENDER_MODEL_BIN=$(ELFUSE_BIN) python3 tests/render-model.py --old \
+		$(TEST_DIR)/test-render-node refused
+	RENDER_MODEL_BIN=$(ELFUSE_BIN) python3 tests/render-model.py --deaf \
+		$(TEST_DIR)/test-render-node refused
+	@$(SYSROOT_SCRATCH); mkdir -p "$$tmpdir/dev/dri"; \
+	env -u ELFUSE_RENDER_SOCKET $(ELFUSE_BIN) --sysroot "$$tmpdir" \
+	    $(TEST_DIR)/test-render-node none
 
 ## The usbdevfs fd's failures, one forced condition per run
 # Seven things this descriptor has to get right cannot be provoked from a guest

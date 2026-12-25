@@ -32,9 +32,10 @@
 #define PREVIOUS_ELFW_MAGIC 0x454C4657U
 #define PREVIOUS_ELGA_MAGIC 0x454C4741U
 #define PREVIOUS_ELGB_MAGIC 0x454C4742U
+#define PREVIOUS_ELFY_MAGIC 0x454C4659U
 
-_Static_assert(FORK_IPC_PROTOCOL_MAGIC == 0x454C4659U,
-               "fork IPC protocol magic must remain ELFY until the next "
+_Static_assert(FORK_IPC_PROTOCOL_MAGIC == 0x454C4743U,
+               "fork IPC protocol magic must remain ELGC until the next "
                "incompatible wire-format change");
 _Static_assert(IPC_MAGIC_HEADER == FORK_IPC_PROTOCOL_MAGIC,
                "header magic must be the protocol identity");
@@ -72,6 +73,8 @@ _Static_assert(FORK_IPC_PROTOCOL_MAGIC != PREVIOUS_ELGA_MAGIC,
 _Static_assert(FORK_IPC_PROTOCOL_MAGIC != PREVIOUS_ELGB_MAGIC,
                "the launch ids ahead of the chown overlay require rejecting "
                "ELGB peers");
+_Static_assert(FORK_IPC_PROTOCOL_MAGIC != PREVIOUS_ELFY_MAGIC,
+               "the unmappable dma-buf mark requires rejecting ELFY peers");
 _Static_assert(IPC_MAGIC_SENTINEL != FORK_IPC_PROTOCOL_MAGIC,
                "process-state sentinel must not alias the header protocol");
 

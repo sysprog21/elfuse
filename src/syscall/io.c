@@ -55,6 +55,7 @@
 #include "syscall/net-sockopt.h"
 #include "syscall/usbdev.h"
 #include "syscall/proc.h"
+#include "syscall/render.h"
 #include "syscall/signal.h"
 #include "syscall/sys.h"
 #include "syscall/wakeup-pipe.h"
@@ -1669,6 +1670,9 @@ int64_t sys_write(guest_t *g, int fd, uint64_t buf_gva, uint64_t count)
      */
     if (type == FD_USBDEV)
         return usbdev_write_refused(fd);
+    int64_t refused = render_write_refused(fd, type);
+    if (refused < 0)
+        return refused;
 
     host_fd_ref_t host_ref;
     fd_block_state_t write_st;
@@ -1758,6 +1762,10 @@ int64_t sys_read(guest_t *g, int fd, uint64_t buf_gva, uint64_t count)
     case FD_USBDEV:
         return usbdev_read(fd, g, buf_gva, count);
     }
+    int64_t refused =
+        type == FD_RENDER ? render_read(fd) : render_read_refused(fd, type);
+    if (refused < 0)
+        return refused;
 
     /* Pin the generation in the same fd_lock window as the host fd. The pty
      * hangup check below re-resolves the guest fd, and this is the witness that
@@ -1838,8 +1846,14 @@ int64_t sys_pread64(guest_t *g,
     /* usbdevfs serves its descriptors blob positionally too: every read path on
      * the fd must agree, and the host fd behind it is a readiness pipe.
      */
-    if (fd_get_type(fd) == FD_USBDEV)
+    int type = fd_get_type(fd);
+    if (type == FD_USBDEV)
         return usbdev_pread(fd, g, buf_gva, count, offset);
+    int64_t refused = render_positional_refused(type, offset);
+    if (refused < 0)
+        return refused;
+    if (type == FD_RENDER) /* a device file has no position */
+        return sys_read(g, fd, buf_gva, count);
 
     host_fd_ref_t host_ref;
     int64_t err = host_fd_ref_open_io(fd, &host_ref);
@@ -1950,8 +1964,14 @@ int64_t sys_pwrite64(guest_t *g,
      * already ordered the two this way; the write side did not, and the two
      * halves of the same rule disagreed.
      */
-    if (fd_get_type(fd) == FD_USBDEV)
+    int type = fd_get_type(fd);
+    if (type == FD_USBDEV)
         return offset < 0 ? -LINUX_EINVAL : usbdev_write_refused(fd);
+    int64_t refused = render_positional_refused(type, offset);
+    if (refused == 0)
+        refused = render_write_refused(fd, type);
+    if (refused < 0)
+        return refused;
     host_fd_ref_t host_ref;
     fd_block_state_t pin_st;
     int64_t err = host_fd_ref_open_checked(fd, &host_ref, &pin_st);
@@ -2183,6 +2203,13 @@ static int64_t vec_zero_iovcnt(int fd, bool op_is_write, bool positional)
          * opinion.
          */
         ret = op_is_write ? usbdev_write_refused(fd) : usbdev_read_refused(fd);
+    } else if (snap.type == FD_RENDER || snap.type == FD_DMABUF ||
+               snap.type == FD_SYNC_FILE) {
+        if (positional)
+            ret = render_positional_refused(snap.type, 0);
+        if (ret == 0)
+            ret = op_is_write ? render_write_refused(fd, snap.type)
+                              : render_read_refused(fd, snap.type);
     } else if (vec_host_mode_mirrors_guest(snap.type)) {
         ret = ref_err;
         if (ret == 0 && positional && lseek(host_ref.fd, 0, SEEK_CUR) < 0 &&
@@ -2254,10 +2281,35 @@ static int64_t usbdev_vec_read(guest_t *g,
     return ret;
 }
 
+/* readv on the render node. Linux checks the vector itself, but drm_read looks
+ * for an event before it touches a buffer, so a bad buffer is no error here.
+ */
+static int64_t render_readv(guest_t *g, int fd, uint64_t iov_gva, int iovcnt)
+{
+    int64_t refused = render_read_refused(fd, FD_RENDER);
+    if (refused < 0)
+        return refused;
+    if (!iov_count_ok(iovcnt))
+        return -LINUX_EINVAL;
+    uint64_t total = 0;
+    for (int i = 0; i < iovcnt; i++) {
+        linux_iovec_t iov;
+        int64_t err =
+            single_guest_iov(g, iov_gva + (uint64_t) i * sizeof(iov), &iov);
+        if (err < 0)
+            return err;
+        if (!iov_total_add(total, iov.iov_len, &total))
+            return -LINUX_EINVAL;
+    }
+    return total ? render_read(fd) : 0;
+}
+
 int64_t sys_readv(guest_t *g, int fd, uint64_t iov_gva, int iovcnt)
 {
     if (iovcnt == 0)
         return vec_zero_iovcnt(fd, false, false);
+    if (fd_get_type(fd) == FD_RENDER)
+        return render_readv(g, fd, iov_gva, iovcnt);
     if (fd_get_type(fd) == FD_NETLINK)
         return netlink_readv(fd, g, iov_gva, iovcnt);
     if (iovcnt == 1) {
@@ -2353,6 +2405,9 @@ int64_t sys_readv(guest_t *g, int fd, uint64_t iov_gva, int iovcnt)
     }
     if (type == FD_USBDEV)
         return usbdev_vec_read(g, fd, iov_gva, iovcnt, 0, false);
+    int64_t refused = render_read_refused(fd, type);
+    if (refused < 0)
+        return refused;
 
     host_fd_ref_t host_ref;
     uint64_t readv_gen;
@@ -2419,8 +2474,12 @@ int64_t sys_writev(guest_t *g, int fd, uint64_t iov_gva, int iovcnt)
     /* Ahead of every shortcut below, including the empty-vector one:
      * do_iter_write refuses on the file's mode before it looks at the vector.
      */
-    if (fd_get_type(fd) == FD_USBDEV)
+    int type = fd_get_type(fd);
+    if (type == FD_USBDEV)
         return usbdev_write_refused(fd);
+    int64_t refused = render_write_refused(fd, type);
+    if (refused < 0)
+        return refused;
     if (iovcnt == 0)
         return vec_zero_iovcnt(fd, true, false);
 
@@ -2520,15 +2579,21 @@ int64_t sys_preadv(guest_t *g,
             return -LINUX_EINVAL;
         return vec_zero_iovcnt(fd, false, true);
     }
-    if (iovcnt == 1) {
+    int type = fd_get_type(fd);
+    if (iovcnt == 1 && type != FD_RENDER) {
         linux_iovec_t giov;
         int64_t err = single_guest_iov(g, iov_gva, &giov);
         if (err < 0)
             return err;
         return sys_pread64(g, fd, giov.iov_base, giov.iov_len, offset);
     }
-    if (fd_get_type(fd) == FD_USBDEV)
+    if (type == FD_USBDEV)
         return usbdev_vec_read(g, fd, iov_gva, iovcnt, offset, true);
+    int64_t refused = render_positional_refused(type, offset);
+    if (refused < 0)
+        return refused;
+    if (type == FD_RENDER)
+        return sys_readv(g, fd, iov_gva, iovcnt);
 
     host_fd_ref_t host_ref;
     int64_t err = host_fd_ref_open_io(fd, &host_ref);
@@ -2567,8 +2632,14 @@ int64_t sys_pwritev(guest_t *g,
      * negative-offset answer outranks the descriptor's own, empty vector or
      * not. This was already the order for iovcnt == 0 below.
      */
-    if (fd_get_type(fd) == FD_USBDEV)
+    int type = fd_get_type(fd);
+    if (type == FD_USBDEV)
         return offset < 0 ? -LINUX_EINVAL : usbdev_write_refused(fd);
+    int64_t refused = render_positional_refused(type, offset);
+    if (refused == 0)
+        refused = render_write_refused(fd, type);
+    if (refused < 0)
+        return refused;
     if (iovcnt == 0) {
         /* Same ordering as sys_preadv: negative offset EINVAL first. */
         if (offset < 0)
@@ -2736,8 +2807,15 @@ int64_t sys_pwritev2(guest_t *g,
      * one write path with no usbdevfs dispatch: it reached the readiness pipe
      * and answered ESPIPE for a descriptor that owes EBADF or EINVAL.
      */
-    if (fd_get_type(fd) == FD_USBDEV)
+    int type = fd_get_type(fd);
+    if (type == FD_USBDEV)
         return offset < -1 ? -LINUX_EINVAL : usbdev_write_refused(fd);
+    int64_t refused =
+        offset == -1 ? 0 : render_positional_refused(type, offset);
+    if (refused == 0)
+        refused = render_write_refused(fd, type);
+    if (refused < 0)
+        return refused;
     if (flags & ~RWF_SUPPORTED)
         return -LINUX_EOPNOTSUPP;
     int64_t r;
@@ -2981,7 +3059,9 @@ int64_t sys_ioctl(guest_t *g, int fd, uint64_t request, uint64_t arg)
      * the kernel puts them relative to the file's own ioctl handler, and no
      * other fd type's path changes.
      */
-    if (fd_get_type(fd) == FD_USBDEV) {
+    int file_type = fd_get_type(fd);
+    if (file_type == FD_USBDEV || file_type == FD_RENDER ||
+        file_type == FD_DMABUF || file_type == FD_SYNC_FILE) {
         if (request == LINUX_FIONBIO || request == LINUX_FIOASYNC) {
             /* get_user runs first in both kernel helpers, so a bad argument
              * pointer outranks everything else, the access mode included.
@@ -3004,9 +3084,10 @@ int64_t sys_ioctl(guest_t *g, int fd, uint64_t request, uint64_t arg)
 
             /* ioctl_fioasync (fs/ioctl.c:365-385) consults f_op->fasync only
              * when the request would change the FASYNC state, and
-             * usbdev_file_operations declares no .fasync (devio.c:2846-2856).
-             * So a request for the state the fd already has is 0, and a request
-             * to change it is ENOTTY -- and it must not reach the O_ASYNC arm
+             * usbdev_file_operations declares no .fasync (devio.c:2846-2856),
+             * and neither do the render node, a dma-buf and a fence. So a
+             * request for the state the fd already has is 0, and a request to
+             * change it is ENOTTY -- and it must not reach the O_ASYNC arm
              * below, which would arm a SIGIO watcher on a file the kernel
              * refuses to arm at all.
              */
@@ -3016,7 +3097,16 @@ int64_t sys_ioctl(guest_t *g, int fd, uint64_t request, uint64_t arg)
             bool armed = (snap.linux_flags & LINUX_O_ASYNC) != 0;
             return armed == (on != 0) ? 0 : -LINUX_ENOTTY;
         }
-        return usbdev_ioctl(g, fd, request, arg);
+        switch (file_type) {
+        case FD_RENDER:
+            return render_ioctl(g, fd, request, arg);
+        case FD_DMABUF:
+            return render_dmabuf_ioctl(g, request, arg);
+        case FD_SYNC_FILE:
+            return -LINUX_ENOTTY; /* no SYNC_IOC request is served */
+        default:
+            return usbdev_ioctl(g, fd, request, arg);
+        }
     }
 
     if (request == LINUX_SIOCGIFHWADDR) {
@@ -3712,6 +3802,11 @@ int64_t sys_fallocate(int fd, int mode, int64_t offset, int64_t len)
         host_fd_ref_close(&host_ref);
         return -LINUX_EINVAL;
     }
+    err = render_fallocate_refused(fd, fd_get_type(fd));
+    if (err < 0) {
+        host_fd_ref_close(&host_ref);
+        return err;
+    }
 
     /* FALLOC_FL_PUNCH_HOLE always requires FALLOC_FL_KEEP_SIZE on Linux; map
      * both to macOS F_PUNCHHOLE on the host fd, with a pwrite-zeros fallback
@@ -4140,6 +4235,27 @@ static int64_t splice_out_check(int out_hfd)
     return 0;
 }
 
+/* What splice and sendfile owe when an end is the node, a dma-buf or a fence,
+ * which have neither operation: EBADF for the mode of either end first, then
+ * EINVAL. 0 when neither end is one.
+ */
+static int64_t splice_render_refused(int in_fd,
+                                     int in_type,
+                                     int in_hfd,
+                                     int out_fd,
+                                     int out_type,
+                                     int out_hfd)
+{
+    int64_t err = render_splice_refused(in_fd, in_type, out_fd, out_type);
+    if (err != -LINUX_EINVAL)
+        return err;
+    if ((!render_owns_type(in_type) && splice_in_check(in_hfd) < 0) ||
+        (!render_owns_type(out_type) &&
+         splice_out_check(out_hfd) == -LINUX_EBADF))
+        return -LINUX_EBADF;
+    return err;
+}
+
 int64_t sys_sendfile(guest_t *g,
                      int out_fd,
                      int in_fd,
@@ -4167,7 +4283,25 @@ int64_t sys_sendfile(guest_t *g,
             goto out_sendfile;
         }
     }
-    err = splice_in_check(in_ref.fd);
+    size_t total = 0;
+    err = splice_render_refused(in_fd, in_st.type, in_ref.fd, out_fd,
+                                out_st.type, out_ref.fd);
+    if (err == -LINUX_EINVAL && offset_gva != 0 &&
+        (in_st.type == FD_DMABUF || in_st.type == FD_SYNC_FILE))
+        err = -LINUX_ESPIPE; /* neither file has a position */
+    /* Into anything but a pipe, an input that cannot seek is refused before the
+     * count is looked at.
+     */
+    if (err == -LINUX_EINVAL && count == 0 &&
+        (offset_gva == 0 || offset >= 0) &&
+        (out_st.type == FD_PIPE ||
+         (render_owns_type(in_st.type) ? in_st.type != FD_SYNC_FILE
+                                       : lseek(in_ref.fd, 0, SEEK_CUR) >= 0))) {
+        err = 0;
+        goto out_sendfile;
+    }
+    if (err == 0)
+        err = splice_in_check(in_ref.fd);
     if (err < 0)
         goto out_sendfile;
     if (offset_gva != 0 && offset < 0) {
@@ -4191,7 +4325,7 @@ int64_t sys_sendfile(guest_t *g,
         err = moved;
         goto out_sendfile;
     }
-    size_t total = (size_t) moved;
+    total = (size_t) moved;
 
     /* Write back updated offset (even on partial transfer). Preserve partial
      * success: if bytes were transferred but offset writeback fails, return the
@@ -4537,7 +4671,10 @@ int64_t sys_splice(guest_t *g,
         }
     }
 
-    err = splice_in_check(in_ref.fd);
+    err = splice_render_refused(fd_in, in_st.type, in_ref.fd, fd_out,
+                                out_st.type, out_ref.fd);
+    if (err == 0)
+        err = splice_in_check(in_ref.fd);
     if (err == 0)
         err = splice_out_check(out_ref.fd);
     if (err < 0) {

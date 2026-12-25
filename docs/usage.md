@@ -357,6 +357,101 @@ unable to initialize libusb: -99
 Programs that open the device nodes themselves, or that build libusb
 without the udev backend, are unaffected.
 
+## GPU Render Node
+
+With `ELFUSE_RENDER_SOCKET` set, the guest has a virtio-gpu render node,
+`/dev/dri/renderD128`, and an unmodified arm64 Mesa finds it and offers
+its Venus Vulkan driver. An x86_64 guest under Rosetta can open the node,
+but `mmap` with `MAP_SHARED` fails with `ENOMEM` at the addresses Rosetta
+picks, so Venus cannot draw there. The variable names the Unix socket of
+a virglrenderer vtest server, which runs on the Mac as a process of its
+own and does the drawing:
+
+```console
+$ virgl_test_server --venus --no-virgl --no-fork --multi-clients \
+    --socket-path /tmp/vtest.sock &
+$ ELFUSE_RENDER_SOCKET=/tmp/vtest.sock build/elfuse \
+    --sysroot ./debian-sysroot /usr/bin/vulkaninfo --summary
+```
+
+![A 3D platform game drawn through the render node](images/render-node.gif)
+
+This is Kenney's [Starter Kit 3D Platformer][kit] in an arm64 Linux build of
+Godot 4.7.2, which reports its GPU as `Virtio-GPU Venus (Apple M5 Pro)`. A
+small script presses the keys. Godot's Movie Maker mode wrote the frames, so
+the speed shown is the game's own clock and not a frame rate. How the parts
+connect is in [internals.md](internals.md#gpu-render-node).
+
+[kit]: https://github.com/KenneyNL/Starter-Kit-3D-Platformer
+
+The server has to speak vtest protocol 3 or newer. On macOS, virglrenderer's
+`main` reports protocol 0 (December 2026), because its vtest server gets shared
+memory from `memfd_create`, which macOS lacks. It needs a patch to use
+`shm_open` there. Without one, a server started with `--multi-clients` hangs
+up, and opening the node fails with `EIO`. Any other server answers with its
+version, which elfuse logs, and the open fails with `ENODEV`.
+
+`--multi-clients` matters: a server that serves one client at a time keeps the
+second `open` of the node waiting until the first is closed. A signal handler of
+the waiting thread runs after that; a signal that ends the process does so at
+once. Without the variable the node does not exist.
+
+What differs from a Linux guest with the same device:
+
+- The node is found by its name, `/dev/dri/renderD128`, or relative to an open or
+  current `/dev/dri`. A symlink to it, `/dev/../dev/dri/renderD128` and a
+  relative name after `chdir("/dev")` find nothing, and a listing of `/dev` does
+  not show `dri`. A child forked while `/dev/dri` is the current directory sees a
+  plain folder there. More than three `..` after `/sys/dev/char/226:128` find
+  nothing either.
+- An open has to name a capset that the server offers in `CONTEXT_INIT` before
+  it creates a blob or submits, unless the server offers virgl. Venus does.
+- Syncobjs are reported as absent, and Mesa builds its own from the fences.
+- A dma-buf imports only into the open that exported it, and the
+  `SYNC_FILE` ioctls on it answer `ENOTTY`, as do the `SYNC_IOC` ioctls on a
+  fence. Mesa asks one of the latter before it imports a sync file, so Vulkan
+  refuses to import a fence descriptor. `DMA_BUF_SET_NAME` checks the name and
+  drops it, so the descriptor's `/proc/self/fd` link does not show it.
+- A node, a dma-buf or a fence that a guest process receives over a Unix socket
+  is a plain descriptor there. The DRM and dma-buf ioctls, an import and an
+  in-fence refuse it, and a read-only dma-buf can be mapped for writing. A
+  compositor on the Mac is not affected.
+- A fence that is still pending when its node is closed, or when the connection
+  to the server ends, is not signalled. On Linux it is. With virglrenderer on
+  macOS that includes a server that died, so a wait without a timeout never
+  ends.
+- A mapping of part of a 16 KiB page leaves the rest of that page open to stray
+  stores: they reach the blob, also one that is read-only, where Linux faults. A
+  `MAP_FIXED` mapping of part of such a page also replaces what the rest of the
+  page held.
+- An `execve` of another thread waits for the main thread's request to end.
+- A server that leaves a request without an answer for 5 s loses the connection:
+  that request and every later one on the open that needs the server fail with
+  `EIO`. A request waits for those of other threads on the same open first, and
+  that time comes on top. No signal handler runs in the thread meanwhile.
+- `epoll` drops a dma-buf when its last descriptor closes. On Linux the GEM
+  handle keeps the registration too.
+- In a forked child an open node keeps its number, but the DRM ioctls and `mmap`
+  fail with `ENODEV` there. The child's mappings and dma-bufs stay.
+- A mapping keeps its memory but not the renderer's side of it. After
+  `GEM_CLOSE` and the last close of the dma-buf, what the guest or a compositor
+  writes through a mapping that is still there no longer reaches the renderer;
+  on Linux the resource lives until the `munmap`.
+- One open holds at most 8192 blobs and all opens together 16384, fewer when
+  the host's descriptor limit cannot be raised or `kern.maxfilesperproc` is
+  low. The next one fails with `ENOMEM`.
+  Nothing limits their total size: a guest can use up the Mac's memory.
+- A process can map about 250 blobs at once when they lie next to each other,
+  and 127 when other mappings lie between them. Every shared file mapping counts
+  toward that number, and the next one fails with `ENOMEM`.
+- A blob the renderer refuses fails with `EIO`, because the server hangs up.
+  Every later request on that open that needs the server fails the same way.
+- Only the Venus requests are there. The virgl ones (`RESOURCE_CREATE`,
+  `TRANSFER_*`, `WAIT`) answer `EINVAL`, as does `SET_CLIENT_NAME`.
+- `CONTEXT_INIT` takes a `POLL_RINGS_MASK`, but no DRM event ever comes: the node
+  never becomes readable, and a program that waits for one waits forever. Venus
+  asks for none.
+
 ## Debugging With GDB Or LLDB
 
 `elfuse` includes a built-in GDB Remote Serial Protocol stub.

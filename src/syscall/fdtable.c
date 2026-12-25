@@ -78,6 +78,12 @@ static int rlimit_nofile_cur(void)
 #define FD_BITMAP_WORDS (FD_TABLE_SIZE / 64)
 static uint64_t fd_free_bitmap[FD_BITMAP_WORDS];
 
+/* A set bit means fd_reserve_slot took the number and nothing is open on it
+ * yet. fd_free_bitmap does not record it, so an open or a close elsewhere
+ * cannot end a reservation. Guarded by fd_lock.
+ */
+static uint64_t fd_reserved_bitmap[FD_BITMAP_WORDS];
+
 /* fd_bitmap_find_free leans on fdset_slot for both halves of its bound: that a
  * rejected minfd is one this table has no slot for, and that an accepted one
  * yields a word inside fd_free_bitmap. Neither holds if the proved bound and
@@ -106,6 +112,20 @@ static inline void fd_bitmap_set_free(int fd)
 static inline void fd_bitmap_set_used(int fd)
 {
     fd_free_bitmap[(unsigned) fd >> 6] &= ~BIT64((unsigned) fd & 63);
+}
+
+static inline bool fd_is_reserved(int fd)
+{
+    return fd_reserved_bitmap[(unsigned) fd >> 6] & BIT64((unsigned) fd & 63);
+}
+
+static inline void fd_set_reserved(int fd, bool reserved)
+{
+    uint64_t bit = BIT64((unsigned) fd & 63);
+    if (reserved)
+        fd_reserved_bitmap[(unsigned) fd >> 6] |= bit;
+    else
+        fd_reserved_bitmap[(unsigned) fd >> 6] &= ~bit;
 }
 
 /* A host read/write blocks only on non-regular, non-directory fds (pipe,
@@ -138,6 +158,7 @@ static bool type_may_block(int type, int host_fd)
     switch (type) {
     case FD_PIPE:
     case FD_SOCKET:
+    case FD_RENDER: /* a read waits for a DRM event */
         return true;
     case FD_STDIO:
     case FD_REGULAR:
@@ -190,7 +211,8 @@ static int fd_type_accmode(int type)
     case FD_PIDFD:    /* kernel/pid.c */
     case FD_NETLINK:  /* a socket: O_RDWR */
         return LINUX_O_RDWR;
-    case FD_INOTIFY: /* anon_inode_getfd(O_RDONLY), inotify_user.c */
+    case FD_INOTIFY:   /* anon_inode_getfd(O_RDONLY), inotify_user.c */
+    case FD_SYNC_FILE: /* drivers/dma-buf/sync_file.c */
         return LINUX_O_RDONLY;
     default:
         return -1;
@@ -350,6 +372,9 @@ static inline void fd_init_entry(int fd,
         fd_alias_spec.path_poll_capable = src->path_poll_capable;
         fd_alias_spec.image_copy = src->image_copy;
         fd_alias_spec.proc_identity = src->proc_identity;
+        fd_alias_spec.unmappable = src->unmappable;
+        fd_alias_spec.dmabuf_size = src->dmabuf_size;
+        fd_alias_spec.fence_ctx = src->fence_ctx;
     }
 
     /* An alias names the description it was made from. Installed here, inside
@@ -392,6 +417,9 @@ static inline void fd_init_entry(int fd,
     fd_table[fd].image_copy = fd_alias_pending && fd_alias_spec.image_copy;
     fd_table[fd].proc_identity =
         fd_alias_pending ? fd_alias_spec.proc_identity : (proc_identity_t) {0};
+    fd_table[fd].unmappable = fd_alias_pending && fd_alias_spec.unmappable;
+    fd_table[fd].dmabuf_size = fd_alias_pending ? fd_alias_spec.dmabuf_size : 0;
+    fd_table[fd].fence_ctx = fd_alias_pending ? fd_alias_spec.fence_ctx : 0;
     fd_table[fd].seals = 0;
 
     /* Whether a host read/write can block, so the fast-path and slow-path
@@ -470,7 +498,7 @@ void fd_refresh_urandom_bitmap(int fd)
     pthread_mutex_unlock(&fd_lock);
 }
 
-/* Find the lowest free FD >= minfd using the bitmap.
+/* Find the lowest free FD >= minfd that is not reserved, using the bitmaps.
  * Returns -1 if no free FD exists at or above minfd. Caller must hold fd_lock.
  */
 static int fd_bitmap_find_free(int minfd)
@@ -493,7 +521,8 @@ static int fd_bitmap_find_free(int minfd)
      */
     for (uint64_t mask = ~0ULL << bit; word < FD_BITMAP_WORDS;
          word++, mask = ~0ULL) {
-        uint64_t free_bits = fd_free_bitmap[word] & mask;
+        uint64_t free_bits =
+            fd_free_bitmap[word] & ~fd_reserved_bitmap[word] & mask;
         if (free_bits)
             return (int) (word * FDSET_BITS_PER_WORD +
                           (uint64_t) bit_ctz64(free_bits));
@@ -512,6 +541,7 @@ void fdtable_init(void)
 
     /* Mark all FDs as free in bitmap */
     memset(fd_free_bitmap, 0xFF, sizeof(fd_free_bitmap));
+    memset(fd_reserved_bitmap, 0, sizeof(fd_reserved_bitmap));
 
     /* Pre-open stdin/stdout/stderr */
     fd_next_generation = 1;
@@ -636,6 +666,23 @@ int fd_alloc_dir_from(int minfd,
     return fd;
 }
 
+/* Whether dup2 and dup3 may install onto @fd, with errno set when not: EBADF
+ * for a number past the limit, EBUSY for a reserved one. Caller holds fd_lock,
+ * or is the only active thread.
+ */
+static bool fd_slot_available_locked(int fd)
+{
+    if (!RANGE_CHECK(fd, 0, FD_TABLE_SIZE) || fd >= rlimit_nofile_cur()) {
+        errno = EBADF;
+        return false;
+    }
+    if (fd_is_reserved(fd)) {
+        errno = EBUSY;
+        return false;
+    }
+    return true;
+}
+
 /* Fixed-slot counterpart of fd_alloc_dir_from(): overwrites fd with the new
  * (type, host_fd, dir, flags) atomically, cleaning up any prior occupant
  * outside fd_lock like fd_alloc_at().
@@ -648,14 +695,14 @@ int fd_alloc_dir_at(int fd,
                     int linux_flags,
                     uint64_t *out_gen)
 {
-    if (!RANGE_CHECK(fd, 0, FD_TABLE_SIZE))
-        return -1;
-    if (fd >= rlimit_nofile_cur())
-        return -1;
-
     fd_entry_t old = {.type = FD_CLOSED};
     fd_host_probe_t probe = fd_probe_host(type, host_fd);
     pthread_mutex_lock(&fd_lock);
+    if (!fd_slot_available_locked(fd)) {
+        fd_probe_rollback(&probe, host_fd);
+        pthread_mutex_unlock(&fd_lock);
+        return -1;
+    }
     if (fd_table[fd].type != FD_CLOSED) {
         old = fd_table[fd];
         epoll_note_fd_closed(fd, old.ofd_id);
@@ -718,6 +765,40 @@ int fd_alloc_alias(const fd_alias_spec_t *spec,
 {
     fd_alias_begin(spec);
     return fd_alias_end(fd_alloc(type, host_fd, cleanup));
+}
+
+int fd_reserve_slot(void)
+{
+    pthread_mutex_lock(&fd_lock);
+    int fd = fd_bitmap_find_free(0);
+    if (fd >= 0 && fd >= rlimit_nofile_cur())
+        fd = -1;
+    if (fd >= 0)
+        fd_set_reserved(fd, true);
+    pthread_mutex_unlock(&fd_lock);
+    return fd;
+}
+
+void fd_release_slot(int fd)
+{
+    pthread_mutex_lock(&fd_lock);
+    fd_set_reserved(fd, false);
+    pthread_mutex_unlock(&fd_lock);
+}
+
+void fd_fill_slot(int fd,
+                  const fd_alias_spec_t *spec,
+                  int type,
+                  int host_fd,
+                  void (*cleanup)(int))
+{
+    fd_alias_begin(spec);
+    fd_host_probe_t probe = fd_probe_host(type, host_fd);
+    pthread_mutex_lock(&fd_lock);
+    fd_init_entry(fd, type, host_fd, cleanup, &probe);
+    fd_set_reserved(fd, false);
+    pthread_mutex_unlock(&fd_lock);
+    fd_alias_end(fd);
 }
 
 int fd_alloc_alias_at(const fd_alias_spec_t *spec,
@@ -821,7 +902,7 @@ bool fd_reexec_slot_available(int minfd)
 /* Allocate a specific FD slot. Enforces RLIMIT_NOFILE. Properly cleans up any
  * existing entry (including DIR* for directory FDs) before overwriting.
  *
- * Returns -1 if out of range.
+ * Returns -1 with the errno of fd_slot_available_locked when it refuses fd.
  */
 int fd_alloc_at(int fd,
                 int type,
@@ -829,11 +910,6 @@ int fd_alloc_at(int fd,
                 void (*cleanup)(int),
                 uint64_t *out_gen)
 {
-    if (!RANGE_CHECK(fd, 0, FD_TABLE_SIZE))
-        return -1;
-    if (fd >= rlimit_nofile_cur())
-        return -1;
-
     /* Snapshot old slot state under fd_lock, then replace atomically. Cleanup
      * happens AFTER releasing fd_lock to avoid lock ordering violation: cleanup
      * functions acquire sfd_lock/inotify_lock.
@@ -842,6 +918,11 @@ int fd_alloc_at(int fd,
 
     fd_host_probe_t probe = fd_probe_host(type, host_fd);
     pthread_mutex_lock(&fd_lock);
+    if (!fd_slot_available_locked(fd)) {
+        fd_probe_rollback(&probe, host_fd);
+        pthread_mutex_unlock(&fd_lock);
+        return -1;
+    }
     if (fd_table[fd].type != FD_CLOSED) {
         old = fd_table[fd];
 
@@ -869,12 +950,10 @@ int fd_alloc_at_relaxed(int fd,
                         void (*cleanup)(int),
                         uint64_t *out_gen)
 {
-    if (!RANGE_CHECK(fd, 0, FD_TABLE_SIZE))
-        return -1;
-    if (fd >= rlimit_nofile_cur())
-        return -1;
     if (!thread_is_single_active())
         return fd_alloc_at(fd, type, host_fd, cleanup, out_gen);
+    if (!fd_slot_available_locked(fd))
+        return -1;
 
     if (fd_table[fd].type != FD_CLOSED)
         return fd_alloc_at(fd, type, host_fd, cleanup, out_gen);
@@ -922,6 +1001,9 @@ fd_lifetime_t *fd_mark_closed_unlocked(int fd)
     fd_table[fd].path_poll_capable = false;
     fd_table[fd].image_copy = false;
     fd_table[fd].proc_identity = (proc_identity_t) {0};
+    fd_table[fd].unmappable = false;
+    fd_table[fd].dmabuf_size = 0;
+    fd_table[fd].fence_ctx = 0;
     fd_table[fd].linux_flags = 0;
     fd_table[fd].seals = 0;
     fd_table[fd].fasync_owner_type = FASYNC_OWNER_NONE;

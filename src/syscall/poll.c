@@ -44,6 +44,7 @@
 #include "runtime/procemu.h"
 #include "syscall/poll.h"
 #include "syscall/proc.h" /* proc_exit_group_requested */
+#include "syscall/render.h"
 #include "syscall/signal.h"
 #include "syscall/time.h" /* linux_timespec_valid */
 #include "syscall/usbdev.h"
@@ -69,6 +70,7 @@ typedef struct {
     bool usb_want_r; /* usb fd was in the guest's readfds */
     bool usb_want_w; /* usb fd was in the guest's writefds */
     bool disarmed;   /* usbfs pipe woke invisibly; interest withdrawn */
+    short can;       /* the events the guest's file can have; see ppoll_set_t */
     short events;
     short revents;
     host_fd_ref_t ref;
@@ -297,6 +299,11 @@ typedef struct {
      */
     bool usbdev_remap[256];
 
+    /* The events the guest's file can have, where the host descriptor behind it
+     * would report others: see render_poll_events. ~0 for any other file.
+     */
+    short can[256];
+
     /* Generation pinned per entry in the same fd_lock window as its host fd.
      * The pty hangup checks re-resolve the guest fd, so each needs a witness
      * that the slot still holds the very file this poll resolved; 0 marks
@@ -337,11 +344,13 @@ static int64_t ppoll_resolve_fds(ppoll_set_t *s)
     for (uint32_t i = 0; i < s->nfds; i++) {
         s->host_refs[i] = HOST_FD_REF_INIT;
         s->unpollable[i] = (poll_unpollable_t) {.fd = -1};
+        s->can[i] = ~0;
         int guest_fd = s->guest_fds[i].fd;
         int host_fd = -1;
+        fd_block_state_t state = {.type = FD_CLOSED};
         if (guest_fd >= 0) {
-            int64_t rc = host_fd_ref_open_io_gen(guest_fd, &s->host_refs[i],
-                                                 &s->guest_gen[i]);
+            int64_t rc = host_fd_ref_open_io_state(guest_fd, &s->host_refs[i],
+                                                   &s->guest_gen[i], &state);
             if (rc == -LINUX_ENOMEM) {
                 /* The pin could not be allocated. POLLNVAL here would name a
                  * descriptor that is still open, and the usual reaction to
@@ -368,6 +377,13 @@ static int64_t ppoll_resolve_fds(ppoll_set_t *s)
                                         &mapped)) {
                 s->usbdev_remap[i] = true;
                 s->host_fds[i].events = mapped;
+            }
+            short can = render_poll_events(state.type);
+            if (can) {
+                s->can[i] = can;
+                s->host_fds[i].events = (short) (s->host_fds[i].events & can);
+                if (!s->host_fds[i].events)
+                    s->host_fds[i].fd = -1; /* nor its hangup */
             }
         }
     }
@@ -502,6 +518,25 @@ static int ppoll_remap_usb(ppoll_set_t *s, int ret)
             ret--;
         else if (before == 0 && after != 0)
             ret++;
+    }
+    return ret;
+}
+
+/* Drop what a host descriptor reports beyond s->can, before the count decides
+ * whether the wait is over. An entry with nothing left stays that way, so it
+ * leaves the set: polled again, it would end every wait at once.
+ *
+ * Returns the adjusted ret.
+ */
+static int ppoll_mask_render(ppoll_set_t *s, int ret)
+{
+    for (uint32_t i = 0; i < s->nfds; i++) {
+        short before = s->host_fds[i].revents;
+        s->host_fds[i].revents = (short) (before & s->can[i]);
+        if (before && !s->host_fds[i].revents) {
+            s->host_fds[i].fd = -1;
+            ret--;
+        }
     }
     return ret;
 }
@@ -703,7 +738,7 @@ ppoll_retry:
     int saved_errno = errno;
 
     if (ret >= 0)
-        ret = ppoll_remap_usb(s, ret);
+        ret = ppoll_mask_render(s, ppoll_remap_usb(s, ret));
 
     /* Drain the wakeup pipe if it fired, and subtract from count since the
      * wakeup pipe is not visible to the guest.
@@ -791,9 +826,10 @@ static int pselect_fallback_pass(pselect_fallback_t *fb,
         poll_fds = poll_heap;
     }
     for (int i = 0; i < fb->req_count; i++) {
-        poll_fds[i].fd = (fb->unp[i].fd >= 0 || fb->reqs[i].disarmed)
-                             ? -1
-                             : fb->reqs[i].host_fd;
+        const pselect_req_t *req = &fb->reqs[i];
+        bool skip = fb->unp[i].fd >= 0 || req->disarmed ||
+                    (req->can != ~0 && !req->events);
+        poll_fds[i].fd = skip ? -1 : req->host_fd;
         poll_fds[i].events = fb->reqs[i].events;
         poll_fds[i].revents = 0;
     }
@@ -976,9 +1012,13 @@ static int pselect_usb_discount_invisible(pselect_req_t *reqs,
  * is the completion pipe's read end turning readable. That interest goes into
  * the READ set only, and unconditionally, so a disconnect can wake a read-only
  * select; the writeback reports back just what the guest asked for.
+ *
+ * @type is the type of the file that req->host_fd belongs to: a sibling can put
+ * another file at @guest_fd by now.
  */
 static void pselect_req_arm(pselect_req_t *req,
                             int guest_fd,
+                            int type,
                             const pselect_bits_t *bits,
                             int word,
                             uint64_t bit,
@@ -991,6 +1031,12 @@ static void pselect_req_arm(pselect_req_t *req,
     bool want_r = bits->r && (bits->r[word] & bit);
     bool want_w = bits->w && (bits->w[word] & bit);
     bool want_e = bits->e && (bits->e[word] & bit);
+
+    short can = render_poll_events(type);
+    req->can = can ? can : ~0;
+    want_r = want_r && (req->can & POLLIN);
+    want_w = want_w && (req->can & POLLOUT);
+    want_e = want_e && (req->can & POLLPRI);
 
     short usb_ev = 0;
     bool usb = usbdev_poll_host_events(
@@ -1201,7 +1247,8 @@ static int pselect_collect(guest_t *g,
             }
             int i = (int) fd_index;
             host_fd_ref_t ref = HOST_FD_REF_INIT;
-            int64_t rc = host_fd_ref_open_io(i, &ref);
+            fd_block_state_t state;
+            int64_t rc = host_fd_ref_open_io_state(i, &ref, NULL, &state);
             if (rc < 0) {
                 pselect_call_release(c);
                 return rc == -LINUX_ENOMEM ? -LINUX_ENOMEM : -LINUX_EBADF;
@@ -1212,7 +1259,7 @@ static int pselect_collect(guest_t *g,
             req->bit_index = (uint8_t) bit_index;
             req->revents = 0;
             req->ref = ref;
-            pselect_req_arm(req, i, &bits, word, bit, &c->read_set,
+            pselect_req_arm(req, i, state.type, &bits, word, bit, &c->read_set,
                             &c->read_setp, c->write_setp, c->except_setp,
                             &c->max_host_fd);
             c->unp[c->req_count] = (poll_unpollable_t) {.fd = -1};
@@ -1261,6 +1308,7 @@ static int pselect_writeback(guest_t *g,
              */
             short revents =
                 c->unp[i].fd >= 0 ? c->unp[i].revents : req->revents;
+            revents = (short) (revents & req->can);
             if (bits.r && (revents & (POLLIN | POLLHUP | POLLERR))) {
                 bits.r[word] |= bit;
                 ready_bits++;
@@ -1680,10 +1728,17 @@ typedef struct {
      * from then on always, which is what the wait synthesizes.
      */
     bool always_readable;
-    bool usbdev; /* usbfs fd: EVFILT_READ on the completion pipe is
-                  * reported as EPOLLOUT ("URBs reapable"), never
-                  * EPOLLIN (devio.c:2833-2847).
-                  */
+
+    /* The events of a dma-buf, which is readable and writable while no fence is
+     * attached to it, and elfuse attaches none (render_dmabuf_ioctl). A
+     * triggered EVFILT_USER knote stands for them.
+     */
+    uint32_t dmabuf_events;
+    bool no_hangup; /* the host pipe's EOF is no event of the guest's file */
+    bool usbdev;    /* usbfs fd: EVFILT_READ on the completion pipe is
+                     * reported as EPOLLOUT ("URBs reapable"), never
+                     * EPOLLIN (devio.c:2833-2847).
+                     */
 } epoll_reg_t;
 
 /* Per-epoll-instance data, stored in fd_table[epfd].dir. Each instance has its
@@ -1711,18 +1766,43 @@ typedef struct {
     int active_count;
     int pty_master_count;
     int always_readable_count;
+    int dmabuf_count;
     epoll_reg_t regs[FD_TABLE_SIZE];
 } epoll_instance_t;
 
-static void epoll_reg_deactivate_locked(epoll_instance_t *inst,
-                                        epoll_reg_t *reg)
+/* Record the events of the dma-buf at regs[@gfd]. The knote stays triggered
+ * until it is deleted, so every wait returns at once, EPOLLET or not, as on
+ * Linux 7.3, and the epoll descriptor itself polls readable. false with errno
+ * set when kqueue does not take the knote.
+ */
+static bool epoll_set_dmabuf(int kq,
+                             epoll_instance_t *inst,
+                             int gfd,
+                             uint32_t events)
 {
+    epoll_reg_t *reg = &inst->regs[gfd];
+    if (events || reg->dmabuf_events) {
+        struct kevent user;
+        EV_SET(&user, gfd, EVFILT_USER, events ? EV_ADD : EV_DELETE,
+               events ? NOTE_TRIGGER : 0, 0, (void *) (uintptr_t) gfd);
+        if (kevent(kq, &user, 1, NULL, 0, NULL) < 0 && events)
+            return false;
+    }
+    inst->dmabuf_count += (events != 0) - (reg->dmabuf_events != 0);
+    reg->dmabuf_events = events;
+    return true;
+}
+
+static void epoll_reg_deactivate_locked(int kq, epoll_instance_t *inst, int gfd)
+{
+    epoll_reg_t *reg = &inst->regs[gfd];
     if (reg->active && inst->active_count > 0)
         inst->active_count--;
     if (reg->pty_master && inst->pty_master_count > 0)
         inst->pty_master_count--;
     if (reg->always_readable && inst->always_readable_count > 0)
         inst->always_readable_count--;
+    epoll_set_dmabuf(kq, inst, gfd, 0);
     reg->active = false;
     reg->oneshot_armed = false;
     reg->pty_master = false;
@@ -1857,14 +1937,10 @@ int epoll_dup_fd(int src_fd,
         &spec, fixed_slot ? fixed_guest_fd : -1, min_guest_fd, FD_EPOLL,
         new_host_fd, NULL, inst, lflags, NULL);
     if (new_guest_fd < 0) {
-        /* fd_alloc_dir_at fails only when fixed_guest_fd is out of range or
-         * over RLIMIT_NOFILE; dup2/dup3 report that as EBADF, not the EMFILE
-         * that the lowest-free path returns. Capture the intended errno before
-         * cleanup so the close()/epoll_instance_free() below (either may touch
-         * errno) cannot clobber it; restore it last. Matches eventfd_dup_fd's
-         * override.
+        /* Capture errno before cleanup so the close()/epoll_instance_free()
+         * below (either may touch errno) cannot clobber it; restore it last.
          */
-        int saved_errno = fixed_slot ? EBADF : errno;
+        int saved_errno = errno;
         close(new_host_fd);
         epoll_instance_free(inst); /* drops the ref and the live-count bump */
         errno = saved_errno;
@@ -1888,10 +1964,10 @@ int epoll_dup_fd(int src_fd,
  * path funnels through -- so it covers sys_close, close_range, dup2 over an
  * open slot, and the execve CLOEXEC sweep alike. The caller holds fd_lock (or
  * runs single-threaded on the relaxed fast path), so the fd_table scan and the
- * cleared slot's own instance (already FD_CLOSED, hence skipped) are stable.
- * The kqueue knote itself needs no EV_DELETE: the host fd close that follows
- * drops it automatically, and clearing the software state is what makes the
- * pwait active-check honest.
+ * cleared slot's own instance (already FD_CLOSED, hence skipped) are stable. A
+ * knote on the host fd needs no EV_DELETE: the host fd close that follows drops
+ * it automatically, and clearing the software state is what makes the pwait
+ * active-check honest. A dma-buf's EVFILT_USER knote does need it.
  */
 void epoll_note_fd_closed(int closed_fd, uint64_t closed_ofd_id)
 {
@@ -1916,8 +1992,20 @@ void epoll_note_fd_closed(int closed_fd, uint64_t closed_ofd_id)
         /* fd_lock -> inst->lock ordering; the instance is in the table so its
          * refcount is at least the table's reference and cannot be freed here.
          */
+        int kq = fd_table[epfd].host_fd;
         pthread_mutex_lock(&inst->lock);
-        epoll_reg_deactivate_locked(inst, &inst->regs[closed_fd]);
+        epoll_reg_deactivate_locked(kq, inst, closed_fd);
+
+        /* A dma-buf registered under a number that was closed while another
+         * name of the file was open goes with the last of them.
+         */
+        for (int fd = 0;
+             closed_ofd_id != 0 && inst->dmabuf_count > 0 && fd < FD_TABLE_SIZE;
+             fd++) {
+            if (inst->regs[fd].dmabuf_events &&
+                inst->regs[fd].ofd_id == closed_ofd_id)
+                epoll_reg_deactivate_locked(kq, inst, fd);
+        }
         pthread_mutex_unlock(&inst->lock);
     }
 }
@@ -1989,7 +2077,7 @@ static inline void epoll_merge_event(linux_epoll_event_t *out,
         uint32_t want = reg->events & LINUX_EPOLL_WRITABLE;
         out->events |= want ? want : LINUX_EPOLLOUT;
     }
-    if (kev->flags & EV_EOF) {
+    if ((kev->flags & EV_EOF) && !reg->no_hangup) {
         out->events |= LINUX_EPOLLHUP;
         if (kev->filter == EVFILT_READ && (reg->events & LINUX_EPOLLRDHUP))
             out->events |= LINUX_EPOLLRDHUP;
@@ -2342,12 +2430,14 @@ static int64_t epoll_arm_changes(int kq,
 
 /* Record an accepted registration in the per-instance table. */
 static void epoll_store_reg(epoll_instance_t *inst,
-                            epoll_reg_t *reg,
+                            int gfd,
                             const linux_epoll_event_t *ev,
                             const fd_entry_t *snap,
                             bool target_pty_master,
                             bool read_refused)
 {
+    epoll_reg_t *reg = &inst->regs[gfd];
+
     /* Store registration data in per-instance table. Clear oneshot_armed when
      * MOD successfully re-arms. Stamp the snapshot's generation so a later
      * close+reopen of this guest fd is detected as a stale registration by the
@@ -2370,6 +2460,7 @@ static void epoll_store_reg(epoll_instance_t *inst,
     else if (!read_refused && reg->always_readable &&
              inst->always_readable_count > 0)
         inst->always_readable_count--;
+    reg->no_hangup = render_poll_events(snap->type) != 0;
     reg->active = true;
     reg->oneshot_armed = false;
     reg->pty_master = target_pty_master;
@@ -2488,7 +2579,7 @@ int64_t sys_epoll_ctl(guest_t *g, int epfd, int op, int fd, uint64_t event_gva)
      */
     if ((reg->active || reg->oneshot_armed) &&
         reg->generation != target_snap.generation) {
-        epoll_reg_deactivate_locked(inst, reg);
+        epoll_reg_deactivate_locked(epoll_ref.fd, inst, fd);
     }
 
     if (op == LINUX_EPOLL_CTL_DEL) {
@@ -2505,7 +2596,7 @@ int64_t sys_epoll_ctl(guest_t *g, int epfd, int op, int fd, uint64_t event_gva)
         }
 
         epoll_delete_filters(epoll_ref.fd, target_host_fd, reg);
-        epoll_reg_deactivate_locked(inst, reg);
+        epoll_reg_deactivate_locked(epoll_ref.fd, inst, fd);
         ret = 0;
         goto out_locked;
     }
@@ -2560,16 +2651,29 @@ int64_t sys_epoll_ctl(guest_t *g, int epfd, int op, int fd, uint64_t event_gva)
     if (op == LINUX_EPOLL_CTL_MOD && reg->active)
         epoll_delete_filters(epoll_ref.fd, target_host_fd, reg);
 
-    struct kevent changes[2];
-    int nchanges = epoll_build_changes(&ev, fd, &target_snap, changes);
-
     bool read_refused = false;
-    ret = epoll_arm_changes(epoll_ref.fd, changes, nchanges, &target_snap,
-                            &read_refused);
-    if (ret < 0)
+    uint32_t dmabuf_events = 0;
+    short can = render_poll_events(target_snap.type);
+    if (can)
+        ev.events &=
+            ~((LINUX_EPOLL_READABLE | LINUX_EPOLL_WRITABLE | LINUX_EPOLLRDHUP) &
+              ~(uint32_t) can);
+    if (target_snap.type == FD_DMABUF)
+        dmabuf_events = ev.events & (uint32_t) can;
+    if (!epoll_set_dmabuf(epoll_ref.fd, inst, fd, dmabuf_events)) {
+        ret = linux_errno();
         goto out_locked;
+    }
+    if (target_snap.type != FD_DMABUF) {
+        struct kevent changes[2];
+        int nchanges = epoll_build_changes(&ev, fd, &target_snap, changes);
+        ret = epoll_arm_changes(epoll_ref.fd, changes, nchanges, &target_snap,
+                                &read_refused);
+        if (ret < 0)
+            goto out_locked;
+    }
 
-    epoll_store_reg(inst, reg, &ev, &target_snap, target_pty_master,
+    epoll_store_reg(inst, fd, &ev, &target_snap, target_pty_master,
                     read_refused);
     ret = 0;
 
@@ -2876,6 +2980,8 @@ static void epoll_collect_ready(epoll_instance_t *inst,
 {
     for (int i = 0; i < nready && o->n < maxevents; i++) {
         int gfd = (int) (uintptr_t) kevents[i].udata;
+        if (kevents[i].filter == EVFILT_USER)
+            continue; /* epoll_stamp_dmabufs */
         if (!RANGE_CHECK(gfd, 0, FD_TABLE_SIZE) || !inst->regs[gfd].active) {
             struct kevent del;
             EV_SET(&del, kevents[i].ident, kevents[i].filter, EV_DELETE, 0, 0,
@@ -2932,6 +3038,35 @@ static void epoll_stamp_always_readable(epoll_instance_t *inst,
             break;
         o->ev[idx].events |= areg->events & LINUX_EPOLL_READABLE;
     }
+}
+
+/* Give the dma-bufs among the kevents the slots that are left. The other
+ * kevents go first, because an EV_CLEAR or EV_ONESHOT knote reports only once
+ * and a dma-buf is still ready at the next wait.
+ *
+ * Returns whether another thread's wait or a close took one of them first.
+ */
+static bool epoll_stamp_dmabufs(epoll_instance_t *inst,
+                                const struct kevent *kevents,
+                                int nready,
+                                epoll_out_t *o,
+                                int maxevents)
+{
+    bool stale = false;
+    for (int i = 0; i < nready; i++) {
+        if (kevents[i].filter != EVFILT_USER)
+            continue;
+        int gfd = (int) kevents[i].ident;
+        const epoll_reg_t *reg = &inst->regs[gfd];
+        if (!reg->dmabuf_events) {
+            stale = true;
+            continue;
+        }
+        int idx = epoll_out_slot(o, gfd, reg->data, maxevents);
+        if (idx >= 0)
+            o->ev[idx].events |= reg->dmabuf_events;
+    }
+    return stale;
 }
 
 /* Whether the registration at @gfd still carries the generation an unlocked
@@ -3036,15 +3171,19 @@ static int epoll_drop_empty(epoll_out_t *o)
 /* Mark EPOLLONESHOT fds as armed (fired but waiting for MOD re-arm). kqueue
  * already removed the event (EV_ONESHOT), so poll emulation marks the
  * registration as oneshot_armed to allow MOD but prevent further event
- * reporting until re-armed.
+ * reporting until re-armed. A dma-buf's knote goes until then, so that it does
+ * not cut the next wait short.
  */
-static void epoll_mark_oneshot(epoll_instance_t *inst, const epoll_out_t *o)
+static void epoll_mark_oneshot(int kq,
+                               epoll_instance_t *inst,
+                               const epoll_out_t *o)
 {
     for (int i = 0; i < o->n; i++) {
-        int gfd = o->gfds[i];
-        if (inst->regs[gfd].active &&
-            (inst->regs[gfd].events & LINUX_EPOLLONESHOT))
-            inst->regs[gfd].oneshot_armed = true;
+        epoll_reg_t *reg = &inst->regs[o->gfds[i]];
+        if (reg->active && (reg->events & LINUX_EPOLLONESHOT)) {
+            reg->oneshot_armed = true;
+            epoll_set_dmabuf(kq, inst, o->gfds[i], 0);
+        }
     }
 }
 
@@ -3220,6 +3359,8 @@ epoll_rewait:
 
     epoll_stamp_muted(inst, &o, &muted, maxevents);
 
+    bool stale = epoll_stamp_dmabufs(inst, kevents, nready, &o, maxevents);
+
     /* An always-armed usbfs completion pipe can report a kevent that maps to no
      * guest-visible bits (completions ready, EPOLLOUT not requested, no
      * disconnect). Drop those entries rather than hand the guest events == 0;
@@ -3245,7 +3386,14 @@ epoll_rewait:
         }
     }
 
-    epoll_mark_oneshot(inst, &o);
+    /* Nor may a dma-buf that is gone by now end the wait with nothing. */
+    if (o.n == 0 && stale &&
+        (deadline_ms < 0 || poll_slice_ms(deadline_ms) > 0)) {
+        pthread_mutex_unlock(&inst->lock);
+        goto epoll_rewait;
+    }
+
+    epoll_mark_oneshot(epoll_ref.fd, inst, &o);
 
     pthread_mutex_unlock(&inst->lock);
 

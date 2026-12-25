@@ -60,6 +60,7 @@
 #include "syscall/internal.h"
 #include "syscall/linux-wire.h"
 #include "syscall/path.h"
+#include "syscall/render.h"
 #include "utils.h"
 
 #define USB_MAJOR 189
@@ -959,6 +960,65 @@ static void emit_device_dir(const char *devices_dir, const usb_dev_t *d)
     emit_interface_dirs(devices_dir, d);
 }
 
+/* The names libdrm reads to learn what the render node is: a virtio-gpu on the
+ * platform bus, as a virtual machine without PCI has it. Best effort, like the
+ * device directories: a name that cannot be made is absent.
+ */
+#define RENDER_PLATFORM_DEV "a007000.virtio_mmio"
+
+static void emit_render_node(const char *root)
+{
+    static const char *const dirs[] = {
+        "class",
+        "class/drm",
+        "dev",
+        "dev/char",
+        "bus/platform",
+        "devices",
+        "devices/platform",
+        "devices/platform/" RENDER_PLATFORM_DEV,
+        "devices/platform/" RENDER_PLATFORM_DEV "/drm",
+        "devices/platform/" RENDER_PLATFORM_DEV "/drm/renderD128",
+    };
+    static const char *const links[][2] = {
+        {"../../devices/platform/" RENDER_PLATFORM_DEV "/drm/renderD128",
+         "dev/char/226:128"},
+        {"../../devices/platform/" RENDER_PLATFORM_DEV "/drm/renderD128",
+         "class/drm/renderD128"},
+        {"../../../bus/platform",
+         "devices/platform/" RENDER_PLATFORM_DEV "/subsystem"},
+        {"../../../" RENDER_PLATFORM_DEV,
+         "devices/platform/" RENDER_PLATFORM_DEV "/drm/renderD128/device"},
+        {"../../../../../class/drm",
+         "devices/platform/" RENDER_PLATFORM_DEV "/drm/renderD128/subsystem"},
+    };
+    char path[PATH_MAX];
+
+    for (size_t i = 0; i < ARRAY_SIZE(dirs); i++) {
+        snprintf(path, sizeof(path), "%s/%s", root, dirs[i]);
+        if (mkdir(path, 0755) < 0 && errno != EEXIST)
+            return;
+    }
+    for (size_t i = 0; i < ARRAY_SIZE(links); i++) {
+        snprintf(path, sizeof(path), "%s/%s", root, links[i][1]);
+        (void) symlink(links[i][0], path);
+    }
+    snprintf(path, sizeof(path), "%s/devices/platform/" RENDER_PLATFORM_DEV,
+             root);
+    usb_write_fmt(path, "uevent",
+                  "DRIVER=virtio-mmio\nOF_NAME=virtio_mmio\n"
+                  "OF_FULLNAME=/virtio_mmio@a007000\n"
+                  "OF_COMPATIBLE_0=virtio,mmio\nOF_COMPATIBLE_N=1\n");
+    snprintf(path, sizeof(path),
+             "%s/devices/platform/" RENDER_PLATFORM_DEV "/drm/renderD128",
+             root);
+    usb_write_fmt(path, "dev", "%d:%d\n", RENDER_MAJOR, RENDER_MINOR);
+    usb_write_fmt(path, "uevent",
+                  "MAJOR=%d\nMINOR=%d\nDEVNAME=dri/renderD128\n"
+                  "DEVTYPE=drm_minor\n",
+                  RENDER_MAJOR, RENDER_MINOR);
+}
+
 static void usb_remove_tree(const char *dir, int depth)
 {
     if (depth > 6)
@@ -1074,6 +1134,9 @@ static int ensure_usb_tree(void)
         usb_write_file(busdir, node, "", 0);
     }
 
+    if (render_available())
+        emit_render_node(usb_sys_dir);
+
     static bool atexit_armed;
     if (!atexit_armed) {
         atexit(usb_tree_cleanup);
@@ -1180,15 +1243,16 @@ static usb_path_kind_t classify_path(const char *path,
     return USB_PATH_DEV_NODE;
 }
 
-/* True when a folded /sys-relative suffix names something under the one subtree
- * this layer synthesizes, /sys/bus/usb. It gates a single decision: what to do
- * when a /sys name resolves to nothing in the scratch tree. Under /sys/bus/usb
- * an absence is authoritative -- a missing device is ENOENT, the way a real
- * sysfs answers -- so this returns true and the caller keeps the ENOENT.
- * Anywhere else under /sys (/sys/class, /sys/devices, /sys/kernel, a bus other
- * than usb) we model nothing, so a miss must not be reported as ENOENT: that
- * would shadow a populated sysroot /sys. This returns false there and the
- * caller reports PROC_NOT_INTERCEPTED so the sysroot backing answers.
+/* True when a folded /sys-relative suffix names something under the subtree
+ * this layer owns, /sys/bus/usb. It gates a single decision: what to do when a
+ * /sys name resolves to nothing in the scratch tree. Under /sys/bus/usb an
+ * absence is authoritative -- a missing device is ENOENT, the way a real sysfs
+ * answers -- so this returns true and the caller keeps the ENOENT. Anywhere
+ * else under /sys (/sys/class, /sys/devices, /sys/kernel, a bus other than usb)
+ * we model nothing but the render node's files, so a miss must not be reported
+ * as ENOENT: that would shadow a populated sysroot /sys. This returns false
+ * there and the caller reports PROC_NOT_INTERCEPTED so the sysroot backing
+ * answers.
  *
  * The /sys root and its /sys/bus parent are not "owned" by this test, but they
  * exist as real directories in the scratch tree, so they resolve and are served
@@ -1770,8 +1834,8 @@ static int usb_sys_resolve_suffix(const char *raw_sfx,
  * Returns false with *err_out set to 0 when the name is not ours (the caller
  * reports PROC_NOT_INTERCEPTED so the sysroot backing answers), or to an errno
  * when the name is ours and the resolve genuinely failed. An absence under
- * /sys/bus/usb is authoritative -- that subtree is the one thing this layer
- * synthesizes -- so it comes back as ENOENT rather than as a fall-through.
+ * /sys/bus/usb is authoritative -- that subtree is the one this layer owns
+ * whole -- so it comes back as ENOENT rather than as a fall-through.
  */
 static bool usb_resolve_or_disown(const char *raw_sfx,
                                   const char *norm,

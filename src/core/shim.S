@@ -1382,13 +1382,25 @@ handle_el1_data_abort_recover:
 /* handle_sysreg_trap: EC=0x18: MSR/MRS / system instruction
  *
  * MRS reads (Direction=1): forward to host via HVC #7 to read the system
- * register value (e.g., ID_AA64MMFR1_EL1, CNTFRQ_EL0). MSR/SYS writes
- * (Direction=0): execute IC IALLU as safety net for cache maintenance
- * instructions that trap despite SCTLR.UCI=1.
+ * register value (e.g., ID_AA64MMFR1_EL1, CNTFRQ_EL0). A read of the physical
+ * counter gets SIGILL instead, as on Linux. MSR/SYS writes (Direction=0):
+ * execute IC IALLU as safety net for cache maintenance instructions that trap
+ * despite SCTLR.UCI=1.
  */
 handle_sysreg_trap:
     tst x9, #1
     b.eq 4f
+
+    /* CNTPCT_EL0 (S3_3_C14_C0_1) and CNTPCTSS_EL0 (S3_3_C14_C0_5): compare the
+     * ISS without Rt[9:5] and without bit 19, the Op2 bit that differs.
+     */
+    movz x11, #0xfc1f
+    movk x11, #0x37, lsl #16
+    and x11, x9, x11
+    movz x10, #0xf801
+    movk x10, #0x32, lsl #16
+    cmp x11, x10
+    b.eq handle_el0_fault
 
     /* MRS read: host returns register value in X0 */
     hvc #7
@@ -1527,11 +1539,11 @@ handle_data_abort:
 
 /* handle_el0_fault: Deliver SIGSEGV/SIGILL for EL0 faults
  *
- * Translation faults, access flag faults, read permission faults, and undefined
- * instructions from EL0 code should deliver the appropriate signal (SIGSEGV or
- * SIGILL) to the guest process. This matches real Linux kernel behavior: the
- * process gets a signal and can either handle it (e.g., lazy JIT translation
- * via SIGSEGV) or die from default disposition.
+ * Translation faults, access flag faults, read permission faults, undefined
+ * instructions, and physical counter reads from EL0 code should deliver the
+ * appropriate signal (SIGSEGV or SIGILL) to the guest process. This matches
+ * real Linux kernel behavior: the process gets a signal and can either handle
+ * it (e.g., lazy JIT translation via SIGSEGV) or die from default disposition.
  *
  * Restore all GPRs from the stack frame (host needs the original EL0 state for
  * the signal frame), then forward to host via HVC #11. The host decodes the EC

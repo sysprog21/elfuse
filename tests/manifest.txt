@@ -123,6 +123,7 @@ test-signal-in-shim           # diff=skip
 test-shim-sigreturn-x8
 test-sigsuspend
 test-signal-spin
+test-itimer-real
 test-fault-signal-mt           # diff=skip
 test-exit-group-worker
 

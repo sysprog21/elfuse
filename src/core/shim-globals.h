@@ -59,7 +59,7 @@
  *
  *   ATTN_BIT_SIGTIMER  signal_queue, setitimer, exit_group, and
  *                      signal_check_timer's recompute. Set while a signal is
- *                      pending or an itimer is armed.
+ *                      pending or a timer needs a check after each syscall.
  *   ATTN_BIT_CRED      CRED_BRACKETED in the setuid/setgid wrappers. Set
  *                      across the four-slot publish so a concurrent reader
  *                      takes HVC instead of a half-updated cred set.
@@ -302,11 +302,11 @@ int shim_globals_install_per_vcpu(hv_vcpu_t vcpu,
  * never traps, so without it the raise waits for that thread's timeslice to
  * end.
  *
- * recompute_attention re-derives the same bit from signal_pending, any armed
- * guest itimer, and exit_group, and is called from the HVC #5 epilogue after
- * signal_check_timer to clear it once that work has drained. It takes g because
- * the cache is per-guest; attention_raise reaches the guest through the
- * singleton registered at process init (signal_set_shim_globals_guest).
+ * recompute_attention re-derives the same bit from signal_attention_needed and
+ * exit_group, and is called from the HVC #5 epilogue after signal_check_timer
+ * to clear it once that work has drained. It takes g because the cache is
+ * per-guest; attention_raise reaches the guest through the singleton registered
+ * at process init (signal_set_shim_globals_guest).
  */
 void shim_globals_recompute_attention(guest_t *g);
 

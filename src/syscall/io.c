@@ -226,12 +226,12 @@ static void io_backoff_sleep(unsigned *backoff_us)
 
 int64_t io_retry_backoff(unsigned *backoff_us)
 {
-    /* Materialize an expired guest interval timer first. ITIMER_REAL is virtual
-     * and only becomes a pending SIGALRM when this runs, and the syscall
-     * epilogue that would otherwise do it cannot run while the caller is
-     * looping here. Without this a guest whose alarm fires during a contended
-     * lock waits for the lock rather than for the signal. The interruptible fd
-     * wait below does the same thing for the same reason.
+    /* Materialize an expired guest interval timer first. When ITIMER_REAL has
+     * no thread of its own it only becomes a pending SIGALRM when this runs,
+     * and the syscall epilogue that would otherwise do it cannot run while the
+     * caller is looping here. Without this a guest whose alarm fires during a
+     * contended lock waits for the lock rather than for the signal. The
+     * interruptible fd wait below does the same thing for the same reason.
      */
     signal_check_timer_real();
 
@@ -289,10 +289,10 @@ int64_t io_wait_fd_timed_or_interrupted(int host_fd,
     };
 
     for (;;) {
-        /* Materialize expired guest interval timers first: ITIMER_REAL is
-         * virtual and only converted to a pending SIGALRM by the syscall
-         * epilogue, which cannot run while this thread is parked here. The
-         * futex wait loops do the same.
+        /* Materialize expired guest interval timers first: ITIMER_REAL without
+         * a thread of its own is only converted to a pending SIGALRM by the
+         * syscall epilogue, which cannot run while this thread is parked here.
+         * The futex wait loops do the same.
          */
         signal_check_timer_real();
 

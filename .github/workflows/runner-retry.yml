@@ -6,11 +6,12 @@
 # aggregate check downstream of it fails with it.
 #
 # The verdict stays with the re-run jobs, and a shortage that outlasts the
-# attempt cap stays red. The re-run takes every failed job, not only the lost
-# ones: aggregate checks such as the Proofs verdict fail whenever a leg is lost,
-# so they must re-run too, and a job that genuinely failed beside a lost one
-# gets a second attempt with them. It runs no code from the run it retries, so
-# the write token a workflow_run grants never meets pull request content.
+# attempt cap stays red unless each attempt still finishes jobs. The re-run
+# takes every failed job, not only the lost ones: aggregate checks such as the
+# Proofs verdict fail whenever a leg is lost, so they must re-run too, and a job
+# that genuinely failed beside a lost one gets a second attempt with them. It
+# runs no code from the run it retries, so the write token a workflow_run grants
+# never meets pull request content.
 # workflow_run fires only from the default branch's copy of this file.
 name: Runner retry
 
@@ -63,23 +64,41 @@ jobs:
             echo "no job lost its runner; nothing to re-run"
             exit 0
           fi
+          # Attempt 3 is the last unless that attempt left fewer failed jobs
+          # than the one before it: a shortage that lets one leg through per
+          # attempt is still converging, and on 2026-12-24 it stopped a Proofs
+          # run one attempt short of green with 4 of 5 legs proved. A strict
+          # drop bounds the retries by the job count; a shortage that finishes
+          # nothing is an outage, and a human should see the red. The counts
+          # are plain assignments so set -e stops on an API error instead of
+          # reading an empty count as progress, and are taken before the
+          # freshness check to keep its window short. The attempt comes from
+          # the API because a manual re-run of this job replays the old event.
+          failed() {
+              gh api --paginate "repos/$REPO/actions/runs/$RUN_ID/attempts/$1/jobs?per_page=100" \
+                  --jq '.jobs[] | select(.conclusion == "cancelled" or .conclusion == "failure") | .id' |
+                  wc -l
+          }
+          attempt=$(gh api "repos/$REPO/actions/runs/$RUN_ID" --jq .run_attempt)
+          stalled=false
+          if [ "$attempt" -ge 3 ]; then
+            now=$(failed "$attempt")
+            before=$(failed $((attempt - 1)))
+            [ "$now" -lt "$before" ] || stalled=true
+          fi
           # Checked last, right before the re-run, to keep the window short.
           # The retried workflows cancel in-progress pull request runs per ref,
           # so an attempt on a superseded commit would cancel the run for the
           # commit that replaced it. Forks can share a branch name, hence the
-          # head repository filter. The attempt is read here rather than from
-          # the payload because a manual re-run of this job replays the original
-          # event. Attempt 3 is the last: a shortage that long is an outage, and
-          # a human should see the red.
-          newest=$(gh api -X GET \
+          # head repository filter.
+          latest=$(gh api -X GET \
               "repos/$REPO/actions/workflows/$WORKFLOW_ID/runs" \
               -f branch="$BRANCH" -f event="$EVENT" -f per_page=100 \
-              --jq "[.workflow_runs[] | select((.head_repository.id | tostring) == \"$HEAD_REPO\")][0] | \"\\(.id) \\(.run_attempt)\"")
-          read -r latest attempt <<<"$newest"
+              --jq "[.workflow_runs[] | select((.head_repository.id | tostring) == \"$HEAD_REPO\")][0].id")
           if [ "$latest" != "$RUN_ID" ]; then
             echo "run $RUN_ID is superseded by $latest; not re-running"
-          elif [ "$attempt" -ge 3 ]; then
-            echo "run $RUN_ID is on attempt $attempt; leaving it red"
+          elif [ "$stalled" = true ]; then
+            echo "run $RUN_ID is on attempt $attempt and its failed count did not drop; leaving it red"
           else
             echo "job $lost never got a runner; re-running the failed jobs"
             gh run rerun "$RUN_ID" --failed --repo "$REPO"

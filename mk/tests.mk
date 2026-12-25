@@ -21,6 +21,7 @@ ELFUSE_HOST_NOFILE_MIN ?= $(shell bash "$(CURDIR)/tests/test-config.sh" --host-n
         test-sysroot-tmp-remove test-sysroot-host-fallback test-sysroot-case-exact \
         test-sysroot-create-paths test-fork-ipc-protocol-host \
         test-used-regions-host \
+        test-chown-overlay-host \
         test-vcpu-run-hooks-host test-identity-override-host \
         test-dynamic-array-host test-string-builder-host test-gdbstub-host \
         test-config test-runner \
@@ -271,6 +272,7 @@ endef
 CHECK_HOST_UNIT_BINS := $(addprefix $(BUILD_DIR)/, \
         test-tlbi-encoder-host test-fork-ipc-protocol-host \
         test-used-regions-host \
+        test-chown-overlay-host \
         test-vcpu-run-hooks-host test-identity-override-host \
         test-teardown-live-vcpu-host test-stdio-nonblock-host \
         test-rlimit-unchanged-host test-casefold-host \
@@ -288,6 +290,7 @@ define CHECK_SHARED_LANES
 $(call run-host-unit,test-tlbi-encoder-host,TLBI RVAE1IS encoder unit test)
 $(call run-host-unit,test-fork-ipc-protocol-host,fork IPC protocol identity unit test)
 $(call run-host-unit,test-used-regions-host,used region enumeration unit test)
+$(call run-host-unit,test-chown-overlay-host,chown overlay default rule and limits unit test)
 $(call run-host-unit,test-vcpu-run-hooks-host,vCPU run-loop hook API unit test)
 $(call run-host-unit,test-identity-override-host,identity override unit test)
 $(call run-host-unit,test-teardown-live-vcpu-host,teardown live-worker accounting unit test)
@@ -1954,6 +1957,10 @@ test-fork-ipc-protocol-host: $(BUILD_DIR)/test-fork-ipc-protocol-host
 test-used-regions-host: $(BUILD_DIR)/test-used-regions-host
 	$(BUILD_DIR)/test-used-regions-host
 
+## Run the chown overlay default rule and limits unit test
+test-chown-overlay-host: $(BUILD_DIR)/test-chown-overlay-host
+	$(BUILD_DIR)/test-chown-overlay-host
+
 # String builder unit test
 ## Run the growable string builder host unit test
 test-string-builder-host: $(BUILD_DIR)/test-string-builder-host
@@ -2003,9 +2010,10 @@ test-path-fold: $(ELFUSE_BIN) $(TEST_DIR)/test-path-fold
 test-usb-sysfs: $(ELFUSE_BIN) $(TEST_DIR)/test-usb-sysfs
 	ELFUSE_USB_FIXTURE=1 $(ELFUSE_BIN) $(TEST_DIR)/test-usb-sysfs
 
-# The search runs need /dev/bus directories at modes 000, 010 and 100, the 010
-# one in the host user's group, and the trap makes them removable again. The
-# first search run is uid 4242, a guest other than the host user that owns them.
+# The search runs need /dev/bus directories at modes 000, 010 and 100, and the
+# trap makes them removable again. The first search run is uid 4242, which stat
+# shows as their owner, since the host user owns them; the root run chowns grp
+# to another user so that its group bit decides.
 ## The /sys ours/not-ours split and the fchdir/cwd containment need a populated
 ## /sys behind the synthetic USB view, so this lane stages a sysroot skeleton
 ## (a net address, a THP knob, a node list) and runs the guest against it with
@@ -2026,7 +2034,6 @@ test-usb-sysfs-sysroot: $(ELFUSE_BIN) $(TEST_DIR)/test-usb-sysfs-sysroot
 		$(TEST_DIR)/test-usb-sysfs-sysroot; \
 	mkdir -p "$$sysroot/dev/bus/other" "$$sysroot/dev/bus/grp" \
 		"$$sysroot/dev/bus/own"; \
-	chgrp "$$(id -g)" "$$sysroot/dev/bus/grp"; \
 	chmod 000 "$$sysroot/dev/bus/other"; \
 	chmod 010 "$$sysroot/dev/bus/grp"; \
 	chmod 100 "$$sysroot/dev/bus/own"; \

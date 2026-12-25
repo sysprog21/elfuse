@@ -40,7 +40,10 @@ fi
 mkdir -p "$SYSROOT/mnt/fuse"
 
 printf "%b\n" "${BLUE}Dynamic FUSE test suite (Alpine sysroot)${RESET}"
-if output=$(timeout "$TEST_TIMEOUT" "${TEST_RUNNER[@]}" "$TEST_BIN" 2>&1); then
+
+# The host uid as the owner the daemon reports, which elfuse leaves alone for a
+# FUSE inode while it rewrites it for a host file.
+if output=$(timeout "$TEST_TIMEOUT" "${TEST_RUNNER[@]}" "$TEST_BIN" "$(id -u)" "$(id -g)" 2>&1); then
     test_report ok "fuse-basic"
     pass=$((pass + 1))
 else

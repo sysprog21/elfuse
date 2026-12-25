@@ -13,7 +13,10 @@
 #pragma once
 
 #include <stdint.h>
+#include <sys/stat.h>
+
 #include "core/guest.h"
+#include "syscall/linux-wire.h"
 
 /* Filesystem syscall handlers. */
 
@@ -33,7 +36,34 @@ int64_t sys_statx(guest_t *g,
                   unsigned int mask,
                   uint64_t statxbuf_gva);
 
+/* What entry recorded at its open, with the owner and link count the name has
+ * now: a descriptor of a directory of this process in /proc, other than
+ * /proc/self/fd, follows the effective ids, and one of /proc/self/task the
+ * number of threads.
+ */
+proc_identity_t fd_proc_identity(const fd_entry_t *entry);
+
+/* Give st, the stat of the object behind the descriptor snap, what the open
+ * recorded of its name: device, inode, owner, mode and link count. An owner the
+ * guest gave the descriptor with fchown replaces the recorded one. Does nothing
+ * for a descriptor of a name procemu does not make up.
+ */
+void fd_stat_take_proc_identity(const fd_entry_t *snap, struct stat *st);
+
 /* open/close/dup/fcntl */
+
+/* Open the host file at dirfd/path with host flags, waiting for a FIFO's reader
+ * as an interruptible guest open does. When the caller's ids differ from the
+ * launch ids, or the overlay has entries, a file this call creates goes to
+ * chown_overlay_record_creator. O_CREAT alone does not say whether the file was
+ * there, so the create runs with O_EXCL, at the target of a dangling symlink,
+ * and an existing file is opened without O_CREAT.
+ *
+ * Returns the fd, or -1 with errno set: EISDIR for a directory with O_CREAT,
+ * ENOENT when another process removed the file in every round.
+ */
+int open_host_file(int dirfd, const char *path, int flags, mode_t mode);
+
 int64_t sys_openat(guest_t *g,
                    int dirfd,
                    uint64_t path_gva,
@@ -46,6 +76,12 @@ int64_t sys_openat_path(guest_t *g,
                         int mode,
                         unsigned int walk_flags);
 int64_t sys_close(int fd);
+
+/* Drop the chown overlay record of the file behind host_fd when the file has no
+ * name left and no other guest fd holds it. Call after the guest slot is
+ * retired and before host_fd closes; not under fd_lock.
+ */
+void chown_overlay_clear_closed_unlinked_fd(int host_fd);
 int64_t sys_dup(int oldfd);
 int64_t sys_dup3(int oldfd, int newfd, int linux_flags);
 int64_t sys_fcntl(guest_t *g, int fd, int cmd, uint64_t arg);

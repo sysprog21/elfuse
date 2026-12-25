@@ -69,12 +69,14 @@
 
 #include "syscall/linux-wire.h"
 #include "syscall/fd.h"
+#include "syscall/fs.h"
 #include "syscall/fuse.h"
 #include "syscall/internal.h"
 #include "syscall/net-identity.h"
 #include "syscall/path.h"
 #include "syscall/proc.h"
 #include "syscall/sys.h"
+#include "syscall/synth-dev.h"
 
 /* Return the shared /dev/shm emulation directory, creating it on first call.
  * Linux POSIX shm names live in one namespace, so this must not be keyed by the
@@ -516,6 +518,11 @@ static void shm_dir_init(void)
         shm_dir[0] = '\0';
         return;
     }
+
+    /* A new file takes the group of its directory, and this one has the group
+     * of /tmp, wheel. Best effort: a failure leaves only that group wrong.
+     */
+    (void) lchown(shm_dir, (uid_t) -1, getegid());
     shm_dir_ok = true;
 }
 
@@ -761,11 +768,10 @@ int proc_dev_shm_resolve(const char *guest_suffix,
     return dev_shm_resolve_path(guest_suffix, host_path, host_path_sz);
 }
 
-/* Give synthetic procfs nodes stable identities so directory walkers do not
- * collapse distinct paths into one inode and falsely report filesystem loops.
+/* Give synthetic procfs nodes stable identities (st_dev PROC_SYNTH_DEV) so
+ * directory walkers do not collapse distinct paths into one inode and falsely
+ * report filesystem loops.
  */
-#define PROC_SYNTH_DEV ((dev_t) 0x504f)
-
 static ino_t proc_synth_ino(const char *path)
 {
     /* Masked to a Linux-looking nonzero positive inode. */
@@ -774,6 +780,32 @@ static ino_t proc_synth_ino(const char *path)
     if (h == 0)
         h = 1;
     return (ino_t) h;
+}
+
+/* Linux gives the directories of a process its effective ids. The files in them
+ * and /proc/self/fd are root's once those ids changed, until the process calls
+ * prctl(PR_SET_DUMPABLE), which elfuse does not track. They show the real ids
+ * here, as names outside /proc/self do, so a process that only changed its
+ * effective ids still sees root as their owner. Linux has root there for those
+ * names too, except /proc/net. /proc/<own pid> has become /proc/self by now
+ * (proc_alias_self).
+ */
+bool proc_shows_effective_ids(const char *path, mode_t mode)
+{
+    return S_ISDIR(mode) && path_prefix_match(path, "/proc/self", 10) &&
+           !path_prefix_match(path, "/proc/self/fd", 13);
+}
+
+nlink_t proc_task_dir_nlink(void)
+{
+    return 2 + (nlink_t) thread_active_count();
+}
+
+static void stat_fill_owner(struct stat *st, const char *path)
+{
+    bool is_own = proc_shows_effective_ids(path, st->st_mode);
+    st->st_uid = is_own ? proc_get_euid() : proc_get_uid();
+    st->st_gid = is_own ? proc_get_egid() : proc_get_gid();
 }
 
 /* Populate *st for a synthetic /proc directory entry. */
@@ -787,8 +819,7 @@ static void stat_fill_proc_dir(struct stat *st,
     st->st_nlink = nlink;
     st->st_dev = PROC_SYNTH_DEV;
     st->st_ino = proc_synth_ino(path);
-    st->st_uid = proc_get_uid();
-    st->st_gid = proc_get_gid();
+    stat_fill_owner(st, path);
     st->st_blksize = 4096;
 }
 
@@ -856,8 +887,7 @@ static void stat_fill_proc_file(struct stat *st, mode_t mode, const char *path)
     st->st_nlink = 1;
     st->st_dev = PROC_SYNTH_DEV;
     st->st_ino = proc_synth_ino(path);
-    st->st_uid = proc_get_uid();
-    st->st_gid = proc_get_gid();
+    stat_fill_owner(st, path);
     st->st_size = 0;
     st->st_blksize = 4096;
     st->st_blocks = 0;
@@ -2623,12 +2653,12 @@ static int proc_open_dev_shm_file(int linux_flags, const char *path, int mode)
     char host_path[512];
     if (dev_shm_resolve_path(path + 9, host_path, sizeof(host_path)) < 0)
         return -1;
-    int oflags = translate_open_flags(linux_flags);
 
     /* O_NOFOLLOW: do not follow symlinks created by the guest inside the shm
      * directory (prevents symlink-based escape).
      */
-    return open(host_path, oflags | O_NOFOLLOW, mode);
+    int oflags = translate_open_flags(linux_flags) | O_NOFOLLOW;
+    return open_host_file(AT_FDCWD, host_path, oflags, mode);
 }
 
 /* /proc/self/io -> synthetic I/O counters. Some node-style observability
@@ -3360,19 +3390,12 @@ static int intercept_stat_dispatch(const char *path,
         return 0;
     }
 
-    /* /proc and /proc/<our_pid> are directories */
-    if (!strcmp(path, "/proc")) {
+    /* /proc and /proc/self are directories. /proc/<our_pid> reaches the second
+     * through the alias below, so both spellings show one inode.
+     */
+    if (!strcmp(path, "/proc") || !strcmp(path, "/proc/self")) {
         stat_fill_proc_dir(st, 0555, 3, path);
         return 0;
-    }
-    {
-        char pidbuf[32];
-        snprintf(pidbuf, sizeof(pidbuf), "/proc/%lld",
-                 (long long) proc_get_pid());
-        if (!strcmp(path, pidbuf) || !strcmp(path, "/proc/self")) {
-            stat_fill_proc_dir(st, 0555, 3, path);
-            return 0;
-        }
     }
     if (!strcmp(path, "/proc/net") || !strcmp(path, "/proc/net/")) {
         stat_fill_proc_dir(st, 0555, 2, path);
@@ -3391,7 +3414,7 @@ static int intercept_stat_dispatch(const char *path,
 
     /* /proc/self/task and /proc/self/task/<tid> are directories */
     if (!strcmp(path, "/proc/self/task") || !strcmp(path, "/proc/self/task/")) {
-        stat_fill_proc_dir(st, 0555, 2 + (nlink_t) thread_active_count(), path);
+        stat_fill_proc_dir(st, 0555, proc_task_dir_nlink(), path);
         return 0;
     }
     if (!strncmp(path, "/proc/self/task/", 16)) {
@@ -3481,19 +3504,28 @@ static int intercept_stat_dispatch(const char *path,
         }
     }
 
-    /* /proc/self/fd/N: stat the underlying host fd */
+    /* /proc/self/fd/N: stat the underlying host fd, which is pinned so that the
+     * identity and the host file come from one open. A guest stat that follows
+     * this name does not get here: stat_at_path answers it as fstat(N). One
+     * that does not follow it gets the file here too, where Linux gives the
+     * link.
+     */
     if (!strncmp(path, "/proc/self/fd/", 14)) {
         int n = proc_parse_fd_index(path, 14, EBADF);
         if (n < 0)
             return -1;
-        int host_fd = fd_to_host(n);
-        if (host_fd < 0) {
-            errno = EBADF;
+        fd_entry_t snap;
+        host_fd_ref_t ref = HOST_FD_REF_INIT;
+        ref.fd = fd_host_ref_acquire(n, &snap, &ref.lifetime);
+        if (ref.fd < 0)
             return -1;
-        }
-        if (fstat(host_fd, st) < 0)
-            return -1;
-        return 0;
+        int rc = fstat(ref.fd, st);
+        if (rc == 0)
+            fd_stat_take_proc_identity(&snap, st);
+        int saved_errno = errno;
+        host_fd_ref_close(&ref);
+        errno = saved_errno;
+        return rc;
     }
 
     /* /sys/devices/system/cpu[/...]: synthesize stat from the lazy scratch dir.

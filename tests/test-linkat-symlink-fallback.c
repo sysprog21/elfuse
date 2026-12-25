@@ -33,6 +33,9 @@ int main(void)
 {
     printf("test-linkat-symlink-fallback: linkat() on a symlink source\n");
 
+    TEST("the source takes another owner");
+    EXPECT_TRUE(lchown("/d1/sym", 4242, 4343) == 0, "lchown failed");
+
     TEST("linkat(flags=0) on a symlink source succeeds");
     EXPECT_TRUE(linkat(AT_FDCWD, "/d1/sym", AT_FDCWD, "/d1/hardlink", 0) == 0,
                 "linkat failed");
@@ -42,6 +45,14 @@ int main(void)
         struct stat st;
         EXPECT_TRUE(lstat("/d1/hardlink", &st) == 0 && S_ISLNK(st.st_mode),
                     "hardlink is not a symlink");
+    }
+
+    TEST("result has the owner of the source");
+    {
+        struct stat st;
+        EXPECT_TRUE(lstat("/d1/hardlink", &st) == 0 && st.st_uid == 4242 &&
+                        st.st_gid == 4343,
+                    "other owner");
     }
 
     TEST("symlink target matches the original");

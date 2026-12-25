@@ -49,6 +49,7 @@
 #include "syscall/abi.h"
 #include "syscall/linux-wire.h"
 #include "syscall/asyncio.h"
+#include "syscall/chown-overlay.h"
 #include "syscall/exec.h"
 #include "syscall/fd.h"
 #include "syscall/fuse.h"
@@ -1877,13 +1878,34 @@ static int64_t sc_memfd_create(guest_t *g,
     if (guest_read_small(g, x0, &first, sizeof(first)) < 0)
         return -LINUX_EFAULT;
 
+    chown_overlay_creator_t creator = chown_overlay_creator();
     int fd = tmpfile_anon("memfd");
-    if (fd < 0)
+    if (fd < 0) {
+        chown_overlay_creator_done(&creator);
         return linux_errno();
+    }
+
+    /* The backing file took the group of /tmp, wheel. In the host user's group
+     * it shows the launch gid or the creator's, like any file the guest makes.
+     * Best effort: a failure leaves only the group wrong.
+     */
+    (void) fchown(fd, (uid_t) -1, getegid());
+    struct stat st;
+    bool record = creator.record && fstat(fd, &st) == 0;
+
+    /* Before fd_alloc: once the guest can see the fd, another thread can close
+     * it, and that close is what drops the record.
+     */
+    if (record)
+        chown_overlay_record_creator(&st, &creator);
+    chown_overlay_creator_done(&creator);
     int gfd = fd_alloc(FD_REGULAR, fd, NULL);
     if (gfd < 0) {
+        int64_t err = linux_errno();
+        if (record)
+            chown_overlay_clear((uint64_t) st.st_dev, (uint64_t) st.st_ino);
         close(fd);
-        return linux_errno();
+        return err;
     }
 
     /* Linux opens a memfd O_RDWR (shmem_file_setup then get_unused_fd_flags),

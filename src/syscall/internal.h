@@ -297,6 +297,7 @@ typedef struct {
      */
     bool path_poll_capable;
     bool image_copy; /* A copy of the image; see fd_entry_t */
+    proc_identity_t proc_identity;
 
     /* The live source to re-read under fd_lock, or -1 for a site with no
      * in-process source. The fields above are a snapshot the caller took before
@@ -336,6 +337,7 @@ static inline fd_alias_spec_t fd_alias_of(int src_guest_fd,
         .nonblock_owned = src->nonblock_owned,
         .path_poll_capable = src->path_poll_capable,
         .image_copy = src->image_copy,
+        .proc_identity = src->proc_identity,
         .src_guest_fd = src_guest_fd,
         .src_generation = src->generation,
     };
@@ -354,6 +356,7 @@ static inline fd_alias_spec_t fd_alias_host_shared(const fd_entry_t *src)
         .nonblock_owned = src->nonblock_owned,
         .path_poll_capable = src->path_poll_capable,
         .image_copy = src->image_copy,
+        .proc_identity = src->proc_identity,
     };
 }
 

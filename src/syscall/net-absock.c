@@ -442,6 +442,23 @@ static int absock_shorten_path(const char *host_path, char *out, size_t out_sz)
     return 0;
 }
 
+bool absock_short_link_target(const char *sun_path, char *out, size_t out_sz)
+{
+    pthread_mutex_lock(&absock_lock);
+    size_t dir_len = strlen(absock_dir);
+    bool ours = dir_len > 0 && !strncmp(sun_path, absock_dir, dir_len) &&
+                sun_path[dir_len] == '/';
+    pthread_mutex_unlock(&absock_lock);
+    if (!ours)
+        return false;
+
+    ssize_t n = readlink(sun_path, out, out_sz);
+    if (n < 0 || (size_t) n >= out_sz)
+        return false;
+    out[n] = '\0';
+    return true;
+}
+
 /* Reverse-map one returned pathname AF_UNIX address to its guest spelling.
  * Returns the Linux sockaddr length when the address was rewritten, or -1 when
  * it is not a translated pathname and the generic converter should run.

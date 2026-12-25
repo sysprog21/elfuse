@@ -199,6 +199,18 @@ static void check_open_agrees(void)
     EXPECT_TRUE(ro >= 0 && fstat(ro, &st) == 0 && S_ISCHR(st.st_mode) &&
                     major(st.st_rdev) == USB_MAJOR && minor(st.st_rdev) == 0,
                 "fstat rdev");
+    TEST("stat of /proc/self/fd/N and /dev/fd/N answers as fstat");
+    static const char *const links[] = {"/proc/self/fd/%d", "/dev/fd/%d"};
+    bool same = true;
+    for (size_t i = 0; i < 2; i++) {
+        char name[32];
+        struct stat link;
+        snprintf(name, sizeof(name), links[i], ro);
+        same = same && stat(name, &link) == 0 && link.st_mode == st.st_mode &&
+               link.st_rdev == st.st_rdev && link.st_ino == st.st_ino;
+    }
+    EXPECT_TRUE(same, "another answer");
+
 
     TEST("dup of a usbdevfs fd is EBADF");
     EXPECT_ERRNO(dup(ro), EBADF, "dup");

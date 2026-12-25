@@ -195,14 +195,15 @@ int main(int argc, char **argv)
 
     /* 2. An owner the guest cannot mean must not become the effective ID.
      *
-     * No skip: the physical owner staged by mkstemp is already foreign to the
-     * guest, whichever host user that is, so the case holds whether or not the
-     * virtual chown below is recorded. Attempting the chown on top only widens
-     * it -- the guest then sees a foreign owner too, and both views agree.
+     * No skip: the host owns the file mkstemp staged as the host user, which
+     * the guest's own stat shows as its launch user, so the two views disagree
+     * and the bit cannot elevate, whether or not the virtual chown below is
+     * recorded. Attempting the chown on top only widens it -- the guest then
+     * sees a foreign owner too.
      */
     printf("test-setuid-exec: 2. foreign owner does not elevate... ");
     {
-        unsigned physical_owner = (unsigned) st.st_uid;
+        unsigned seen_owner = (unsigned) st.st_uid;
         int staged = caller_is_privileged() ? 0 : stage_owner(FOREIGN_UID);
         if (staged < 0) {
             printf("FAIL (could not stage foreign owner)\n");
@@ -217,11 +218,11 @@ int main(int argc, char **argv)
                 printf("FAIL (euid moved to an owner the guest cannot mean)\n");
                 failures++;
             } else if (staged == 1) {
-                printf("PASS (owner=%u physical, %u virtual, euid stayed %u)\n",
-                       physical_owner, FOREIGN_UID, self_euid);
+                printf("PASS (owner=%u, %u after the chown, euid stayed %u)\n",
+                       seen_owner, FOREIGN_UID, self_euid);
             } else {
-                printf("PASS (physical owner=%u ignored, euid stayed %u)\n",
-                       physical_owner, self_euid);
+                printf("PASS (owner=%u ignored, euid stayed %u)\n", seen_owner,
+                       self_euid);
             }
         }
     }

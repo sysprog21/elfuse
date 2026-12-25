@@ -40,7 +40,11 @@ void runtime_set_process_title(int argc, char **argv, const char *elf_path)
 {
     size_t avail;
     const char *arch = "aarch64";
-    char title[256];
+
+    /* setprogname keeps the pointer it gets, and macOS reads the name from
+     * other threads later, such as in getgrouplist.
+     */
+    static char title[256];
     char thread_name[64];
     size_t title_len;
 

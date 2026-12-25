@@ -628,7 +628,7 @@ $(BUILD_DIR)/test-sigchld-after-wait: tests/test-sigchld-after-wait.c | $(BUILD_
 	@echo "  CROSS   $< (with -lrt -lpthread)"
 	$(Q)$(CROSS_COMPILE)gcc $(CROSS_TEST_CFLAGS) -o $@ $< -lrt -lpthread
 
-# test-cntvct-thread verifies cloned vCPUs inherit EL0 timer access.
+# test-cntvct-thread verifies cloned and forked vCPUs get EL0 timer access.
 $(BUILD_DIR)/test-cntvct-thread: tests/test-cntvct-thread.c | $(BUILD_DIR)
 	@echo "  CROSS   $< (with -lpthread)"
 	$(Q)$(CROSS_COMPILE)gcc $(CROSS_TEST_CFLAGS) -o $@ $< -lpthread

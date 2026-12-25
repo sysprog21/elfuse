@@ -13,8 +13,8 @@
  * inline; getcpu always returns cpu=0/node=0 (elfuse models one CPU);
  * rt_sigreturn remains a 12-byte SVC trampoline.
  *
- * The fast path reads CNTVCT_EL0 at EL0 (enabled via CNTKCTL_EL1.EL0VCTEN in
- * the bootstrap), looks up the host-published anchor in the vvar (seq,
+ * The fast path reads CNTVCT_EL0 at EL0 (enabled on each vCPU by
+ * vcpu_enable_el0_timers), looks up the host-published anchor in the vvar (seq,
  * anchor_cntvct, anchor_mono_sec/nsec, anchor_real_sec/nsec), and interpolates
  * the requested clock from the CNTVCT delta. The vvar is seeded on the first
  * clock_gettime SVC fallback, gated on ELR_EL1 == svc_fallback_pc + 4: only

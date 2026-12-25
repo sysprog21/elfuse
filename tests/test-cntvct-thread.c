@@ -1,5 +1,5 @@
 /*
- * EL0 timer counter access on cloned vCPUs
+ * EL0 timer counter access on cloned and forked vCPUs
  *
  * Copyright 2026 elfuse contributors
  * SPDX-License-Identifier: Apache-2.0
@@ -7,12 +7,13 @@
  * Linux exposes the virtual counter to EL0 on AArch64, and a read of the
  * physical one raises SIGILL. elfuse's vDSO fast path depends on CNTVCT_EL0, so
  * this test verifies worker vCPUs created by clone(CLONE_THREAD) and by
- * clone(CLONE_VM) get the same virtual-counter configuration as the bootstrap
- * vCPU.
+ * clone(CLONE_VM), and the vCPU of a fork child, get the same virtual-counter
+ * configuration as the bootstrap vCPU.
  *
- * The vDSO clock counts on from an anchor, a counter value paired with a time.
- * The last cases check that it does not step back when elfuse renews the
- * anchor.
+ * A fork child also copies the vDSO clock anchor, a counter value paired with a
+ * time. The fork case checks that the child's counter continues the parent's,
+ * and that the vDSO clock agrees with the system call there. The last cases
+ * check that a new anchor does not put the vDSO clock ahead of the system call.
  */
 
 #include <elf.h>
@@ -36,6 +37,11 @@
 #endif
 
 int passes = 0, fails = 0;
+
+/* An anchor pairs a time with a counter value read a moment later, so a delay
+ * between the two reads puts the vDSO clock behind by that much.
+ */
+#define MAX_CLOCK_ERROR_NS 1000000
 
 /* elfuse's vDSO clock falls back to the system call when its anchor is this
  * many counter ticks old, about 0.17 s at the 24 MHz of Apple hardware. This is
@@ -91,9 +97,10 @@ static void expect_timer_sample(const char *label, const timer_sample_t *sample)
     char msg[128];
 
     /* Today elfuse's trapped-MRS fallback returns 0 for CNTVCT_EL0, so the
-     * nonzero check catches missing CNTKCTL_EL1.EL0VCTEN on cloned vCPUs. If a
-     * CNTVCT_EL0 host fallback is added later, this regression test must grow a
-     * stronger signal that EL0 direct counter access was configured.
+     * nonzero check catches missing CNTKCTL_EL1.EL0VCTEN on cloned or forked
+     * vCPUs. If a CNTVCT_EL0 host fallback is added later, this regression test
+     * must grow a stronger signal that EL0 direct counter access was
+     * configured.
      */
     snprintf(msg, sizeof(msg), "%s CNTVCT_EL0 was zero or non-monotonic",
              label);
@@ -187,6 +194,12 @@ static void test_physical_counter(void)
                 "the read did not end the child with SIGILL");
 }
 
+typedef struct {
+    timer_sample_t timer;
+    int64_t clock_error_ns;
+    uint64_t clock_read_end;
+} child_sample_t;
+
 static int64_t timespec_ns(const struct timespec *ts)
 {
     return (int64_t) ts->tv_sec * 1000000000 + ts->tv_nsec;
@@ -218,6 +231,116 @@ static void *find_vdso_function(const char *name)
                 return (void *) (base + sym[n].st_value);
     }
     return NULL;
+}
+
+/* How far the vDSO CLOCK_MONOTONIC lies outside two system calls around it, 0
+ * when it is between them, INT64_MAX when a call fails. Being descheduled only
+ * widens that interval. *read_end is the counter right after the vDSO call.
+ */
+static int64_t vdso_clock_error_ns(clock_gettime_fn vdso_clock_gettime,
+                                   uint64_t *read_end)
+{
+    struct timespec before, vdso, after;
+
+    if (syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &before) != 0)
+        return INT64_MAX;
+    int err = vdso_clock_gettime(CLOCK_MONOTONIC, &vdso);
+    *read_end = read_cntvct();
+    if (err != 0 || syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &after) != 0)
+        return INT64_MAX;
+
+    if (timespec_ns(&vdso) < timespec_ns(&before))
+        return timespec_ns(&before) - timespec_ns(&vdso);
+    if (timespec_ns(&vdso) > timespec_ns(&after))
+        return timespec_ns(&vdso) - timespec_ns(&after);
+    return 0;
+}
+
+static void test_fork_child_vcpu_timers(void)
+{
+    TEST("fork child vCPU EL0 timers");
+
+    clock_gettime_fn vdso_clock_gettime =
+        (clock_gettime_fn) find_vdso_function("__kernel_clock_gettime");
+    if (!vdso_clock_gettime) {
+        FAIL("no __kernel_clock_gettime in the vDSO");
+        return;
+    }
+
+    child_sample_t sample = {0};
+    int fds[2];
+    if (pipe(fds) != 0) {
+        FAIL("pipe failed");
+        return;
+    }
+
+    uint64_t parent_before = read_cntvct();
+
+    /* The first vDSO call makes the anchor that the child copies. An old anchor
+     * is not used, so make it right before the fork.
+     */
+    struct timespec ts;
+    if (vdso_clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        FAIL("the parent's vDSO clock call failed");
+        close(fds[0]);
+        close(fds[1]);
+        return;
+    }
+
+    pid_t pid = fork();
+    if (pid < 0) {
+        FAIL("fork failed");
+        close(fds[0]);
+        close(fds[1]);
+        return;
+    }
+    if (pid == 0) {
+        read_timer_thread(&sample.timer);
+        sample.clock_error_ns =
+            vdso_clock_error_ns(vdso_clock_gettime, &sample.clock_read_end);
+        ssize_t n = write(fds[1], &sample, sizeof(sample));
+        _exit(n == (ssize_t) sizeof(sample) ? 0 : 1);
+    }
+
+    close(fds[1]);
+    ssize_t n = read(fds[0], &sample, sizeof(sample));
+    close(fds[0]);
+
+    int status = -1;
+    if (waitpid(pid, &status, 0) != pid || status != 0 ||
+        n != (ssize_t) sizeof(sample)) {
+        FAIL("fork child sent no sample");
+        return;
+    }
+
+    uint64_t parent_after = read_cntvct();
+    expect_timer_sample("fork child vCPU", &sample.timer);
+
+    TEST("fork child counter continues the parent's");
+    EXPECT_TRUE(sample.timer.first >= parent_before &&
+                    sample.timer.second <= parent_after,
+                "child CNTVCT_EL0 outside the parent's readings");
+
+    /* On elfuse, a match proves something only when the child could use the
+     * copied anchor. After a slow fork, or when the child's counter reads 0,
+     * the vDSO function makes the system call itself and always agrees with it.
+     * It does so too under elfuse --verbose, which this check cannot tell
+     * apart.
+     */
+    TEST("fork child vDSO clock matches the system call");
+    if (sample.clock_error_ns == INT64_MAX) {
+        FAIL("a clock call failed in the fork child");
+    } else if (sample.clock_error_ns > MAX_CLOCK_ERROR_NS) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "vDSO clock is off by %lld ns",
+                 (long long) sample.clock_error_ns);
+        FAIL(msg);
+    } else if (running_on_elfuse() &&
+               sample.clock_read_end - parent_before >= MAX_ANCHOR_AGE_TICKS) {
+        printf("SKIP: the child could not use the parent's clock anchor\n");
+    } else {
+        PASS();
+    }
 }
 
 /* elfuse answers getpid inside the guest, except while it traces the calls
@@ -331,12 +454,14 @@ static void test_vdso_anchor(const char *label, bool use_gettimeofday)
 
 int main(void)
 {
-    printf("test-cntvct-thread: EL0 timer cloned vCPU tests\n\n");
+    printf(
+        "test-cntvct-thread: EL0 timer tests on cloned and forked vCPUs\n\n");
 
     test_main_vcpu_timers();
     test_clone_thread_vcpu_timers();
     test_clone_vm_vcpu_timers();
     test_physical_counter();
+    test_fork_child_vcpu_timers();
     test_vdso_anchor("clock_gettime makes an anchor that is not ahead", false);
     test_vdso_anchor("gettimeofday makes an anchor that is not ahead", true);
 

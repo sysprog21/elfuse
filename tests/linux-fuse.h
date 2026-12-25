@@ -22,6 +22,7 @@
 #define FUSE_ASYNC_READ (1u << 0)
 #define FUSE_BIG_WRITES (1u << 5)
 #define FUSE_MAX_PAGES (1u << 22)
+#define FUSE_GETATTR_FH (1u << 0)
 
 enum fuse_opcode {
     FUSE_LOOKUP = 1,
@@ -49,6 +50,12 @@ struct fuse_entry_out {
     uint64_t nodeid, generation, entry_valid, attr_valid;
     uint32_t entry_valid_nsec, attr_valid_nsec;
     struct fuse_attr attr;
+};
+
+struct fuse_getattr_in {
+    uint32_t getattr_flags;
+    uint32_t dummy;
+    uint64_t fh;
 };
 
 struct fuse_attr_out {

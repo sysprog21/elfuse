@@ -3,6 +3,7 @@
 #include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -35,13 +36,16 @@ struct linux_dirent64 {
  */
 #define OVER_REPLY_FILL 0xA5
 
+/* Handle the daemon gives for the open file. */
+#define HELLO_FH 11
+
 static const char hello_name[] = "hello";
 static const char hello_data[] = "hello from guest fuse\n";
 static const char source_name[] = "elfuse-test";
 
 typedef struct {
     int fusefd;
-    int saw_release;
+    atomic_int saw_release;
     int saw_releasedir;
     int init_error;
     int saw_interrupt;
@@ -49,13 +53,21 @@ typedef struct {
     uint64_t forget_nlookup_total;
     uint64_t pending_read_unique;
     int stall_read_once;
-    int stalled_read_active;
+    atomic_int stalled_read_active;
 
     /* When set, FUSE_READ answers with more bytes than fuse_read_in.size asked
      * for. A daemon is a guest process like any other, so nothing stops it; the
      * transport must not pass the surplus through to the reader's buffer.
      */
     int over_reply_read;
+    atomic_llong grown;    /* bytes that FUSE_GETATTR adds to the file's size */
+    atomic_int getattr_fh; /* fh in the last FUSE_GETATTR, 0 without one */
+    atomic_int getattrs;   /* FUSE_GETATTR requests so far */
+
+    /* When set, the next FUSE_GETATTR is answered only at its FUSE_INTERRUPT.
+     */
+    atomic_int stall_getattr;
+    atomic_ullong pending_getattr;
 } daemon_ctx_t;
 
 static volatile sig_atomic_t got_usr1;
@@ -191,13 +203,30 @@ static void *daemon_main(void *arg)
             break;
         }
         case FUSE_GETATTR: {
+            struct fuse_getattr_in args;
+            if (in->len < sizeof(*in) + sizeof(args)) {
+                if (reply_frame(ctx->fusefd, in->unique, -EINVAL, NULL, 0) < 0)
+                    exit(1);
+                break;
+            }
+            memcpy(&args, buf + sizeof(*in), sizeof(args));
+            atomic_store(&ctx->getattr_fh, args.getattr_flags & FUSE_GETATTR_FH
+                                               ? (int) args.fh
+                                               : 0);
+            atomic_fetch_add(&ctx->getattrs, 1);
+            if (atomic_exchange(&ctx->stall_getattr, 0)) {
+                atomic_store(&ctx->pending_getattr, in->unique);
+                break;
+            }
             struct fuse_attr_out out;
             memset(&out, 0, sizeof(out));
             if (in->nodeid == FUSE_ROOT_ID)
                 fill_dir_attr(&out.attr);
-            else if (in->nodeid == 2)
+            else if (in->nodeid == 2) {
                 fill_file_attr(&out.attr);
-            else if (reply_frame(ctx->fusefd, in->unique, -ENOENT, NULL, 0) < 0)
+                out.attr.size += (uint64_t) atomic_load(&ctx->grown);
+            } else if (reply_frame(ctx->fusefd, in->unique, -ENOENT, NULL, 0) <
+                       0)
                 exit(1);
             if (in->nodeid == FUSE_ROOT_ID || in->nodeid == 2) {
                 if (reply_frame(ctx->fusefd, in->unique, 0, &out, sizeof(out)) <
@@ -228,7 +257,7 @@ static void *daemon_main(void *arg)
             break;
         }
         case FUSE_OPEN: {
-            struct fuse_open_out out = {.fh = 11};
+            struct fuse_open_out out = {.fh = HELLO_FH};
             if (reply_frame(ctx->fusefd, in->unique, 0, &out, sizeof(out)) < 0)
                 exit(1);
             break;
@@ -307,6 +336,15 @@ static void *daemon_main(void *arg)
         case FUSE_INTERRUPT: {
             struct fuse_interrupt_in *iin =
                 (struct fuse_interrupt_in *) (buf + sizeof(*in));
+            if (iin->unique == atomic_load(&ctx->pending_getattr)) {
+                struct fuse_attr_out out = {0};
+                fill_file_attr(&out.attr);
+                if (reply_frame(ctx->fusefd, iin->unique, 0, &out,
+                                sizeof(out)) < 0)
+                    exit(1);
+                atomic_store(&ctx->pending_getattr, 0);
+                break;
+            }
             if (ctx->pending_read_unique != 0 &&
                 iin->unique == ctx->pending_read_unique) {
                 ctx->saw_interrupt = 1;
@@ -523,6 +561,163 @@ static int test_mount_and_sigio(fuse_env_t *env, const char *mount_dir)
     return 0;
 }
 
+/* A FUSE file is all data up to its size, where the one hole starts. The size
+ * is what the daemon reports now, not what it was at the open.
+ */
+static int test_seek_data(daemon_ctx_t *ctx, int fd)
+{
+    const off_t size = sizeof(hello_data) - 1;
+    bool ok = lseek(fd, 5, SEEK_DATA) == 5 && lseek(fd, 0, SEEK_CUR) == 5 &&
+              lseek(fd, 5, SEEK_HOLE) == size && lseek(fd, 0, SEEK_CUR) == size;
+    static const int whence[] = {SEEK_DATA, SEEK_HOLE};
+    for (int i = 0; i < 2; i++) {
+        ok = lseek(fd, size, whence[i]) < 0 && errno == ENXIO && ok;
+        ok = lseek(fd, -1, whence[i]) < 0 && errno == ENXIO && ok;
+    }
+    ok = lseek(fd, 0, 5) < 0 && errno == EINVAL && ok;
+    atomic_store(&ctx->grown, 9);
+    ok = lseek(fd, size + 1, SEEK_DATA) == size + 1 &&
+         lseek(fd, 0, SEEK_HOLE) == size + 9 &&
+         lseek(fd, 0, SEEK_END) == size + 9 && ok;
+    atomic_store(&ctx->grown, 0);
+    ok = lseek(fd, 0, SEEK_HOLE) == size && ok;
+    ok = atomic_load(&ctx->getattr_fh) == HELLO_FH && ok;
+    if (!ok)
+        fprintf(stderr,
+                "wrong SEEK_END, SEEK_DATA or SEEK_HOLE on a FUSE file\n");
+    return ok ? 0 : 1;
+}
+
+typedef struct {
+    int fd;
+    off_t got;
+    int err;
+} seek_ctx_t;
+
+static void *seek_end_main(void *arg)
+{
+    seek_ctx_t *ctx = arg;
+    ctx->got = lseek(ctx->fd, 0, SEEK_END);
+    ctx->err = errno;
+    return NULL;
+}
+
+static void *stalled_read_main(void *arg)
+{
+    char buf[64];
+    if (read(*(int *) arg, buf, sizeof(buf)) < 0)
+        die("read(stalled)");
+    return NULL;
+}
+
+static void start_thread(pthread_t *tid, void *(*fn)(void *), void *arg)
+{
+    errno = pthread_create(tid, NULL, fn, arg);
+    if (errno)
+        die("pthread_create");
+}
+
+/* A seek to the end waits for a read in flight before it asks for the size.
+ * Both stay on their file when another one takes over the descriptor, and the
+ * daemon's handle is released only after both.
+ */
+static int test_seek_after_read(daemon_ctx_t *ctx, const char *path)
+{
+    const off_t size = sizeof(hello_data) - 1;
+    pthread_t reader, seeker;
+    int fd = open(path, O_RDONLY), other = open(path, O_RDONLY);
+    if (fd < 0 || other < 0 || lseek(other, 3, SEEK_SET) != 3)
+        die("open(seek files)");
+    seek_ctx_t seek = {.fd = fd};
+    atomic_store(&ctx->saw_release, 0);
+    ctx->stall_read_once = 1;
+    start_thread(&reader, stalled_read_main, &fd);
+    while (!atomic_load(&ctx->stalled_read_active))
+        usleep(1000);
+    int before = atomic_load(&ctx->getattrs);
+    start_thread(&seeker, seek_end_main, &seek);
+    usleep(100000);
+    if (dup2(other, fd) < 0)
+        die("dup2(seek file)");
+    usleep(50000);
+    bool waited = atomic_load(&ctx->getattrs) == before;
+    bool held = !atomic_load(&ctx->saw_release);
+
+    atomic_store(&ctx->grown, 9);
+    uint64_t unique = ctx->pending_read_unique;
+    ctx->pending_read_unique = 0;
+    ctx->stall_read_once = 0;
+    ctx->stalled_read_active = 0;
+    if (reply_frame(ctx->fusefd, unique, 0, hello_data, size) < 0)
+        exit(1);
+    pthread_join(reader, NULL);
+    pthread_join(seeker, NULL);
+    atomic_store(&ctx->grown, 0);
+    for (int i = 0; i < 1000 && !atomic_load(&ctx->saw_release); i++)
+        usleep(1000);
+    held = held && atomic_load(&ctx->saw_release);
+    off_t moved = lseek(other, 0, SEEK_CUR);
+    close(fd);
+    close(other);
+    if (!waited || !held || seek.got != size + 9 || moved != 3) {
+        fprintf(stderr,
+                "SEEK_END behind a read gave %lld, new file at %lld, "
+                "waited %d, released last %d\n",
+                (long long) seek.got, (long long) moved, waited, held);
+        return 1;
+    }
+    return 0;
+}
+
+/* While a seek waits for the size, a signal does not fail it, and another file
+ * put on its descriptor does not take the seek.
+ */
+static int test_seek_waits(daemon_ctx_t *ctx, const char *path, int keep)
+{
+    const off_t size = sizeof(hello_data) - 1;
+    pthread_t seeker;
+    seek_ctx_t seek = {.fd = dup(keep)};
+    int other = open(path, O_RDONLY);
+    if (seek.fd < 0 || other < 0 || lseek(keep, 0, SEEK_SET) != 0 ||
+        lseek(other, 3, SEEK_SET) != 3)
+        die("open(seek files)");
+    got_usr1 = 0;
+    atomic_store(&ctx->stall_getattr, 1);
+    start_thread(&seeker, seek_end_main, &seek);
+    while (!atomic_load(&ctx->pending_getattr))
+        usleep(1000);
+    if (dup2(other, seek.fd) < 0)
+        die("dup2(seek file)");
+    pthread_kill(seeker, SIGUSR1);
+    pthread_join(seeker, NULL);
+    bool ok = seek.got == size && got_usr1 &&
+              lseek(keep, 0, SEEK_CUR) == size &&
+              lseek(other, 0, SEEK_CUR) == 3;
+    close(seek.fd);
+    close(other);
+    if (!ok) {
+        fprintf(stderr, "interrupted SEEK_END gave %lld (errno=%d)\n",
+                (long long) seek.got, seek.err);
+        return 1;
+    }
+    return 0;
+}
+
+/* A size that off_t cannot hold is an error, not a negative size. */
+static int test_size_overflow(daemon_ctx_t *ctx, int fd)
+{
+    static const int whence[] = {SEEK_END, SEEK_DATA, SEEK_HOLE};
+    struct stat st;
+    atomic_store(&ctx->grown, INT64_MAX);
+    bool ok = fstat(fd, &st) < 0 && errno == EIO;
+    for (int i = 0; i < 3; i++)
+        ok = lseek(fd, 1, whence[i]) < 0 && errno == EIO && ok;
+    atomic_store(&ctx->grown, 0);
+    if (!ok)
+        fprintf(stderr, "expected EIO for a size above INT64_MAX\n");
+    return ok ? 0 : 1;
+}
+
 static int test_file_access(fuse_env_t *env, const char *mount_dir)
 {
     struct stat st;
@@ -595,6 +790,10 @@ static int test_file_access(fuse_env_t *env, const char *mount_dir)
     }
     close(dupfd);
 
+    if (test_seek_data(&env->ctx, fd) ||
+        test_seek_after_read(&env->ctx, hello_path) ||
+        test_seek_waits(&env->ctx, hello_path, fd))
+        return 1;
     if (lseek(fd, 0, SEEK_SET) < 0)
         die("lseek(fuse-file)");
     env->ctx.stall_read_once = 1;
@@ -664,6 +863,8 @@ static int test_file_access(fuse_env_t *env, const char *mount_dir)
                 errno);
         return 1;
     }
+    if (test_size_overflow(&env->ctx, fd))
+        return 1;
     close(fd);
 
     return 0;

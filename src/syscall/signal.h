@@ -412,6 +412,11 @@ void signal_refresh_pending_hint(void);
 int signal_pending(void);
 bool signal_pending_interruption(bool *restart_out);
 
+/* True when an unblocked signal is pending whose default action ends the
+ * process.
+ */
+bool signal_pending_fatal(void);
+
 /* True when a signal that reaches the guest is pending for the calling thread,
  * with a process-directed one moved into this thread's private set first. A
  * wait that several threads leave on one broadcast uses this instead of

@@ -1347,15 +1347,18 @@ typedef struct {
     uint64_t size;   /* Size in bytes */
 } used_region_t;
 
-/* Room for every region guest_get_used_regions can list, plus one spare: 15
- * regions, with the image, the stack and the span below the image split around
- * the mmap RX range. The span above the image starts at the break, so it is not
- * split when the image is. The fork fails when the spare is used, since a full
- * array may have dropped a region. check_capacity in
- * tests/test-used-regions-host.c lists all 15 and fails at any other count: add
+/* Room for every region guest_get_used_regions can list, plus one spare. The 20
+ * regions are the page-table pool, the vDSO page, the shim's code and its data
+ * (4), four ranges above interp_base (8), the image, the stack and the span
+ * below the image, each split in two around the mmap RX range (14), the span
+ * above the image, which starts at the break and so is not split when the image
+ * is (15), the span above mmap_limit (16), the mmap RW and RX ranges (18), and
+ * the Rosetta image and kbuf (20). The fork fails when the spare is used, since
+ * a full array may have dropped a region. check_capacity in
+ * tests/test-used-regions-host.c lists all 20 and fails at any other count: add
  * a new region there too, so that make check fails before a fork does.
  */
-#define MAX_USED_REGIONS 16
+#define MAX_USED_REGIONS 21
 
 /* Enumerate used memory regions for fork state transfer. Writes up to max
  * entries into out[] and drops the rest, so a return value of max may mean a

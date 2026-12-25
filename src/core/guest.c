@@ -46,6 +46,7 @@
 #include "proved/align.h"
 #include "proved/gva.h"
 #include "core/startup-trace.h"
+#include "core/vdso.h"
 #include "debug/log.h"
 #include "utils.h"
 #include "syscall/linux-wire.h" /* LINUX_MAP_*, LINUX_PROT_* */
@@ -2065,6 +2066,52 @@ static int append_span_outside_rx(const guest_t *g,
     return append_span(out, n, max, span, MAX(floor, g->mmap_rx_next));
 }
 
+/* How many ranges append_above_infra can append. */
+#define ABOVE_INFRA_SPANS 4
+
+/* Append what is mapped at interp_base or above: the dynamic linker, which is
+ * loaded there, and fixed mappings above it, which no mark covers. Mappings
+ * less than 2 MiB apart share a range, which keeps the linker's segments
+ * together. The last range takes all that is left, gaps included.
+ *
+ * A Rosetta high-VA region does not count, since its bytes are in the mmap
+ * area, nor does a reservation that was never accessible, since it holds none.
+ *
+ * A stale region table may have lost a mapping, so all of [interp_base,
+ * guest_size) is one range then, nearly 4 GiB of it zeros.
+ *
+ * Returns the new region count.
+ */
+static int append_above_infra(const guest_t *g,
+                              used_region_t *out,
+                              int n,
+                              int max)
+{
+    if (g->regions_tracker_stale) {
+        const guest_span_t all = {g->interp_base, g->guest_size};
+        return append_span(out, n, max, &all, 0);
+    }
+
+    guest_span_t span = {0};
+    int left = ABOVE_INFRA_SPANS;
+    for (int i = guest_region_first_end_above(g, g->interp_base);
+         i < g->nregions && g->regions[i].start < g->guest_size; i++) {
+        const guest_region_t *r = &g->regions[i];
+        if (r->gpa_base != r->start ||
+            (r->prot == LINUX_PROT_NONE && !r->touched))
+            continue;
+        if (left > 1 && span.end && r->start >= span.end + BLOCK_2MIB) {
+            n = append_span(out, n, max, &span, 0);
+            span.end = 0;
+            left--;
+        }
+        if (!span.end)
+            span.start = MAX(r->start, g->interp_base);
+        span.end = MIN(r->end, g->guest_size);
+    }
+    return append_span(out, n, max, &span, 0);
+}
+
 int guest_get_used_regions(const guest_t *g,
                            unsigned int shim_size,
                            used_region_t *out,
@@ -2076,6 +2123,13 @@ int guest_get_used_regions(const guest_t *g,
     if (n < max && g->pt_pool_next > g->pt_pool_base) {
         out[n].offset = g->pt_pool_base;
         out[n].size = g->pt_pool_next - g->pt_pool_base;
+        n++;
+    }
+
+    /* The vDSO page, which no span covers */
+    if (n < max) {
+        out[n].offset = VDSO_BASE;
+        out[n].size = VDSO_SIZE;
         n++;
     }
 
@@ -2092,6 +2146,8 @@ int guest_get_used_regions(const guest_t *g,
         out[n].size = BLOCK_2MIB;
         n++;
     }
+
+    n = append_above_infra(g, out, n, max);
 
     /* ELF + brk region: from elf_load_min (set by ELF loader) to brk_current.
      * The lower bound is the actual ELF load address, not ELF_DEFAULT_BASE:

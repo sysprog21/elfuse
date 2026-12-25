@@ -55,5 +55,30 @@ for runner in run_check run_pipe; do
     expect_result "$runner" failed-command '^match-begin$' 7 0
 done
 
+# On a host without timeout(1), the runner calls the gtimeout it finds by path,
+# also from a directory whose name the shell would expand. PATH has only a link
+# to each program that the runner starts when it is sourced.
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+# shellcheck disable=SC2016  # The name is to hold these characters.
+odd="$tmp/"'a $HOME `b` "c" \d'
+mkdir "$odd" "$tmp/bin"
+printf '#!/bin/sh\necho "gtimeout $*"\n' > "$odd/gtimeout"
+chmod +x "$odd/gtimeout"
+for name in date dirname; do
+    file="$(type -P "$name")" && ln -s "$file" "$tmp/bin/$name"
+done
+checks=$((checks + 1))
+# shellcheck disable=SC2016  # Expanded by the child bash.
+output="$(PATH="$odd:$tmp/bin" "$BASH" -c '. "$1" && timeout 5 true' bash \
+    "$SCRIPT_DIR/lib/test-runner.sh" 2>&1)" || true
+if [ "$output" = "gtimeout 5 true" ]; then
+    echo "PASS: gtimeout in a directory with shell characters"
+else
+    printf 'FAIL: gtimeout in a directory with shell characters\n%s\n' \
+        "$output" >&2
+    failures=$((failures + 1))
+fi
+
 printf 'test-runner: %s checks, %s failures\n' "$checks" "$failures"
 [ "$failures" -eq 0 ]

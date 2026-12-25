@@ -43,7 +43,10 @@ uint64_t vdso_build(guest_t *g);
  * observe an odd seq and bail without blocking; trampoline readers detect
  * mid-write tearing via their own LDAR snapshot/recheck. Callers
  * (sys_clock_gettime / sys_gettimeofday) only need to invoke this when an SVC
- * trap from the vDSO trampoline carries a trustworthy guest CNTVCT in X9.
+ * trap comes from the vDSO trampoline. guest_cntvct is the counter read right
+ * after the host clocks, so that the anchor is never ahead of them. A sample
+ * that is older than the stored anchor, by less than the age cap, changes
+ * nothing.
  *
  * Overflow invariant: this function, the trampoline math, and
  * vdso_realtime_drift_exceeded all depend on VDSO_ANCHOR_AGE_SHIFT == 22
@@ -62,10 +65,10 @@ void vdso_seed_anchor(guest_t *g,
                       int64_t real_nsec);
 
 /* GVA at which the trampoline's svc_fallback issues its SVC. Used by
- * sys_clock_gettime to verify a clock_gettime trap actually came from the vDSO
- * fallback path (and thus carries a guest-frame CNTVCT in X9) versus an
- * unrelated raw syscall(SYS_clock_gettime, ...). The trap returns to SVC_PC
- * + 4, so callers compare ELR_EL1 against that.
+ * sys_clock_gettime to tell a trap from that SVC from an unrelated raw
+ * syscall(SYS_clock_gettime, ...). X9 then holds the trampoline's CNTVCT read,
+ * as a hint only, because a guest can branch to the SVC with any X9. The trap
+ * returns to SVC_PC + 4, so callers compare ELR_EL1 against that.
  */
 uint64_t vdso_clock_gettime_svc_pc(void);
 uint64_t vdso_gettimeofday_svc_pc(void);
@@ -86,10 +89,10 @@ bool vdso_anchor_is_seeded(guest_t *g);
 void vdso_attention_or(guest_t *g, uint32_t bits);
 void vdso_attention_and(guest_t *g, uint32_t mask);
 
-/* True iff the anchor is currently stable AND (current_cntvct - anchor_cntvct)
- * has exceeded the trampoline's age cap. The host uses this with a
- * freshly-sampled CNTVCT to decide whether to publish a refresh through
- * vdso_seed_anchor.
+/* True iff the anchor is currently stable AND current_cntvct is at least the
+ * trampoline's age cap away from anchor_cntvct, on either side. The host uses
+ * this with a freshly-sampled CNTVCT to decide whether to publish a refresh
+ * through vdso_seed_anchor.
  */
 bool vdso_anchor_age_exceeded(guest_t *g, uint64_t current_cntvct);
 

@@ -41,6 +41,7 @@ ELFUSE_HOST_NOFILE_MIN ?= $(shell bash "$(CURDIR)/tests/test-config.sh" --host-n
         test-casefold-walk-host test-absock-names-host \
         test-wakeup-pipe-host test-guest-env-host \
         test-usb-desc-host test-usbdev-urb-host test-elf-headers-host \
+        test-vdso-anchor-host \
         test-sysroot-name-unique \
         test-sysroot-name-relative \
         test-nosysroot-literal-names test-sysroot-outside-names \
@@ -279,6 +280,7 @@ CHECK_HOST_UNIT_BINS := $(addprefix $(BUILD_DIR)/, \
         test-dynamic-array-host test-string-builder-host \
         test-wakeup-pipe-host test-guest-env-host \
         test-usb-desc-host test-usbdev-urb-host test-elf-headers-host \
+        test-vdso-anchor-host \
         test-gdbstub-host)
 
 # Lanes shared by check and check-sanitizer, in execution order: the host
@@ -304,6 +306,7 @@ $(call run-host-unit,test-guest-env-host,guest environment merge cross product)
 $(call run-host-unit,test-usb-desc-host,USB descriptor blob walk unit test)
 $(call run-host-unit,test-usbdev-urb-host,usbdevfs URB bookkeeping unit test)
 $(call run-host-unit,test-elf-headers-host,ELF header validation unit test)
+$(call run-host-unit,test-vdso-anchor-host,vDSO clock anchor order unit test)
 $(call run-host-unit,test-gdbstub-host,buffered GDB session regression)
 $(call run-lane,test-path-fold,one answer per object however its path is spelled)
 $(call run-lane,test-usb-sysfs,synthetic USB tree contract)
@@ -2699,6 +2702,10 @@ test-usbdev-urb-host: $(BUILD_DIR)/test-usbdev-urb-host
 ## Run the ELF header validation host unit test
 test-elf-headers-host: $(BUILD_DIR)/test-elf-headers-host
 	$(BUILD_DIR)/test-elf-headers-host
+
+## Run the vDSO clock anchor order host unit test
+test-vdso-anchor-host: $(BUILD_DIR)/test-vdso-anchor-host
+	$(BUILD_DIR)/test-vdso-anchor-host
 
 # Wakeup pipe concurrency unit test. Only a -fsanitize=thread build carries a
 # race detector, so check-sanitizer is where this lane has its full weight.

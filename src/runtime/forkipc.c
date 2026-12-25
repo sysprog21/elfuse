@@ -1062,9 +1062,7 @@ static void *thread_create_and_run(void *arg)
      */
     pthread_mutex_t *tlock = thread_get_lock();
     pthread_mutex_lock(tlock);
-    t->vcpu = vcpu;
-    t->vcpu_valid = true;
-    t->vexit = vexit;
+    thread_set_vcpu(t, vcpu, vexit);
 
     /* A PTRACE_INTERRUPT that raced this bring-up (arrived before the handle
      * was published) recorded a pending request it could not deliver via
@@ -1473,9 +1471,7 @@ static void *vm_clone_thread_run(void *arg)
      */
     pthread_mutex_t *tlock = thread_get_lock();
     pthread_mutex_lock(tlock);
-    t->vcpu = vcpu;
-    t->vcpu_valid = true;
-    t->vexit = vexit;
+    thread_set_vcpu(t, vcpu, vexit);
 
     /* Deliver a PTRACE_INTERRUPT that raced bring-up; see
      * thread_create_and_run. vm-clone children are the usual ptrace targets.

@@ -17,10 +17,10 @@
  * the bootstrap), looks up the host-published anchor in the vvar (seq,
  * anchor_cntvct, anchor_mono_sec/nsec, anchor_real_sec/nsec), and interpolates
  * the requested clock from the CNTVCT delta. The vvar is seeded on the first
- * clock_gettime SVC fallback, gated on ELR_EL1 == svc_fallback_pc + 4 so an
- * unrelated raw syscall(SYS_clock_gettime, ...) cannot poison the anchor from
- * an arbitrary X9 value. A Linux-style seqlock (see the vvar layout block
- * below) keeps concurrent publishers and readers race-free.
+ * clock_gettime SVC fallback, gated on ELR_EL1 == svc_fallback_pc + 4: only
+ * there does X9 hold the trampoline's counter read, and a nonzero X9 shows that
+ * the vCPU can read the counter at EL0. A Linux-style seqlock (see the vvar
+ * layout block below) keeps concurrent publishers and readers race-free.
  *
  * Anchor-age cap: the time trampolines refuse to interpolate once (cntvct -
  * anchor_cntvct) exceeds 2**22 cycles (~0.175 s at 24 MHz). That forces an SVC
@@ -160,7 +160,7 @@ static uint8_t *vdso_host_page(guest_t *g)
  * read into X9. Layout:
  *   +0   uint32 seq (Linux-style seqlock counter; see state machine below)
  *   +4   uint32 attention (host mirrors shim attention bits; nonzero -> SVC)
- *   +8   uint64 anchor_cntvct (guest frame, written by host from X9)
+ *   +8   uint64 anchor_cntvct (guest frame, read by host after its clocks)
  *   +16  uint64 anchor_mono_sec  (CLOCK_MONOTONIC anchor)
  *   +24  uint64 anchor_mono_nsec
  *   +32  uint64 anchor_real_sec  (CLOCK_REALTIME anchor)
@@ -224,8 +224,8 @@ static uint8_t *vdso_host_page(guest_t *g)
  * (svc_fallback opens at instruction 39 of 42, i.e. byte 0x9C; the SVC is the
  * second instruction of the fallback, at byte 0xA0). The host's
  * sys_clock_gettime uses this value to gate vvar seeding: only a trap whose
- * ELR_EL1 equals SVC_PC + 4 came from the trampoline and may carry a
- * trustworthy CNTVCT in X9.
+ * ELR_EL1 equals SVC_PC + 4 came from the trampoline and has its CNTVCT read in
+ * X9.
  */
 #define VDSO_CLOCK_GETTIME_SVC_PC (TEXT_OFF_GETTIME + 0xA0)
 
@@ -602,8 +602,8 @@ static uint32_t enc_cmp_w_reg(unsigned rn, unsigned rm)
  *
  * Layout (42 instructions, 0xA8 bytes):
  *
- *   0x00  mrs  x9, cntvct_el0           ; always read first; x9 stays live
- *                                       ; to feed host CNTVCT to fallback SVC
+ *   0x00  mrs  x9, cntvct_el0           ; always read first; x9 stays live:
+ *                                       ; nonzero lets the host seed at the SVC
  *   0x04  cbz  w0, .Lreal               ; clockid==0 -> CLOCK_REALTIME
  *   0x08  cmp  w0, #1                   ; clockid==1 -> CLOCK_MONOTONIC
  *   0x0C  b.ne svc_fallback              ; other clockid -> SVC
@@ -697,9 +697,10 @@ static void emit_clock_gettime_trampoline(uint32_t *code,
      * 699050666 is floor((1e9 << 24) / 24e6), the mult+shift form Linux's arm64
      * vDSO uses for CNTFRQ = 24 MHz; an LSR (~1 cycle) in place of any 64-bit
      * UDIV (~10-22 cycles on Apple Silicon). Rounding down keeps the trampoline
-     * tick slightly slower than the host so the next reseed never steps time
-     * backwards. The age cap bounds delta < 2^22, so delta * 699050666 < 2^52
-     * -- no overflow.
+     * tick slightly slower than the counter, so rounding never makes the next
+     * reseed step time backwards. A host clock that macOS slows below the
+     * counter's speed still does. The age cap bounds delta < 2^22, so delta *
+     * 699050666 < 2^52, so it cannot overflow.
      */
     code[22] = enc_movz_x(7, 0xAAAA);
     code[23] = enc_movk_x_lsl16(7, 0x29AA); /* w7 = 699050666     */
@@ -1280,6 +1281,18 @@ void vdso_seed_anchor(guest_t *g,
                                                  memory_order_relaxed))
         return; /* lost the race against another publisher */
 
+    /* Another thread can publish a newer anchor between this caller's sample
+     * and here. Keep it: going back to an older one could step CLOCK_MONOTONIC
+     * back, or bring back the CLOCK_REALTIME from before a host clock step. The
+     * field cannot change while this writer holds the odd generation.
+     */
+    _Atomic uint64_t *vvar64 = (_Atomic uint64_t *) vvar;
+    if (guest_cntvct < atomic_load_explicit(&vvar64[VVAR_OFF_ANCHOR_CNTVCT / 8],
+                                            memory_order_relaxed)) {
+        atomic_store_explicit(initialized, reserve + 1u, memory_order_release);
+        return;
+    }
+
     /* Store-store barrier between the CAS-bump (odd publish) and the RELAXED
      * field stores. ARMv8 is not multi-copy atomic without barriers: another
      * CPU could otherwise observe a field store before the odd seq becomes
@@ -1297,7 +1310,6 @@ void vdso_seed_anchor(guest_t *g,
      * well-defined under the C abstract machine even though the compiler will
      * lower them to ordinary aligned 64-bit stores.
      */
-    _Atomic uint64_t *vvar64 = (_Atomic uint64_t *) vvar;
     atomic_store_explicit(&vvar64[VVAR_OFF_ANCHOR_CNTVCT / 8], guest_cntvct,
                           memory_order_relaxed);
     atomic_store_explicit(&vvar64[VVAR_OFF_ANCHOR_MONO_SEC / 8],
@@ -1444,7 +1456,7 @@ bool vdso_anchor_age_exceeded(guest_t *g, uint64_t current_cntvct)
     if (!vvar_snapshot_anchor(page, &a))
         return false;
     if (current_cntvct < a.cntvct)
-        return true;
+        return false; /* another thread published a newer anchor */
     return (current_cntvct - a.cntvct) >> VDSO_ANCHOR_AGE_SHIFT;
 }
 
@@ -1467,7 +1479,7 @@ bool vdso_realtime_drift_exceeded(guest_t *g,
     if (!vvar_snapshot_anchor(page, &a))
         return false;
     if (current_cntvct < a.cntvct)
-        return true;
+        return false; /* another thread published a newer anchor */
 
     /* An anchor past the age cap also needs a refresh, so declare drift up
      * front. Short-circuiting here also keeps the mult below uint64 even if a

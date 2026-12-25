@@ -162,6 +162,11 @@ hv_return_t hv_vcpu_get_simd_fp_reg(hv_vcpu_t vcpu,
 hv_return_t hv_vcpu_set_simd_fp_reg(hv_vcpu_t vcpu,
                                     hv_simd_fp_reg_t reg,
                                     hv_simd_fp_uchar16_t value);
+/*@
+  requires \valid(vtimer_offset);
+  assigns *vtimer_offset;
+ */
+hv_return_t hv_vcpu_get_vtimer_offset(hv_vcpu_t vcpu, uint64_t *vtimer_offset);
 hv_return_t hv_vcpu_set_trap_debug_exceptions(hv_vcpu_t vcpu, int value);
 hv_return_t hv_vm_map(void *addr,
                       hv_ipa_t ipa,

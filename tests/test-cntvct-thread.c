@@ -9,13 +9,24 @@
  * this test verifies worker vCPUs created by clone(CLONE_THREAD) and by
  * clone(CLONE_VM) get the same virtual-counter configuration as the bootstrap
  * vCPU.
+ *
+ * The vDSO clock counts on from an anchor, a counter value paired with a time.
+ * The last cases check that it does not step back when elfuse renews the
+ * anchor.
  */
 
+#include <elf.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
+#include <stdbool.h>
 #include <stdint.h>
+#include <string.h>
+#include <sys/auxv.h>
+#include <sys/syscall.h>
+#include <sys/time.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "test-harness.h"
@@ -25,6 +36,20 @@
 #endif
 
 int passes = 0, fails = 0;
+
+/* elfuse's vDSO clock falls back to the system call when its anchor is this
+ * many counter ticks old, about 0.17 s at the 24 MHz of Apple hardware. This is
+ * elfuse's own limit, so it does not follow the counter frequency.
+ */
+#define MAX_ANCHOR_AGE_TICKS (1ULL << 22)
+
+/* Longer than an anchor lives. Sleep instead of waiting for the counter, which
+ * may read 0 when EL0 cannot access it.
+ */
+#define ANCHOR_EXPIRY_US 200000
+
+/* See test_vdso_anchor. */
+#define MAX_AHEAD_NS 1500
 
 typedef struct {
     uint64_t first;
@@ -36,6 +61,29 @@ static inline uint64_t read_cntvct(void)
     uint64_t value;
     __asm__ volatile("mrs %0, cntvct_el0" : "=r"(value));
     return value;
+}
+
+/* The counter runs at 24 MHz on Apple hardware and at 62.5 MHz or 1 GHz on an
+ * emulated QEMU machine.
+ */
+static inline uint64_t ticks_per_ms(void)
+{
+    uint64_t frequency;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(frequency));
+    return frequency / 1000;
+}
+
+/* elfuse names itself as the builder of the kernel. */
+static bool running_on_elfuse(void)
+{
+    char version[256] = "";
+    FILE *f = fopen("/proc/version", "r");
+    if (!f)
+        return false;
+    bool found = fgets(version, sizeof(version), f) &&
+                 strstr(version, "(elfuse@elfuse)");
+    fclose(f);
+    return found;
 }
 
 static void expect_timer_sample(const char *label, const timer_sample_t *sample)
@@ -139,6 +187,148 @@ static void test_physical_counter(void)
                 "the read did not end the child with SIGILL");
 }
 
+static int64_t timespec_ns(const struct timespec *ts)
+{
+    return (int64_t) ts->tv_sec * 1000000000 + ts->tv_nsec;
+}
+
+typedef int (*clock_gettime_fn)(clockid_t, struct timespec *);
+typedef int (*gettimeofday_fn)(struct timeval *, void *);
+
+/* Static glibc before 2.31 does not set up its vDSO pointers, so
+ * clock_gettime() in this binary can be the system call. Find the vDSO function
+ * in the image itself.
+ */
+static void *find_vdso_function(const char *name)
+{
+    uintptr_t base = getauxval(AT_SYSINFO_EHDR);
+    if (!base)
+        return NULL;
+
+    const Elf64_Ehdr *ehdr = (const Elf64_Ehdr *) base;
+    const Elf64_Shdr *shdr = (const Elf64_Shdr *) (base + ehdr->e_shoff);
+    for (int i = 0; i < ehdr->e_shnum; i++) {
+        if (shdr[i].sh_type != SHT_DYNSYM)
+            continue;
+        const Elf64_Sym *sym = (const Elf64_Sym *) (base + shdr[i].sh_offset);
+        const char *str =
+            (const char *) (base + shdr[shdr[i].sh_link].sh_offset);
+        for (size_t n = 0; n < shdr[i].sh_size / sizeof(*sym); n++)
+            if (!strcmp(str + sym[n].st_name, name))
+                return (void *) (base + sym[n].st_value);
+    }
+    return NULL;
+}
+
+/* elfuse answers getpid inside the guest, except while it traces the calls
+ * (--verbose) or owes a thread a ptrace stop. The vDSO clock then makes the
+ * system call each time too, so a slow getpid shows that a slow clock read says
+ * nothing about the anchor.
+ */
+static bool vdso_clock_disabled(uint64_t fastest_syscall)
+{
+    uint64_t fastest = UINT64_MAX;
+    for (int i = 0; i < 100; i++) {
+        uint64_t start = read_cntvct();
+        syscall(SYS_getpid);
+        uint64_t ticks = read_cntvct() - start;
+        if (ticks < fastest)
+            fastest = ticks;
+    }
+    return fastest >= fastest_syscall / 4;
+}
+
+/* An anchor that pairs a time with an older counter value runs ahead of the
+ * system clock, and the clock steps back when elfuse renews it. elfuse does so
+ * at the first vDSO call after MAX_ANCHOR_AGE_TICKS. Each round lets the named
+ * function make a new anchor, then reads the vDSO clock and the system call in
+ * turn: the system call must not return an earlier time.
+ *
+ * MAX_AHEAD_NS is 1 us because macOS returns whole microseconds, plus 0.5 us
+ * because the vDSO clock gets ahead of a host clock that macOS slows, by up to
+ * 500 ppm, to correct the time. That error grows with the age of the anchor, so
+ * a pair counts only when it ended within 1 ms of the start of the round.
+ *
+ * Without a new anchor the vDSO function makes the system call itself, and the
+ * two always agree. So on elfuse the first clock read of a round, right after
+ * the named function, has to be much faster than a system call. One fast read
+ * in all rounds is enough, because elfuse drops an anchor when the host pauses
+ * while it is made.
+ */
+static void test_vdso_anchor(const char *label, bool use_gettimeofday)
+{
+    TEST(label);
+
+    clock_gettime_fn vdso_clock_gettime =
+        (clock_gettime_fn) find_vdso_function("__kernel_clock_gettime");
+    gettimeofday_fn vdso_gettimeofday =
+        (gettimeofday_fn) find_vdso_function("__kernel_gettimeofday");
+    if (!vdso_clock_gettime || !vdso_gettimeofday) {
+        FAIL("vDSO function not found");
+        return;
+    }
+
+    const uint64_t max_compare_ticks = ticks_per_ms();
+    uint64_t fastest_first_read = UINT64_MAX, fastest_syscall = UINT64_MAX;
+    int64_t worst = INT64_MIN;
+    for (int round = 0; round < 6; round++) {
+        struct timespec vdso, sys;
+        struct timeval tv;
+        usleep(ANCHOR_EXPIRY_US);
+
+        uint64_t start = read_cntvct();
+        int err = use_gettimeofday ? vdso_gettimeofday(&tv, NULL)
+                                   : vdso_clock_gettime(CLOCK_MONOTONIC, &vdso);
+        for (int i = 0; err == 0 && i < 1000; i++) {
+            uint64_t t0 = read_cntvct();
+            err = vdso_clock_gettime(CLOCK_MONOTONIC, &vdso);
+            uint64_t t1 = read_cntvct();
+            if (err == 0)
+                err = (int) syscall(SYS_clock_gettime, CLOCK_MONOTONIC, &sys);
+            uint64_t t2 = read_cntvct();
+            if (err != 0)
+                break;
+            if (i == 0 && t1 - t0 < fastest_first_read)
+                fastest_first_read = t1 - t0;
+            if (t2 - t1 < fastest_syscall)
+                fastest_syscall = t2 - t1;
+            /* A pause before or inside the pair makes it too late to count. */
+            if (t2 - start > max_compare_ticks)
+                break;
+            int64_t ahead = timespec_ns(&vdso) - timespec_ns(&sys);
+            if (ahead > worst)
+                worst = ahead;
+        }
+        if (err != 0) {
+            FAIL("a clock call failed");
+            return;
+        }
+    }
+
+    if (worst > MAX_AHEAD_NS) {
+        char msg[96];
+        snprintf(msg, sizeof(msg), "vDSO clock is ahead by %lld ns",
+                 (long long) worst);
+        FAIL(msg);
+    } else if (running_on_elfuse() &&
+               fastest_first_read >= fastest_syscall / 4) {
+        if (vdso_clock_disabled(fastest_syscall)) {
+            printf("SKIP: --verbose or ptrace turns the vDSO clock off\n");
+            return;
+        }
+        char msg[96];
+        snprintf(msg, sizeof(msg),
+                 "no new anchor: first read %llu ticks, system call %llu",
+                 (unsigned long long) fastest_first_read,
+                 (unsigned long long) fastest_syscall);
+        FAIL(msg);
+    } else if (worst == INT64_MIN) {
+        printf("SKIP: every round was paused right after the new anchor\n");
+    } else {
+        PASS();
+    }
+}
+
 int main(void)
 {
     printf("test-cntvct-thread: EL0 timer cloned vCPU tests\n\n");
@@ -147,6 +337,8 @@ int main(void)
     test_clone_thread_vcpu_timers();
     test_clone_vm_vcpu_timers();
     test_physical_counter();
+    test_vdso_anchor("clock_gettime makes an anchor that is not ahead", false);
+    test_vdso_anchor("gettimeofday makes an anchor that is not ahead", true);
 
     SUMMARY("test-cntvct-thread");
     return fails ? 1 : 0;

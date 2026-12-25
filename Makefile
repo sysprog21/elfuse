@@ -245,6 +245,12 @@ $(BUILD_DIR)/test-elf-headers-host: $(BUILD_DIR)/test-elf-headers-host.o \
 	@echo "  LD      $@"
 	$(Q)$(CC) $(CFLAGS) -o $@ $^
 
+## Build the vDSO clock anchor order host test (native macOS binary)
+$(BUILD_DIR)/test-vdso-anchor-host: $(BUILD_DIR)/test-vdso-anchor-host.o \
+		$(BUILD_DIR)/core/vdso.o $(BUILD_DIR)/debug/log.o | $(BUILD_DIR)
+	@echo "  LD      $@"
+	$(Q)$(CC) $(CFLAGS) -o $@ $^
+
 ## Build the teardown live-worker accounting host unit test (native macOS binary)
 # Links the in-tree thread.o so the real thread_destroy_all_vcpus logic runs.
 # It drives only the worker branches (main vCPU passed as not-valid), so no

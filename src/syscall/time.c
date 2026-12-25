@@ -12,6 +12,7 @@
 #include <errno.h>
 #include <stdbool.h>
 #include <time.h>
+#include <mach/mach_time.h>
 #include <sys/resource.h>
 #include <sys/time.h>
 
@@ -376,6 +377,54 @@ int64_t sys_clock_getres(guest_t *g, int clockid, uint64_t tp_gva)
     return 0;
 }
 
+/* Most samples take 1 or 2 ticks, and a longer one was interrupted. 24 ticks
+ * are 1 us, the resolution of the macOS clocks.
+ */
+#define ANCHOR_SAMPLE_MAX_TICKS 24
+
+/* The host clocks and the counter that the guest sees in CNTVCT_EL0. */
+typedef struct {
+    struct timespec real, mono;
+    uint64_t cntvct;
+} anchor_sample_t;
+
+/* Sample both host clocks and then the counter, for a new vDSO anchor.
+ *
+ * The counter comes last, so an anchor is never ahead of the host clocks: the
+ * guest would see time step back at the next anchor. It is behind them by the
+ * time between the reads, so CLOCK_MONOTONIC, which must not step back, is read
+ * right before the counter, and nothing else runs in between.
+ *
+ * Returns false when there is no usable sample. The next vDSO call then traps
+ * and tries again.
+ */
+static bool anchor_sample(anchor_sample_t *s)
+{
+    if (!current_thread->vtimer_offset_valid)
+        return false;
+
+    uint64_t start = mach_absolute_time();
+    if (clock_gettime(CLOCK_REALTIME, &s->real) < 0 ||
+        clock_gettime(CLOCK_MONOTONIC, &s->mono) < 0)
+        return false;
+    uint64_t end = mach_absolute_time();
+
+    s->cntvct = end - current_thread->vtimer_offset;
+    return end - start <= ANCHOR_SAMPLE_MAX_TICKS;
+}
+
+/* Publish when the vvar is unseeded, has aged out, or has drifted relative to
+ * the freshly-sampled REALTIME (catches macOS NTP steps).
+ */
+static void anchor_publish(guest_t *g, const anchor_sample_t *s)
+{
+    if (!vdso_anchor_is_seeded(g) || vdso_anchor_age_exceeded(g, s->cntvct) ||
+        vdso_realtime_drift_exceeded(g, s->cntvct, s->real.tv_sec,
+                                     s->real.tv_nsec))
+        vdso_seed_anchor(g, s->cntvct, s->mono.tv_sec, s->mono.tv_nsec,
+                         s->real.tv_sec, s->real.tv_nsec);
+}
+
 int64_t sys_clock_gettime(guest_t *g, int clockid, uint64_t tp_gva)
 {
     int mac_clockid = translate_clockid(clockid);
@@ -384,14 +433,12 @@ int64_t sys_clock_gettime(guest_t *g, int clockid, uint64_t tp_gva)
 
     /* When the trap came from the __kernel_clock_gettime vDSO svc_fallback, the
      * trampoline parked the guest's CNTVCT_EL0 read in X9 before SVC, and
-     * ELR_EL1 holds SVC_PC + 4. Use X9 to seed (or refresh) the vvar anchor so
-     * subsequent calls hit the fast path. Reject any other trap: X9 would then
-     * be arbitrary guest state and seeding from it would poison the anchor.
+     * ELR_EL1 holds SVC_PC + 4. Seed (or refresh) the vvar anchor then so
+     * subsequent calls hit the fast path. A zero in X9 means that this vCPU
+     * cannot read the counter at EL0 and has no use for an anchor.
      *
-     * Order matters: read X9 first, then sample host wall clocks back-to-back,
-     * then write the guest result and seed. Sampling host clocks before
-     * checking X9 would bake a permanent positive bias into the anchor from the
-     * HVF round-trip in the seeding gate.
+     * Order matters: check the trap first, then sample the host clocks and the
+     * counter back-to-back, then write the guest result and seed.
      */
     bool from_trampoline = (clockid == 0 /* CLOCK_REALTIME */ ||
                             clockid == 1 /* CLOCK_MONOTONIC */) &&
@@ -409,40 +456,20 @@ int64_t sys_clock_gettime(guest_t *g, int clockid, uint64_t tp_gva)
             from_trampoline = false;
     }
 
-    struct timespec ts;
-    if (clock_gettime(mac_clockid, &ts) < 0)
-        return linux_errno();
+    anchor_sample_t sample;
+    bool can_seed = from_trampoline && anchor_sample(&sample);
 
-    /* Sample the OTHER clockid back-to-back so both anchor pairs reflect
-     * roughly the same host moment. If the second clock_gettime fails
-     * (defensive; unreachable on macOS), skip seeding rather than fail the
-     * user's request.
-     */
-    struct timespec ts_other;
-    bool can_seed = false;
-    if (from_trampoline) {
-        int other_mac = (clockid == 1) ? CLOCK_REALTIME : CLOCK_MONOTONIC;
-        if (clock_gettime(other_mac, &ts_other) == 0)
-            can_seed = true;
-    }
+    struct timespec ts;
+    if (can_seed)
+        ts = (clockid == 1) ? sample.mono : sample.real;
+    else if (clock_gettime(mac_clockid, &ts) < 0)
+        return linux_errno();
 
     if (guest_write_small(g, tp_gva, &ts, sizeof(ts)) < 0)
         return -LINUX_EFAULT;
 
-    if (can_seed) {
-        const struct timespec *ts_mono = (clockid == 1) ? &ts : &ts_other;
-        const struct timespec *ts_real = (clockid == 0) ? &ts : &ts_other;
-
-        /* Publish when the vvar is unseeded, has aged out, or has drifted
-         * relative to the freshly-sampled REALTIME (catches macOS NTP steps).
-         */
-        if (!vdso_anchor_is_seeded(g) ||
-            vdso_anchor_age_exceeded(g, guest_cntvct) ||
-            vdso_realtime_drift_exceeded(g, guest_cntvct, ts_real->tv_sec,
-                                         ts_real->tv_nsec))
-            vdso_seed_anchor(g, guest_cntvct, ts_mono->tv_sec, ts_mono->tv_nsec,
-                             ts_real->tv_sec, ts_real->tv_nsec);
-    }
+    if (can_seed)
+        anchor_publish(g, &sample);
 
     return 0;
 }
@@ -529,16 +556,17 @@ int64_t sys_gettimeofday(guest_t *g, uint64_t tv_gva, uint64_t tz_gva)
             from_trampoline = false;
     }
 
-    struct timeval tv;
-    if (gettimeofday(&tv, NULL) < 0)
-        return linux_errno();
+    anchor_sample_t sample;
+    bool can_seed = from_trampoline && anchor_sample(&sample);
 
-    struct timespec ts_mono;
-    struct timespec ts_real;
-    bool can_seed = false;
-    if (from_trampoline && clock_gettime(CLOCK_MONOTONIC, &ts_mono) == 0 &&
-        clock_gettime(CLOCK_REALTIME, &ts_real) == 0)
-        can_seed = true;
+    struct timeval tv;
+    if (can_seed)
+        tv = (struct timeval) {
+            .tv_sec = sample.real.tv_sec,
+            .tv_usec = (suseconds_t) (sample.real.tv_nsec / 1000),
+        };
+    else if (gettimeofday(&tv, NULL) < 0)
+        return linux_errno();
 
     linux_timeval_t ltv = {
         .tv_sec = tv.tv_sec,
@@ -558,12 +586,8 @@ int64_t sys_gettimeofday(guest_t *g, uint64_t tv_gva, uint64_t tz_gva)
             return -LINUX_EFAULT;
     }
 
-    if (can_seed && (!vdso_anchor_is_seeded(g) ||
-                     vdso_anchor_age_exceeded(g, guest_cntvct) ||
-                     vdso_realtime_drift_exceeded(
-                         g, guest_cntvct, ts_real.tv_sec, ts_real.tv_nsec)))
-        vdso_seed_anchor(g, guest_cntvct, ts_mono.tv_sec, ts_mono.tv_nsec,
-                         ts_real.tv_sec, ts_real.tv_nsec);
+    if (can_seed)
+        anchor_publish(g, &sample);
 
     return 0;
 }

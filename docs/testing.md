@@ -517,10 +517,17 @@ Eight sub-suites contribute to the 79-pass floor for the
 that floor. The runner also counts newer cases and the execfd, madvise,
 msync and mremap suites in its final result.
 
-- `tests/test-rosetta-cli.sh` (4): `rosetta-disabled-flag`,
+- `tests/test-rosetta-cli.sh` (4 baseline, 7 total): `rosetta-disabled-flag`,
   `rosetta-disabled-env`, `rosetta-gdb`, `rosetta-default` --
   command-line gating of the translator path (opt-out flag, env
   override, `--gdb` rejection, install-hint surface).
+  The three TSO cases run outside the shared floor. They skip if the
+  translator is missing or the default probe hits a known Rosetta runtime
+  error. `disabled-tso` checks the default memory model and `required-tso`
+  checks TSO readback. Unavailable TSO skips `required-tso` and `tso-exec`.
+  When both Linux compilers (`CROSS_COMPILE` prefix and `X86_64_CC`) can
+  link static pthread probes, `tso-exec` checks `prctl` on the main thread,
+  a worker and a fork child across architecture changes.
 
 - `tests/test-rosetta-failure-modes.sh` (3): `no-rosetta-flag`,
   `no-rosetta-env`, `gdb-x86_64` -- command-line rejection paths.

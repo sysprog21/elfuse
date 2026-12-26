@@ -74,6 +74,7 @@ static _Atomic uint64_t sysreg_write_count =
  * check and surfaces an install hint regardless.
  */
 static _Atomic bool rosetta_enabled = true;
+static bool tso_required; /* Written at launch before any workers exist. */
 
 /* Runtime indicator: distinct from rosetta_enabled (user opt-in). Set when the
  * active guest_t is actually running under rosetta, so callers without direct
@@ -207,6 +208,16 @@ void proc_set_rosetta_enabled(bool enabled)
 bool proc_rosetta_enabled(void)
 {
     return atomic_load_explicit(&rosetta_enabled, memory_order_relaxed);
+}
+
+void proc_set_tso_required(bool required)
+{
+    tso_required = required;
+}
+
+bool proc_tso_required(void)
+{
+    return tso_required;
 }
 
 void proc_set_rosetta_active(bool active)
@@ -5571,6 +5582,8 @@ int vcpu_run_loop_with_hooks(hv_vcpu_t vcpu,
                              int *wait_status_out,
                              const vcpu_run_hooks_t *hooks)
 {
+    const bool require_tso = proc_tso_required();
+    bool was_rosetta = false;
     int exit_code = 0;
     (void) signal_take_termination_wait_status();
     bool running = true;
@@ -5664,6 +5677,29 @@ int vcpu_run_loop_with_hooks(hv_vcpu_t vcpu,
                       (unsigned long long) iter, (unsigned long long) pc);
         }
         iter++;
+
+        /* Each new vCPU starts here. Only an architecture change on exec
+         * requires another transition. Track the image, not the hardware bit,
+         * so a failed clear warns once and a later x86-64 exec verifies again.
+         */
+        if (require_tso && g->is_rosetta != was_rosetta) {
+            was_rosetta = g->is_rosetta;
+            if (!guest_cpu_set_tso(vcpu, was_rosetta)) {
+                if (was_rosetta) {
+                    log_error(
+                        "vcpu %llu: cannot enable required TSO for the Rosetta "
+                        "Linux translator",
+                        (unsigned long long) vcpu);
+                    exit_code = 125;
+                    proc_request_exit_group(exit_code);
+                    thread_wake_all_blocked();
+                    break;
+                }
+                log_warn(
+                    "vcpu %llu: cannot verify TSO reset after AArch64 exec",
+                    (unsigned long long) vcpu);
+            }
+        }
 
         /* Main: publish progress to the watchdog. Odd while inside the guest,
          * even outside; see g_vcpu_progress.

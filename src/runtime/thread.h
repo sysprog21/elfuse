@@ -171,6 +171,11 @@ typedef struct thread_entry {
      */
     bool fork_counted;
 
+    /* Set by thread_request_kick, taken by thread_interrupt_requested. Under
+     * thread_lock.
+     */
+    bool kick_requested;
+
     /* ptrace state. Used by two-process JIT architectures: the tracer attaches
      * via PTRACE_SEIZE, then uses BRK-triggered SIGTRAP + wait4 to discover
      * untranslated code on-demand. The tracee snapshots its own vCPU registers
@@ -454,6 +459,14 @@ bool thread_destroy_all_vcpus(hv_vcpu_t main_vcpu,
  */
 void thread_interrupt_all(void);
 
+/* Ask for one more kick of the calling thread's own vCPU, which only a thread
+ * that runs no vCPU may give (proc_preempt_init). The caller wakes that thread
+ * after this returns, and it calls thread_interrupt_requested, which kicks the
+ * vCPUs that asked and no other.
+ */
+void thread_request_kick(void);
+void thread_interrupt_requested(void);
+
 /* Wake every thread parked anywhere it cannot see a teardown flag: futex
  * waiters, poll/epoll/read parks on the wakeup pipe, vCPUs inside hv_vcpu_run,
  * and the internal condvars. The four wakes are always needed together, so
@@ -527,6 +540,11 @@ void thread_resume_siblings(void);
  * Returns false if no quiesce is active.
  */
 bool thread_fork_barrier_check(void);
+
+/* Whether a fork quiesce is in progress, for a vCPU that was kicked where it
+ * cannot take the barrier. Takes thread_lock.
+ */
+bool thread_fork_barrier_armed(void);
 
 /* Hand a counted sibling's slot back to an armed fork barrier when it exits or
  * fails bring-up before reaching thread_fork_barrier_check. Caller must hold

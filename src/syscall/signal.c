@@ -239,8 +239,11 @@ host_sigbus_recovery_t *signal_host_sigbus_recovery(void)
 /* Guest ITIMER_REAL emulation. Signal emulation keeps the guest's ITIMER_REAL
  * internally rather than forwarding to the host setitimer(), because macOS
  * shares alarm() and setitimer(ITIMER_REAL) as the same underlying timer, and
- * elfuse needs alarm() for its own vCPU per-iteration timeout. The guest timer
- * is checked after each syscall in the vCPU loop via signal_check_timer().
+ * elfuse needs alarm() for its own vCPU per-iteration timeout. The other guest
+ * timers are checked after each syscall in the vCPU loop via
+ * signal_check_timer(). A guest that makes no syscall, or is parked in one,
+ * never gets there, so for ITIMER_REAL one host thread, shared by the whole
+ * process, sleeps until the expiry.
  */
 typedef struct {
     _Atomic int active;      /* Non-zero if timer is armed */
@@ -251,6 +254,32 @@ typedef struct {
 static guest_itimer_t guest_itimer;      /* ITIMER_REAL -> SIGALRM */
 static guest_itimer_t guest_itimer_virt; /* ITIMER_VIRTUAL -> SIGVTALRM */
 static guest_itimer_t guest_itimer_prof; /* ITIMER_PROF -> SIGPROF */
+
+/* Set while a periodic ITIMER_REAL has expired and its SIGALRM is still in the
+ * shared set. Linux does not start the next period before that signal is
+ * dequeued (it_real_fn, posixtimer_rearm_itimer), so a period shorter than the
+ * guest takes to run its handler cannot keep it from running anything else.
+ * Under sig_lock, as is the condition variable, on which itimer_real_main
+ * sleeps.
+ */
+static bool guest_itimer_fired;
+static pthread_cond_t guest_itimer_cond = PTHREAD_COND_INITIALIZER;
+static void itimer_real_rearm_locked(void);
+
+/* Whether itimer_real_main runs. Set once, under sig_lock, before it first
+ * looks at the timer.
+ */
+static _Atomic bool itimer_real_running;
+
+/* Whether ITIMER_REAL is armed with no thread to fire it: the thread has not
+ * started yet, or could not (itimer_real_start). The timer is then checked
+ * after each syscall and in the waits, as the other timers are.
+ */
+static bool itimer_real_needs_poll(void)
+{
+    return atomic_load_explicit(&guest_itimer.active, memory_order_acquire) &&
+           !atomic_load_explicit(&itimer_real_running, memory_order_acquire);
+}
 
 /* Bounded per-process storage; Linux does not inherit POSIX timers at fork. */
 #define POSIX_TIMER_MAX 64
@@ -479,6 +508,11 @@ static void refresh_pending_hint_locked(void)
     uint64_t hint =
         pending_load(&sig_state.shared.pending) | thread_pending_union();
     atomic_store_explicit(&sig_pending_hint, hint, memory_order_release);
+
+    /* Every dequeue comes through here. */
+    if (guest_itimer_fired &&
+        !(pending_load(&sig_state.shared.pending) & sig_bit(LINUX_SIGALRM)))
+        itimer_real_rearm_locked();
 }
 
 /* Process-directed signals a waiter has claimed, and the thread that did.
@@ -1167,9 +1201,11 @@ bool signal_attention_needed(void)
         return true;
 
     /* signal_check_timer needs an HVC #5 epilogue to see expired timers or
-     * retry POSIX notifications waiting for queue space.
+     * retry POSIX notifications waiting for queue space. ITIMER_REAL does not
+     * while its thread runs, so a guest that keeps an alarm() as a watchdog
+     * keeps the fast paths.
      */
-    if (atomic_load_explicit(&guest_itimer.active, memory_order_acquire) ||
+    if (itimer_real_needs_poll() ||
         atomic_load_explicit(&guest_itimer_virt.active, memory_order_acquire) ||
         atomic_load_explicit(&guest_itimer_prof.active, memory_order_acquire) ||
         atomic_load_explicit(&posix_timers_need_poll, memory_order_acquire))
@@ -1689,13 +1725,150 @@ static struct timeval timeval_sub(const struct timeval *a,
     return r;
 }
 
+/* Start the next period of a periodic ITIMER_REAL whose SIGALRM was dequeued:
+ * the first multiple of the interval that is still to come, as hrtimer_forward
+ * does, so the periods missed meanwhile are dropped and the phase is kept.
+ */
+static void itimer_real_rearm_locked(void)
+{
+    struct timeval now = monotonic_now();
+    struct timeval late = timeval_sub(&now, &guest_itimer.expiry);
+    int64_t late_ns = timespec_to_ns_sat(late.tv_sec, late.tv_usec * 1000);
+    int64_t interval_ns = timespec_to_ns_sat(
+        guest_itimer.interval.tv_sec, guest_itimer.interval.tv_usec * 1000);
+    int64_t step_ns;
+    if (__builtin_mul_overflow(late_ns / interval_ns + 1, interval_ns,
+                               &step_ns))
+        step_ns = INT64_MAX;
+    struct timeval step = {
+        .tv_sec = (time_t) (step_ns / NSEC_PER_SEC),
+        .tv_usec = (suseconds_t) (step_ns % NSEC_PER_SEC / 1000),
+    };
+    guest_itimer.expiry = timeval_add(&guest_itimer.expiry, &step);
+    guest_itimer_fired = false;
+    pthread_cond_signal(&guest_itimer_cond);
+}
+
+/* Queue SIGALRM when ITIMER_REAL has expired. The timer changes state and the
+ * signal becomes pending under one hold of sig_lock, so a guest that disarms
+ * the timer gets no SIGALRM after that call returns, and one that reads the
+ * timer as expired finds the signal pending.
+ *
+ * Returns whether it queued one; the caller drops sig_lock and calls
+ * signal_queued_wake then.
+ */
+static bool itimer_real_expire_locked(const struct timeval *now)
+{
+    if (!atomic_load_explicit(&guest_itimer.active, memory_order_relaxed) ||
+        guest_itimer_fired || timeval_cmp(now, &guest_itimer.expiry) < 0)
+        return false;
+
+    if (guest_itimer.interval.tv_sec != 0 || guest_itimer.interval.tv_usec != 0)
+        guest_itimer_fired = true;
+    else
+        atomic_store_explicit(&guest_itimer.active, 0, memory_order_release);
+
+    /* Linux sends it as SEND_SIG_PRIV: from the kernel, with no sender. */
+    const signal_rt_info_t info = {
+        .signum = LINUX_SIGALRM,
+        .si_code = LINUX_SI_KERNEL,
+    };
+    signal_enqueue_locked(&sig_state.shared, LINUX_SIGALRM, &info);
+    refresh_pending_hint_locked();
+    return true;
+}
+
+/* The longest itimer_real_main sleeps before it looks at the clock again, for
+ * an expiry too far off for the host's timed wait.
+ */
+#define ITIMER_REAL_MAX_WAIT_S 3600
+
+/* Sleeps until ITIMER_REAL expires and queues SIGALRM then, which kicks a vCPU
+ * out of a loop with no syscalls and wakes a thread parked in any host wait. It
+ * runs for the rest of the process, like the preemption thread in proc.c, and
+ * is safe at teardown for the same reason: attention_raise leaves the shim page
+ * alone once the guest is cleared.
+ */
+static void *itimer_real_main(void *arg)
+{
+    (void) arg;
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+
+    pthread_mutex_lock(&sig_lock);
+    atomic_store_explicit(&itimer_real_running, true, memory_order_release);
+    for (;;) {
+        if (!atomic_load_explicit(&guest_itimer.active, memory_order_relaxed) ||
+            guest_itimer_fired) {
+            pthread_cond_wait(&guest_itimer_cond, &sig_lock);
+            continue;
+        }
+
+        struct timeval now = monotonic_now();
+        if (itimer_real_expire_locked(&now)) {
+            pthread_mutex_unlock(&sig_lock);
+            signal_queued_wake(LINUX_SIGALRM);
+            pthread_mutex_lock(&sig_lock);
+            continue;
+        }
+
+        struct timeval left = timeval_sub(&guest_itimer.expiry, &now);
+        struct timespec rel = {
+            .tv_sec = left.tv_sec,
+            .tv_nsec = (long) left.tv_usec * 1000,
+        };
+        if (rel.tv_sec >= ITIMER_REAL_MAX_WAIT_S)
+            rel = (struct timespec) {.tv_sec = ITIMER_REAL_MAX_WAIT_S};
+        pthread_cond_timedwait_relative_np(&guest_itimer_cond, &sig_lock, &rel);
+    }
+    return NULL;
+}
+
+/* Tell the thread that the timer was armed.
+ *
+ * Returns true to the first caller, which drops sig_lock and calls
+ * itimer_real_start.
+ */
+static bool itimer_real_armed_locked(void)
+{
+    static bool start_tried;
+    bool first = !start_tried;
+    start_tried = true;
+    pthread_cond_signal(&guest_itimer_cond);
+    return first;
+}
+
+/* Start the timer thread, once per process. When that fails the timer is still
+ * checked after each syscall and in rt_sigtimedwait, which is all setitimer can
+ * offer then, as it has no error for this. ELFUSE_ITIMER_THREAD_FAULT=1, a
+ * test-only knob, makes it fail; test-itimer-no-thread drives it.
+ */
+static void itimer_real_start(void)
+{
+    pthread_t t;
+    const char *fault = getenv("ELFUSE_ITIMER_THREAD_FAULT");
+    int err = fault && !strcmp(fault, "1")
+                  ? EAGAIN
+                  : pthread_create(&t, NULL, itimer_real_main, NULL);
+    if (err != 0) {
+        log_error("signal: cannot start the ITIMER_REAL thread: %s",
+                  strerror(err));
+        return;
+    }
+    pthread_detach(t);
+}
+
 void signal_set_itimer(const struct timeval *value,
                        const struct timeval *interval,
                        struct timeval *old_value,
                        struct timeval *old_interval)
 {
-    struct timeval now = monotonic_now();
     pthread_mutex_lock(&sig_lock);
+    struct timeval now = monotonic_now();
+
+    /* An expiry that has passed sends its SIGALRM even when this call replaces
+     * or disarms the timer before anything else has looked at it.
+     */
+    bool expired = itimer_real_expire_locked(&now);
 
     /* Return old timer state */
     if (old_interval)
@@ -1713,9 +1886,13 @@ void signal_set_itimer(const struct timeval *value,
     /* Set new timer (value may be NULL when caller only queries old state) */
     if (!value) {
         pthread_mutex_unlock(&sig_lock);
+        if (expired)
+            signal_queued_wake(LINUX_SIGALRM);
         return;
     }
     bool arm = (value->tv_sec != 0 || value->tv_usec != 0);
+    bool start_thread = false;
+    guest_itimer_fired = false;
     if (!arm) {
         /* Disarm */
         atomic_store_explicit(&guest_itimer.active, 0, memory_order_release);
@@ -1730,26 +1907,33 @@ void signal_set_itimer(const struct timeval *value,
         guest_itimer.expiry = timeval_add(&now, value);
         guest_itimer.interval = interval ? *interval : (struct timeval) {0, 0};
         atomic_store_explicit(&guest_itimer.active, 1, memory_order_release);
+        start_thread = itimer_real_armed_locked();
     }
     pthread_mutex_unlock(&sig_lock);
 
-    /* Arming any timer requires the shim's identity fast path to drop to the
-     * slow path so signal_check_timer can see the expiry. The disarm case is
-     * handled by signal_attention_needed returning false at the next HVC
-     * epilogue recompute -- no explicit clear here.
+    if (expired)
+        signal_queued_wake(LINUX_SIGALRM);
+    if (start_thread)
+        itimer_real_start();
+
+    /* Until the thread runs, the shim's identity fast path has to drop to the
+     * slow path so signal_check_timer can see the expiry. Nothing clears that
+     * explicitly: signal_attention_needed returns false at an HVC epilogue
+     * recompute once the thread runs or the timer is off.
      */
-    if (arm)
+    if (itimer_real_needs_poll())
         attention_raise();
 }
 
 void signal_get_itimer(struct timeval *value, struct timeval *interval)
 {
     pthread_mutex_lock(&sig_lock);
+    struct timeval now = monotonic_now();
+    bool expired = itimer_real_expire_locked(&now);
     if (interval)
         *interval = guest_itimer.interval;
     if (value) {
         if (atomic_load_explicit(&guest_itimer.active, memory_order_relaxed)) {
-            struct timeval now = monotonic_now();
             if (timeval_cmp(&guest_itimer.expiry, &now) > 0) {
                 *value = timeval_sub(&guest_itimer.expiry, &now);
             } else {
@@ -1762,6 +1946,8 @@ void signal_get_itimer(struct timeval *value, struct timeval *interval)
         }
     }
     pthread_mutex_unlock(&sig_lock);
+    if (expired)
+        signal_queued_wake(LINUX_SIGALRM);
 }
 
 static int64_t posix_timer_now(clockid_t clockid)
@@ -2079,7 +2265,7 @@ static bool check_one_timer(guest_itimer_t *timer, const struct timeval *now)
 static void signal_check_timers(bool cpu_timers)
 {
     posix_timer_check();
-    if (!atomic_load_explicit(&guest_itimer.active, memory_order_acquire) &&
+    if (!itimer_real_needs_poll() &&
         (!cpu_timers || (!atomic_load_explicit(&guest_itimer_virt.active,
                                                memory_order_acquire) &&
                          !atomic_load_explicit(&guest_itimer_prof.active,
@@ -2087,11 +2273,10 @@ static void signal_check_timers(bool cpu_timers)
         return;
 
     struct timeval now = monotonic_now();
-    int sig_real = 0, sig_virt = 0, sig_prof = 0;
+    int sig_virt = 0, sig_prof = 0;
 
     pthread_mutex_lock(&sig_lock);
-    if (check_one_timer(&guest_itimer, &now))
-        sig_real = LINUX_SIGALRM;
+    bool real = itimer_real_expire_locked(&now);
     if (cpu_timers) {
         if (check_one_timer(&guest_itimer_virt, &now))
             sig_virt = 26; /* SIGVTALRM */
@@ -2100,8 +2285,8 @@ static void signal_check_timers(bool cpu_timers)
     }
     pthread_mutex_unlock(&sig_lock);
 
-    if (sig_real)
-        signal_queue(sig_real);
+    if (real)
+        signal_queued_wake(LINUX_SIGALRM);
     if (sig_virt)
         signal_queue(sig_virt);
     if (sig_prof)
@@ -2475,9 +2660,8 @@ int64_t signal_rt_sigsuspend(guest_t *g, uint64_t mask_gva, uint64_t sigsetsize)
         while (!thread_stop_requested()) {
             /* Drain any expired guest itimer so its SIGALRM / SIGVTALRM /
              * SIGPROF queues into the pending set. Nothing else advances the
-             * timers while this thread is parked here, and sigsuspend() waiting
-             * on alarm() is a common enough shape that skipping this poke turns
-             * the wait into a permanent sleep.
+             * last two while this thread is parked here, and ITIMER_REAL too
+             * when itimer_real_start failed.
              */
             signal_check_timer();
 
@@ -2759,26 +2943,24 @@ int64_t signal_rt_sigtimedwait(guest_t *g,
                 sleep_ns = until;
         }
 
-        /* ITIMER_REAL is advanced by the check at the top of the loop, which
-         * nothing else runs while this thread is parked, so bound the park by
-         * its expiry the same way. Once SIGALRM is pending, later periods
-         * coalesce into it, so they are not worth a wake. The seconds test
-         * keeps the nanosecond conversion in range for a far-off expiry.
+        /* Without the timer thread only the check at the top of the loop
+         * advances ITIMER_REAL, so bound the park by its expiry the same way.
+         * Once SIGALRM is pending, later periods coalesce into it, so they are
+         * not worth a wake. The seconds test keeps the nanosecond conversion in
+         * range for a far-off expiry.
          */
-        if (atomic_load_explicit(&guest_itimer.active, memory_order_acquire) &&
+        if (itimer_real_needs_poll() &&
             !(self_pending_locked() & sig_bit(LINUX_SIGALRM))) {
             struct timeval now = monotonic_now();
-            int64_t until = 0;
-            if (timeval_cmp(&guest_itimer.expiry, &now) > 0) {
-                struct timeval d = timeval_sub(&guest_itimer.expiry, &now);
-                until = d.tv_sec > sleep_ns / NSEC_PER_SEC
-                            ? sleep_ns
-                            : (int64_t) d.tv_sec * NSEC_PER_SEC +
-                                  d.tv_usec * 1000LL;
-            }
+            struct timeval left = timeval_sub(&guest_itimer.expiry, &now);
+            int64_t until = left.tv_sec > sleep_ns / NSEC_PER_SEC
+                                ? sleep_ns
+                                : (int64_t) left.tv_sec * NSEC_PER_SEC +
+                                      left.tv_usec * 1000LL;
             if (until < sleep_ns)
                 sleep_ns = until;
         }
+
         pthread_mutex_unlock(&sig_lock);
         wakeup_wait_ns(sleep_ns, counter);
 

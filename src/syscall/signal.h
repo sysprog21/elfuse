@@ -421,11 +421,12 @@ bool signal_pending_interruption(bool *restart_out);
 bool signal_claim_interruption(void);
 
 /* True if anything that would normally be drained by signal_check_timer is
- * currently live: an unblocked pending signal, OR any of the three guest
- * itimers is armed. The shim's identity fast path consults this (indirectly via
- * shim_globals attention flag) to decide whether to skip the HVC #5 round-trip.
- * Whenever this returns true, the shim must take the slow path so the
- * epilogue's signal_check_timer + queue drain runs.
+ * currently live: an unblocked pending signal, or an armed guest timer that no
+ * thread of its own fires, which leaves ITIMER_REAL out while its thread runs.
+ * The shim's identity fast path consults this (indirectly via shim_globals
+ * attention flag) to decide whether to skip the HVC #5 round-trip. Whenever
+ * this returns true, the shim must take the slow path so the epilogue's
+ * signal_check_timer + queue drain runs.
  */
 bool signal_attention_needed(void);
 
@@ -685,9 +686,9 @@ void signal_get_itimer_virt(int which,
  */
 void signal_check_timer(void);
 
-/* ITIMER_REAL only. A blocking wait must not advance ITIMER_VIRTUAL or
- * ITIMER_PROF: those are charged to guest CPU time, and a thread parked in a
- * host call spends none.
+/* ITIMER_REAL only, and only while its thread does not run. A blocking wait
+ * must not advance ITIMER_VIRTUAL or ITIMER_PROF: those are charged to guest
+ * CPU time, and a thread parked in a host call spends none.
  */
 void signal_check_timer_real(void);
 

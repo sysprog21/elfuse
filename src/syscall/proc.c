@@ -3719,15 +3719,21 @@ void proc_request_hvc6_yield(void)
 
 /* Preemption signals: SIGUSR2 is the cross-process guest-signal doorbell
  * (proc_send_guest_signal), SIGALRM is the main thread's watchdog tick (a
- * repeating timer armed once in vcpu_run_loop). Both are consumed by a
+ * repeating timer armed once in vcpu_run_loop), and SIGUSR1 is a vCPU thread
+ * asking for another kick (vcpu_handle_canceled_exit). All are consumed by a
  * dedicated sigwait thread rather than a per-thread signal handler.
  *
- * The reason is Apple HVF: when either signal is delivered to a vCPU thread
- * while it is inside hv_vcpu_run, the run aborts with HV_EXIT_REASON_UNKNOWN
- * instead of the clean HV_EXIT_REASON_CANCELED that hv_vcpus_exit() produces
- * for a vCPU caught between runs. Routing every self-directed hv_vcpus_exit
- * through a thread that never runs a vCPU makes CANCELED the only outcome, so
- * the run loop can treat any UNKNOWN as a hard hypervisor fault.
+ * SIGUSR1 is not a flag beside SIGUSR2, because a doorbell from another process
+ * can coalesce with the request into one signal, and the thread could then not
+ * tell that it has a transport to drain.
+ *
+ * The reason for the thread is Apple HVF: when any of these signals is
+ * delivered to a vCPU thread while it is inside hv_vcpu_run, the run aborts
+ * with HV_EXIT_REASON_UNKNOWN instead of the clean HV_EXIT_REASON_CANCELED that
+ * hv_vcpus_exit() produces for a vCPU caught between runs. Routing every
+ * self-directed hv_vcpus_exit through a thread that never runs a vCPU makes
+ * CANCELED the only outcome, so the run loop can treat any UNKNOWN as a hard
+ * hypervisor fault.
  *
  * The two flags are a genuine cross-thread handoff (the preempt thread writes,
  * a vCPU thread reads and clears), so they are _Atomic with release/acquire
@@ -3779,10 +3785,11 @@ static void signal_drain_delay(void)
     test_delay("ELFUSE_SIGNAL_DRAIN_DELAY_US", &cached);
 }
 
-/* Dedicated sigwait consumer. SIGUSR2/SIGALRM are blocked on every other thread
- * (see proc_preempt_init), so they land here. thread_interrupt_all() kicks
- * every live vCPU off-thread; the signal/queue machinery in the vCPU loop sorts
- * out which guest thread actually receives the delivery.
+/* Dedicated sigwait consumer. SIGUSR1/SIGUSR2/SIGALRM are blocked on every
+ * other thread (see proc_preempt_init), so they land here.
+ * thread_interrupt_all() kicks every live vCPU off-thread; the signal/queue
+ * machinery in the vCPU loop sorts out which guest thread actually receives the
+ * delivery. A SIGUSR1 kicks only the vCPUs that asked for it.
  */
 static void *preempt_thread_main(void *arg)
 {
@@ -3791,6 +3798,7 @@ static void *preempt_thread_main(void *arg)
 
     sigset_t wait_set;
     sigemptyset(&wait_set);
+    sigaddset(&wait_set, SIGUSR1);
     sigaddset(&wait_set, SIGUSR2);
     sigaddset(&wait_set, SIGALRM);
 
@@ -3825,6 +3833,12 @@ static void *preempt_thread_main(void *arg)
             pthread_cond_broadcast(&pid_cond);
             pthread_mutex_unlock(&pid_lock);
             wakeup_pipe_signal();
+        } else if (sig == SIGUSR1) {
+            /* Kicking the other vCPUs too would cost each of them an exit for
+             * nothing, again for each window that ends at EL1.
+             */
+            thread_interrupt_requested();
+            continue;
         } else if (sig == SIGALRM) {
             /* wait4_once's entry is the only other caller, so a guest that
              * takes its last child's status and never waits again strands that
@@ -3937,6 +3951,7 @@ int proc_preempt_init(void)
      */
     sigset_t block;
     sigemptyset(&block);
+    sigaddset(&block, SIGUSR1);
     sigaddset(&block, SIGUSR2);
     sigaddset(&block, SIGALRM);
 
@@ -4835,6 +4850,28 @@ static bool vcpu_handle_el0_fault(guest_t *g,
     return sig_ret >= 0;
 }
 
+/* Whether a PTRACE_INTERRUPT stop is owed to this thread. The caller holds the
+ * thread lock.
+ */
+static bool ptrace_stop_owed_locked(void)
+{
+    return current_thread->ptrace_interrupt_pending &&
+           current_thread->ptraced && !current_thread->ptrace_stopped;
+}
+
+/* The same for a caller that leaves the stop to be taken later. */
+static bool ptrace_stop_owed(void)
+{
+    if (!current_thread)
+        return false;
+
+    pthread_mutex_t *tlock = thread_get_lock();
+    pthread_mutex_lock(tlock);
+    bool owed = ptrace_stop_owed_locked();
+    pthread_mutex_unlock(tlock);
+    return owed;
+}
+
 /* Consume this thread's owed stop. The pending scan and attention clear share
  * thread_lock with PTRACE_INTERRUPT so a racing request cannot lose its hint.
  */
@@ -4845,8 +4882,7 @@ static bool ptrace_consume_owed_stop(guest_t *g)
 
     pthread_mutex_t *tlock = thread_get_lock();
     pthread_mutex_lock(tlock);
-    bool owed = current_thread->ptrace_interrupt_pending &&
-                current_thread->ptraced && !current_thread->ptrace_stopped;
+    bool owed = ptrace_stop_owed_locked();
     if (owed)
         current_thread->ptrace_interrupt_pending = false;
     if (owed && !thread_ptrace_interrupt_pending_locked())
@@ -5132,12 +5168,12 @@ static vcpu_action_t vcpu_handle_exception_exit(guest_t *g,
              * the new X0/syscall-return state.
              */
 
-            /* Check guest ITIMER_REAL expiry (queues SIGALRM if due) */
+            /* Check the guest timers (queues the signal of one that is due) */
             signal_check_timer();
 
             /* Recompute the shim-globals attention flag now that
              * signal_check_timer has had a chance to drain pending work. If
-             * nothing is pending and no itimer is armed, drop the flag back to
+             * nothing is pending and no timer needs a check, drop the flag to
              * zero so the identity fast path re-engages for the next getpid
              * loop. Without this clear, the attention flag set by signal_queue
              * (e.g., on a subprocess's SIGCHLD) would stick forever and
@@ -5466,14 +5502,29 @@ static vcpu_action_t vcpu_handle_canceled_exit(guest_t *g,
      * every threaded test hangs). Instead every EL1 window is short and ends at
      * either HVC #5 or an ERET to EL0, the fast paths test attention on entry,
      * futex_wait_fast re-tests it inside its spin, and both the signal and
-     * ptrace kicks raise attention before kicking. So the work lands a
-     * microsecond later at HVC #5, which restores the frame before HVC #13
-     * takes the stop.
+     * ptrace kicks raise attention before kicking. A window that ends at HVC #5
+     * takes the work there, a microsecond later, which restores the frame
+     * before HVC #13 takes the stop.
+     *
+     * One that ends at an ERET, such as the return from the guest's previous
+     * syscall, takes it at the next syscall, and a guest that loops without one
+     * would never get there. The fork barrier and the GDB stop are not taken at
+     * a syscall at all. A kick that comes while the thread is in a host syscall
+     * always lands here, because the vCPU then resumes in the shim. This kick
+     * is spent, so while any of these is owed, ask the preemption thread for
+     * another. That thread has to wake up first, by which time the vCPU is
+     * normally back at EL0; when it is not, the next one is asked for here.
      */
     uint64_t cur_cpsr = 0;
     hv_vcpu_get_reg(vcpu, HV_REG_CPSR, &cur_cpsr);
-    if ((cur_cpsr & 0xfULL) != 0)
+    if ((cur_cpsr & 0xfULL) != 0) {
+        if (signal_pending() || ptrace_stop_owed() ||
+            gdb_stub_stop_requested() || thread_fork_barrier_armed()) {
+            thread_request_kick();
+            pthread_kill(g_preempt_thread, SIGUSR1);
+        }
         return VCPU_RESUME;
+    }
 
     /* GDB stub: if GDB requested a stop (Ctrl+C or another thread hit a
      * breakpoint), enter GDB stop state.
@@ -5514,7 +5565,7 @@ static vcpu_action_t vcpu_handle_canceled_exit(guest_t *g,
         }
     }
 
-    /* Check guest ITIMER_REAL (may have fired during tight loop) */
+    /* Check the guest timers (one may have expired during a tight loop) */
     signal_check_timer();
 
     /* Signal preemption: if a signal is pending, deliver it and resume the
@@ -5594,7 +5645,7 @@ int vcpu_run_loop_with_hooks(hv_vcpu_t vcpu,
     /* Main thread: arm the watchdog timer. SIGALRM is blocked here and consumed
      * by the preemption thread (proc_preempt_init), which sets g_timed_out and
      * kicks the vCPU via hv_vcpus_exit. Guest ITIMER_REAL is emulated
-     * internally by signal_check_timer() rather than using host setitimer,
+     * internally by itimer_real_main() rather than using host setitimer,
      * because macOS shares alarm() and setitimer(ITIMER_REAL) as the same
      * underlying timer.
      *

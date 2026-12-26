@@ -896,7 +896,13 @@ Key points:
 - Guest `ITIMER_REAL` is emulated internally rather than being forwarded to
   host `setitimer`, because macOS shares `alarm()` and
   `setitimer(ITIMER_REAL)` as a single timer, and `elfuse` already needs
-  `alarm()` for its per-iteration vCPU watchdog.
+  `alarm()` for its per-iteration vCPU watchdog. Arming the first timer starts
+  a host thread, one for the process, that sleeps until the expiry and queues
+  `SIGALRM` then, so the signal also reaches a guest that is parked in a wait or
+  makes no syscall. A periodic timer starts its next period when that `SIGALRM`
+  is dequeued, as on Linux. While that thread runs, a timer that has not
+  expired costs the guest's syscalls nothing: the identity fast paths stay on
+  until the `SIGALRM` is queued.
 - `signal_check_timer()` is called from the vCPU loop after each syscall.
 - After `SYSCALL_EXEC_HAPPENED`, the vCPU loop verifies that `ELR_EL1` is
   non-zero -- a defensive check against HVF register-sync bugs.

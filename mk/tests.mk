@@ -59,6 +59,7 @@ ELFUSE_HOST_NOFILE_MIN ?= $(shell bash "$(CURDIR)/tests/test-config.sh" --host-n
         test-exec-punch test-slab-punch-fault \
         test-futex-sleep-fault \
         test-fuse-open-lock \
+        test-itimer-no-thread test-itimer-fast-path \
         test-sigchld-late-drain \
         test-sigchld-autoreap-exit \
         test-sigchld-wait-taken \
@@ -329,6 +330,8 @@ $(call run-lane,test-exec-punch,execve in a fork child punches its inherited sla
 $(call run-lane,test-slab-punch-fault,a failed slab punch falls back to memset)
 $(call run-lane,test-futex-sleep-fault,a shared futex wait survives failed sleeps on its word)
 $(call run-lane,test-fuse-open-lock,a FUSE open returns its slot and keeps the lock order)
+$(call run-lane,test-itimer-no-thread,ITIMER_REAL ends a sigwait without its host thread)
+$(call run-lane,test-itimer-fast-path,an armed ITIMER_REAL leaves the identity fast path on)
 $(call run-lane,test-sigchld-late-drain,a late drain keeps SIGCHLD decisions and does not revive a reaped child)
 $(call run-lane,test-sigchld-autoreap-exit,an exiting parent that ignores SIGCHLD hands on no child it reaps)
 $(call run-lane,test-sigchld-wait-taken,an exit does not hand on a child that a thread's wait has taken)
@@ -1447,7 +1450,8 @@ test-gdbstub-host: $(BUILD_DIR)/test-gdbstub-host
 	$(BUILD_DIR)/test-gdbstub-host
 
 ## Run GDB stub integration tests (LLDB <-> elfuse gdbstub)
-test-gdbstub: $(ELFUSE_BIN) $(TEST_DIR)/test-hello $(BUILD_DIR)/test-gdbstub-host
+test-gdbstub: $(ELFUSE_BIN) $(TEST_DIR)/test-hello $(TEST_DIR)/test-signal-spin \
+		$(BUILD_DIR)/test-gdbstub-host
 	$(call run-host-unit,test-gdbstub-host,buffered GDB session regression)
 	@bash tests/test-gdbstub.sh -e $(ELFUSE_BIN) -v
 
@@ -2454,6 +2458,27 @@ test-fuse-open-lock: $(ELFUSE_BIN) $(TEST_DIR)/test-fuse-open-lock
 	$(ELFUSE_BIN) $(TEST_DIR)/test-fuse-open-lock slots
 	ELFUSE_FUSE_OPEN_LOCK_DELAY_US=200000 \
 		$(ELFUSE_BIN) $(TEST_DIR)/test-fuse-open-lock order
+## ITIMER_REAL still ends a sigwait on time when its host thread cannot start
+# The thread is tried once, so the five timers the test arms log one failure.
+test-itimer-no-thread: $(ELFUSE_BIN) $(TEST_DIR)/test-itimer-real
+	@$(SYSROOT_SCRATCH); \
+	ELFUSE_ITIMER_THREAD_FAULT=1 $(ELFUSE_BIN) \
+		$(TEST_DIR)/test-itimer-real no-thread 2> "$$tmpdir/log" || \
+		{ cat "$$tmpdir/log"; exit 1; }; \
+	n=$$(grep -c "cannot start the ITIMER_REAL thread" "$$tmpdir/log" || true); \
+	[ "$$n" -eq 1 ] || \
+		{ echo "FAIL: the failure was logged $$n times, want 1"; exit 1; }
+## An armed ITIMER_REAL does not send getpid to the host
+# The test makes 10000 calls while a timer of 60 s is armed. The first ones may
+# go to the host, until the attention flag of the earlier alarm is clear.
+test-itimer-fast-path: $(ELFUSE_BIN) $(TEST_DIR)/test-itimer-real
+	@$(SYSROOT_SCRATCH); \
+	ELFUSE_SHIM_STATS=1 $(ELFUSE_BIN) \
+		$(TEST_DIR)/test-itimer-real fast-path 2> "$$tmpdir/log" || \
+		{ cat "$$tmpdir/log"; exit 1; }; \
+	n=$$(awk '$$1 == "IDENTITY_HIT" { print $$2 }' "$$tmpdir/log"); \
+	[ "$${n:-0}" -ge 9000 ] || \
+		{ echo "FAIL: the shim served $${n:-0} of 10000 calls"; exit 1; }
 ## A SIGCHLD decided at the child's exit or at a kill survives a late drain, and
 ## a reaped child stays reaped
 # ELFUSE_SIGNAL_DRAIN_DELAY_US keeps the record undrained until the test, 100

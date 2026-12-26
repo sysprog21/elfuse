@@ -161,6 +161,9 @@ test-cross-fork-mapshared          # diff=skip
 [section] madvise MADV_DONTNEED tests
 test-madvise
 
+[section] MAP_NORESERVE first touch tests
+test-noreserve-fault
+
 [section] PI futex + EINTR regression tests
 test-futex-pi                  # diff=skip
 

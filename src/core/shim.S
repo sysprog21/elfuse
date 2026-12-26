@@ -1504,9 +1504,10 @@ handle_inst_abort:
  * Three cases:
  * 1. Write permission fault (WnR=1, DFSC[5:2]=0x03): W^X toggle.
  *    Code page is RX; JIT write triggers permission fault. Flip to RW.
- * 2. Read/write translation fault (DFSC[5:2]=0x01): Address not mapped.
- *    Deliver SIGSEGV (SEGV_MAPERR) via host. Programs may use SIGSEGV
- *    handlers for lazy allocation or guard pages.
+ * 2. Read/write translation fault (DFSC[5:2]=0x01): the host fills the page of
+ *    a MAP_NORESERVE region. Otherwise it delivers SIGSEGV: SEGV_MAPERR, or
+ *    SEGV_ACCERR when such a region refuses the access. Programs may use
+ *    SIGSEGV handlers for lazy allocation or guard pages.
  * 3. Read permission fault (WnR=0, DFSC[5:2]=0x03): Permission denied.
  *    Deliver SIGSEGV (SEGV_ACCERR) via host.
  */
@@ -1550,9 +1551,9 @@ handle_el0_fault:
     /* Forward to host. Host paths:
      *   (1) signal delivery -> writes X0=signum, X1=siginfo*, X2=ucontext*,
      *       X30=sa_restorer via hv_vcpu_set_reg; host leaves X8=0.
-     *   (2) lazy MAP_NORESERVE materialize -> populates cpu_tlbi_req via
-     *       guest_extend_page_tables / guest_update_perms / friends, then
-     *       calls tlbi_request_emit_to_vcpu(vcpu) which writes
+     *   (2) lazy MAP_NORESERVE materialize -> guest_materialize_lazy populates
+     *       cpu_tlbi_req, then the host calls
+     *       tlbi_request_emit_to_vcpu(vcpu) which writes
      *       X8/X9/X10/X11 per the same wire protocol the SVC #5 epilogue
      *       uses. Single-shot RVAE1IS via X8=4 is included.
      *

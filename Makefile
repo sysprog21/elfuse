@@ -22,6 +22,7 @@ SRCS := \
     core/guest.c \
     core/elf.c \
     core/stack.c \
+    core/afp.c \
     core/vdso.c \
     core/shim-globals.c \
     core/bootstrap.c \
@@ -285,6 +286,11 @@ $(BUILD_DIR)/bench-calib: $(BUILD_DIR)/bench-calib.o | $(BUILD_DIR)
 	@echo "  LD      $@"
 	$(Q)$(CC) $(CFLAGS) -o $@ $^
 
+## Read the default HVF vCPU feature register for the guest AFP tests.
+$(BUILD_DIR)/probe-afp: $(BUILD_DIR)/probe-afp.o | $(BUILD_DIR)
+	@echo "  LD      $@"
+	$(Q)$(CC) $(CFLAGS) -o $@ $^ $(HVF_LDFLAGS)
+
 ## Build the volume naming probe (native macOS binary)
 # Standalone: it measures the filesystem, so it links nothing from the project.
 $(BUILD_DIR)/probe-volume-naming: $(BUILD_DIR)/probe-volume-naming.o \
@@ -411,6 +417,10 @@ $(BUILD_DIR)/test-hello: tests/hello.S tests/simple.ld | $(BUILD_DIR)
 	$(Q)$(BAREMETAL_CROSS)as -o $(BUILD_DIR)/test-hello.o tests/hello.S
 	@echo "  LD      $@"
 	$(Q)$(BAREMETAL_CROSS)ld -T tests/simple.ld -o $@ $(BUILD_DIR)/test-hello.o
+
+$(BUILD_DIR)/test-exec-simd: tests/test-exec-simd.S | $(BUILD_DIR)
+	@echo "  CROSS   $<"
+	$(Q)$(CROSS_COMPILE)gcc -nostdlib -static -o $@ $<
 
 # Pattern rule: cross-compile tests/*.c to static aarch64-linux binaries
 # -D_GNU_SOURCE exposes pipe2/dup3/O_DIRECT/etc. on glibc (musl exposes them by default)

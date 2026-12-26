@@ -64,7 +64,7 @@ NATIVE_TESTS := tests/test-multi-vcpu.c tests/test-rwx.c \
                 tests/test-casefold-host.c \
                 tests/test-casefold-walk-host.c \
                 tests/test-absock-names-host.c \
-                tests/probe-volume-naming.c \
+                tests/probe-afp.c tests/probe-volume-naming.c \
                 tests/bench-calib.c \
                 tests/test-dynamic-array-host.c \
                 tests/test-string-builder-host.c \
@@ -96,7 +96,8 @@ else
   TEST_DIR  := $(BUILD_DIR)
   TEST_C_SRCS := $(filter-out $(NATIVE_TESTS) $(SPECIAL_TEST_SRCS) $(ROSETTA_X86_64_SRCS),$(wildcard tests/*.c))
   TEST_C_BINS := $(patsubst tests/%.c,$(BUILD_DIR)/%,$(TEST_C_SRCS))
-  TEST_DEPS := $(BUILD_DIR)/test-hello $(TEST_C_BINS) $(SPECIAL_TEST_BINS)
+  TEST_DEPS := $(BUILD_DIR)/test-hello $(BUILD_DIR)/test-exec-simd \
+               $(TEST_C_BINS) $(SPECIAL_TEST_BINS)
   TEST_HELLO_DEP := $(BUILD_DIR)/test-hello
   TEST_ENV_DEPS := $(BUILD_DIR)/test-env-dump $(BUILD_DIR)/test-cat
 endif

@@ -38,6 +38,16 @@ typedef int hv_return_t;
 #define HV_SUCCESS 0
 #define HV_BAD_ARGUMENT 0xfae94003
 
+typedef struct hv_vcpu_config_s *hv_vcpu_config_t;
+typedef uint32_t hv_feature_reg_t;
+#define HV_FEATURE_REG_ID_AA64MMFR1_EL1 5
+
+hv_vcpu_config_t hv_vcpu_config_create(void);
+hv_return_t hv_vcpu_config_get_feature_reg(hv_vcpu_config_t config,
+                                           hv_feature_reg_t feature_reg,
+                                           uint64_t *value);
+void os_release(void *object);
+
 typedef uint64_t hv_vcpu_t;
 typedef uint32_t hv_reg_t;
 

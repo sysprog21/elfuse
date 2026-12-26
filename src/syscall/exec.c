@@ -104,6 +104,11 @@ static void exec_stage_mmu_off_reentry(hv_vcpu_t vcpu, guest_t *g)
     HV_CHECK(hv_vcpu_set_reg(vcpu, HV_REG_PC, shim_ipa));
     HV_CHECK(hv_vcpu_set_reg(vcpu, HV_REG_CPSR, 0x3c5));
     vcpu_zero_gprs(vcpu);
+
+    /* Linux starts the new image with clean SIMD state and default FP
+     * semantics, including FPCR.AH, FIZ and NEP on AFP-capable CPUs.
+     */
+    vcpu_restore_simd(vcpu, &(const vcpu_simd_state_t) {0});
     HV_CHECK(hv_vcpu_set_reg(vcpu, HV_REG_X0, sctlr | SCTLR_M));
 }
 

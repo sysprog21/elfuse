@@ -853,6 +853,7 @@ run_unit_tests()
 
     printf "Assembly tests\n"
     test_check "$runner" "test-hello" "hello" "$bindir/test-hello"
+    test_rc "$runner" "test-exec-simd" 0 "$bindir/test-exec-simd"
 
     printf "\nC unit tests\n"
     test_check "$runner" "hello-musl" "Hello" "$bindir/hello-musl"
@@ -1046,7 +1047,17 @@ run_unit_tests()
     test_check "$runner" "test-sysfs-cpu" "0 failed" "$bindir/test-sysfs-cpu"
     test_check "$runner" "test-path-fold" "0 failed" "$bindir/test-path-fold"
     test_rc "$runner" "test-procfs" 0 "$bindir/test-procfs"
-    test_rc "$runner" "test-procfs-exec" 0 "$bindir/test-procfs-exec"
+    if [ "$runner" = run_elfuse ]; then
+        local afp
+        if afp=$("$REPO_ROOT/build/probe-afp"); then
+            ELFUSE_DISABLE_AFP=0 test_rc "$runner" "test-procfs-exec" 0 "$bindir/test-procfs-exec" "$afp"
+        else
+            test_report fail "test-procfs-exec" " (run make build/probe-afp)"
+            fail=$((fail + 1))
+        fi
+    else
+        test_rc "$runner" "test-procfs-exec" 0 "$bindir/test-procfs-exec"
+    fi
     test_rc "$runner" "test-proc-limits" 0 "$bindir/test-proc-limits"
     test_rc "$runner" "test-proc-limits-fakeroot" 0 --fakeroot \
         "$bindir/test-proc-limits"
@@ -1860,9 +1871,11 @@ run_suite()
 # futex wake that crosses processes. No fixture, not in either skip list; on an
 # older host it skips its cross-process cases and still passes. 284 and 259,
 # observed here at 354 and 327.
+#
+# test-exec-simd checks all vector registers across exec on both systems.
 EXPECTED_BASELINES=(
-    "elfuse-aarch64|284|0"
-    "qemu-aarch64|259|0"
+    "elfuse-aarch64|285|0"
+    "qemu-aarch64|260|0"
     "elfuse-x86_64:apple-m1-m2|79|0"
     "elfuse-x86_64:apple-m3-plus|79|0"
     "elfuse-x86_64:apple-unknown|79|0"

@@ -3222,6 +3222,51 @@ int64_t sys_pipe2(guest_t *g, uint64_t fds_gva, int linux_flags)
     return 0;
 }
 
+/* Linux refuses SEEK_DATA and SEEK_HOLE on every /proc entry, at any offset. A
+ * file that seq_lseek serves gives EINVAL. A directory, a /proc/sys file and
+ * the files named here seek by their size, which is 0, and give ENXIO.
+ */
+static int64_t proc_seek_data_err(const fd_entry_t *entry)
+{
+    static const char *const by_size[] = {"cmdline", "environ", "auxv",
+                                          "oom_adj", "oom_score_adj"};
+    const char *path = entry->proc_path;
+    if (entry->type == FD_DIR || path_prefix_match(path, "/proc/sys", 9))
+        return -LINUX_ENXIO;
+    /* Only the per-process files: /proc/cmdline is a seq file. */
+    const char *name = strrchr(path, '/') + 1;
+    if (name == path + strlen("/proc/"))
+        return -LINUX_EINVAL;
+    for (size_t i = 0; i < ARRAY_SIZE(by_size); i++) {
+        if (!strcmp(name, by_size[i]))
+            return -LINUX_ENXIO;
+    }
+    return -LINUX_EINVAL;
+}
+
+/* Linux's answer where the host refused SEEK_DATA or SEEK_HOLE with @err. A
+ * regular file differs in two ways: a negative offset is ENXIO, not EINVAL, and
+ * a file system that cannot find holes (HFS+ gives ENOTTY) takes the file as
+ * all data.
+ */
+static int64_t seek_data_refused(int host_fd,
+                                 int64_t offset,
+                                 int whence,
+                                 int64_t err)
+{
+    struct stat st;
+    if (fstat(host_fd, &st) < 0 || !S_ISREG(st.st_mode))
+        return err;
+    if (err == -LINUX_EINVAL && offset < 0)
+        return -LINUX_ENXIO;
+    if (err != -LINUX_ENOTTY)
+        return err;
+    int64_t target = seek_all_data(offset, st.st_size, whence);
+    if (target >= 0 && lseek(host_fd, target, SEEK_SET) < 0)
+        return linux_errno();
+    return target;
+}
+
 int64_t sys_lseek(int fd, int64_t offset, int whence)
 {
     int64_t frc = fuse_lseek_fd(fd, offset, whence);
@@ -3232,13 +3277,34 @@ int64_t sys_lseek(int fd, int64_t offset, int whence)
         return frc;
 
     host_fd_ref_t host_ref;
-    int64_t err = host_fd_ref_open_io(fd, &host_ref);
+    fd_entry_t entry;
+    int64_t err = host_fd_ref_open_entry(fd, &host_ref, &entry);
     if (err < 0)
         return err;
+    if (entry.type == FD_PATH) {
+        host_fd_ref_close(&host_ref);
+        return -LINUX_EBADF;
+    }
 
-    off_t ret = lseek(host_ref.fd, offset, whence);
+    /* macOS numbers these two the other way round. */
+    int host_whence = whence;
+    if (whence == LINUX_SEEK_DATA)
+        host_whence = SEEK_DATA;
+    else if (whence == LINUX_SEEK_HOLE)
+        host_whence = SEEK_HOLE;
+
+    if (host_whence != whence &&
+        path_prefix_match(entry.proc_path, "/proc", 5)) {
+        host_fd_ref_close(&host_ref);
+        return proc_seek_data_err(&entry);
+    }
+
+    off_t ret = lseek(host_ref.fd, offset, host_whence);
+    int64_t rc = ret < 0 ? linux_errno() : (int64_t) ret;
+    if (rc < 0 && host_whence != whence)
+        rc = seek_data_refused(host_ref.fd, offset, whence, rc);
     host_fd_ref_close(&host_ref);
-    return ret < 0 ? linux_errno() : (int64_t) ret;
+    return rc;
 }
 
 /* path operations. */

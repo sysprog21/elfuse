@@ -1247,6 +1247,23 @@ bool signal_pending_interruption(bool *restart_out)
     return any_interrupt;
 }
 
+bool signal_pending_fatal(void)
+{
+    bool fatal = false;
+    pthread_mutex_lock(&sig_lock);
+    uint64_t bits =
+        self_pending_locked() &
+        ~atomic_load_explicit(thread_blocked_ptr(), memory_order_acquire);
+    for (; bits && !fatal; bits &= bits - 1) {
+        int idx = bit_ctz64(bits);
+        sig_disposition_t disp = signal_default_disposition(idx + 1);
+        fatal = sig_state.actions[idx].sa_handler == LINUX_SIG_DFL &&
+                (disp == SIG_DISP_TERM || disp == SIG_DISP_CORE);
+    }
+    pthread_mutex_unlock(&sig_lock);
+    return fatal;
+}
+
 void signal_get_state(signal_state_snapshot_t *state)
 {
     /* Populate IPC-serializable fields from per-thread state under the lock to

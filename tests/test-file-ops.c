@@ -6,7 +6,7 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * Tests: chmod, symlink, readlinkat, hardlink, utimensat, statx, faccessat2,
- * renameat2
+ * renameat2, lseek
  */
 
 #include <errno.h>
@@ -362,8 +362,108 @@ static void test_renameat2(const char *testfile,
     }
 }
 
-int main(void)
+/* 64 KiB of data at 0 and at 128 MiB in a file of 256 MiB. */
+static void test_seek_data(const char *path)
 {
+    static char block[65536];
+    const off_t second = 128 << 20, size = 256 << 20;
+    TEST("lseek finds data and holes");
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    unlink(path);
+    memset(block, 'x', sizeof(block));
+    bool ok = fd >= 0 && ftruncate(fd, size) == 0 &&
+              pwrite(fd, block, sizeof(block), 0) == sizeof(block) &&
+              pwrite(fd, block, sizeof(block), second) == sizeof(block);
+    ok = ok && lseek(fd, 0, SEEK_DATA) == 0 &&
+         lseek(fd, 0, SEEK_HOLE) == sizeof(block) &&
+         lseek(fd, sizeof(block), SEEK_DATA) == second &&
+         lseek(fd, second, SEEK_HOLE) == second + (off_t) sizeof(block) &&
+         lseek(fd, size - 1, SEEK_HOLE) == size - 1;
+    EXPECT_TRUE(ok && lseek(fd, size - 1, SEEK_DATA) < 0 && errno == ENXIO,
+                "wrong offset, or data in the last hole");
+    TEST("lseek finds nothing at the end of the file");
+    ok = lseek(fd, size, SEEK_DATA) < 0 && errno == ENXIO;
+    ok = lseek(fd, size, SEEK_HOLE) < 0 && errno == ENXIO && ok;
+    EXPECT_TRUE(ok, "want ENXIO");
+    close(fd);
+}
+
+static void test_seek_data_negative(const char *path)
+{
+    TEST("lseek from a negative data offset");
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    unlink(path);
+    bool ok = fd >= 0;
+    ok = ok && lseek(fd, -1, SEEK_DATA) < 0 && errno == ENXIO;
+    ok = ok && lseek(fd, -1, SEEK_HOLE) < 0 && errno == ENXIO;
+    ok = ok && lseek(fd, -1, SEEK_SET) < 0 && errno == EINVAL;
+    EXPECT_TRUE(ok, "wrong errno");
+    close(fd);
+}
+
+/* Linux refuses both on every /proc entry, with one of two errors. */
+static void test_seek_data_proc(void)
+{
+    static const struct {
+        const char *path;
+        int err;
+    } cases[] = {
+        {"/proc/self/status", EINVAL}, {"/proc/self/maps", EINVAL},
+        {"/proc/version", EINVAL},     {"/proc/self/cmdline", ENXIO},
+        {"/proc/self/auxv", ENXIO},    {"/proc/self/oom_score_adj", ENXIO},
+        {"/proc/self", ENXIO},         {"/proc/sys/vm/mmap_min_addr", ENXIO},
+    };
+    static const int whence[] = {SEEK_DATA, SEEK_HOLE};
+    TEST("lseek for data in /proc");
+    bool ok = true;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        int fd = open(cases[i].path, O_RDONLY);
+        ok = fd >= 0 && ok;
+        for (int j = 0; j < 4; j++) {
+            errno = 0;
+            off_t got = lseek(fd, -(j / 2), whence[j % 2]);
+            ok = got < 0 && errno == cases[i].err && ok;
+        }
+        close(fd);
+    }
+    EXPECT_TRUE(ok, "wrong errno, or an offset");
+}
+
+/* On a file system that cannot find holes, a file is all data and its one hole
+ * starts at the end. A file of data alone answers the same on every other.
+ */
+static void test_seek_no_holes(const char *path)
+{
+    static const struct {
+        int whence;
+        off_t offset, want; /* -1: ENXIO, and the position stays */
+    } cases[] = {
+        {SEEK_DATA, 0, 0},   {SEEK_DATA, 9, 9},   {SEEK_HOLE, 0, 10},
+        {SEEK_HOLE, 9, 10},  {SEEK_DATA, 10, -1}, {SEEK_HOLE, 10, -1},
+        {SEEK_DATA, -1, -1}, {SEEK_HOLE, -1, -1},
+    };
+    TEST("lseek without hole support");
+    int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    unlink(path);
+    bool ok = fd >= 0 && write(fd, "0123456789", 10) == 10;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        lseek(fd, 2, SEEK_SET);
+        off_t got = lseek(fd, cases[i].offset, cases[i].whence);
+        ok = got == cases[i].want && (got >= 0 || errno == ENXIO) && ok;
+        ok = lseek(fd, 0, SEEK_CUR) == (got < 0 ? 2 : got) && ok;
+    }
+    EXPECT_TRUE(ok, "wrong offset, position or errno");
+    close(fd);
+}
+
+/* With an argument, only the case for another file system, on that file. */
+int main(int argc, char **argv)
+{
+    if (argc > 1) {
+        test_seek_no_holes(argv[1]);
+        SUMMARY("test-file-ops");
+        return fails > 0 ? 1 : 0;
+    }
     char tmpdir[] = "/tmp/elfuse-file-ops-XXXXXX";
     if (!mkdtemp(tmpdir)) {
         perror("mkdtemp");
@@ -393,6 +493,10 @@ int main(void)
     test_link_and_times(testfile, hardlink_path);
     test_statx_and_access(testfile);
     test_renameat2(testfile, renamed_path, no_such_path, noreplace_dest);
+    test_seek_data(no_such_path);
+    test_seek_data_negative(no_such_path);
+    test_seek_data_proc();
+    test_seek_no_holes(no_such_path);
 
     /* Cleanup */
     unlink(hardlink_path);

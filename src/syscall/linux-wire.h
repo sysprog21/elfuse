@@ -46,6 +46,7 @@ typedef struct {
 #define LINUX_ESRCH 3
 #define LINUX_EINTR 4
 #define LINUX_EIO 5
+#define LINUX_ENXIO 6
 #define LINUX_E2BIG 7
 #define LINUX_ENOEXEC 8
 #define LINUX_EBADF 9
@@ -222,6 +223,10 @@ typedef struct {
 #define LINUX_MSG_NOSIGNAL 0x4000
 #define LINUX_MSG_WAITFORONE 0x10000
 #define LINUX_MSG_CMSG_CLOEXEC 0x40000000
+
+/* lseek whence values that macOS numbers differently. */
+#define LINUX_SEEK_DATA 3
+#define LINUX_SEEK_HOLE 4
 
 /* Linux open flags. */
 #define LINUX_O_RDONLY 0x0000

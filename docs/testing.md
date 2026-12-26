@@ -162,6 +162,10 @@ What they do:
     (`test-usb-sysfs-sysroot-caseexact`), where the sysroot resolvers
     take their byte-exact walk; it skips when `hdiutil` cannot make or
     attach the image
+  - the `SEEK_DATA` and `SEEK_HOLE` case of `test-file-ops` over a scratch
+    HFS+ image (`test-seek-no-holes`), where macOS cannot find holes; it
+    skips when `hdiutil` cannot make or attach the image, or when the volume
+    answers the seek
   - the sysroot procfs exec, FUSE-on-Alpine, and `timeout=0` regressions
   - the Rosetta CLI gating regressions
   - the hot-syscall guardrail (`tests/test-bench-guardrail.sh`)

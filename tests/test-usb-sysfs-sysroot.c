@@ -159,14 +159,28 @@ static void check_dotdot_search(bool root)
         expect_search(stat("other/../usb/001/001", &st), &st, &node, root,
                       "stat(\"other/../usb/001/001\")");
 
-    /* grp's group is the host user's, which getgroups reports to a guest that
-     * is not root, and its owner, the host user, has no x bit there.
+    /* stat reports the host user's directory as the guest's own, and the owner
+     * class has no x bit at mode 010, so the group bit is never consulted.
      */
-    TEST("/dev/bus/grp/../usb/001/001 is the node at mode 010");
-    expect_search(stat("/dev/bus/grp/../usb/001/001", &st), &st, &node, true,
+    TEST(
+        "/dev/bus/grp/../usb/001/001 is EACCES for its owner at mode 010, "
+        "the node for root");
+    expect_search(stat("/dev/bus/grp/../usb/001/001", &st), &st, &node, root,
                   "stat(\"/dev/bus/grp/../usb/001/001\")");
     if (!root)
         return;
+
+    /* The group bit decides once the directory is another user's. */
+    TEST("/dev/bus/grp/../usb/001/001 is the node for a member of its group");
+    if (chown("/dev/bus/grp", 1, 4242) != 0 || setegid(4242) != 0 ||
+        seteuid(4242) != 0) {
+        FAIL("chown, setegid or seteuid");
+    } else {
+        expect_search(stat("/dev/bus/grp/../usb/001/001", &st), &st, &node,
+                      true, "stat(\"/dev/bus/grp/../usb/001/001\")");
+    }
+    if (seteuid(0) != 0 || setegid(0) != 0)
+        FAIL("seteuid(0) or setegid(0)");
 
     /* Linux judges a lookup by the fsuid, which follows the euid. */
     TEST("/dev/bus/own/../usb/001/001 is EACCES with euid 4242");

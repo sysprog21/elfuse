@@ -27,6 +27,11 @@ int net_sockaddr_to_mac(const uint8_t *linux_sa,
                         bool create,
                         struct sockaddr_storage *mac_sa);
 
+/* When sun_path is a short symlink net_sockaddr_to_mac made for an over-long
+ * path, copy the path it stands for into out and return true.
+ */
+bool absock_short_link_target(const char *sun_path, char *out, size_t out_sz);
+
 /* Convert a host sockaddr back to the guest form. Pathname AF_UNIX addresses
  * are reverse-mapped through path_host_to_guest (undoing the over-length
  * shortening symlink first) so the guest reads back the spelling it bound or

@@ -5,7 +5,7 @@
  * SPDX-License-Identifier: Apache-2.0
  *
  * This is a native macOS test (not a guest ELF). It deterministically catches
- * two distinct regression classes against the proctitle fix:
+ * three distinct regression classes against the proctitle fix:
  *
  *   (a) any overshoot past the contiguous argv block in the current
  *       implementation. The argv strings are laid out so their NUL
@@ -24,6 +24,9 @@
  *       Without this override the test's catch on reverted code is
  *       non-deterministic because environ's address vs the test's
  *       anonymous mmap is unconstrained.
+ *
+ *   (c) a program name in the stack frame of the call. setprogname keeps the
+ *       pointer, so the name has to survive the return.
  */
 
 #include <signal.h>
@@ -44,6 +47,14 @@ static void on_sigsegv(int sig)
      * meaningful failure when the child exits with 139.
      */
     _exit(139);
+}
+
+/* Overwrite the stack that the previous call used. */
+static __attribute__((noinline)) void reuse_stack(void)
+{
+    volatile char buf[4096];
+    for (size_t i = 0; i < sizeof(buf); i++)
+        buf[i] = 'x';
 }
 
 int main(void)
@@ -136,6 +147,13 @@ int main(void)
     runtime_set_process_title(nparts, argv, "/path/to/busybox");
 
     environ = saved_environ;
+
+    reuse_stack();
+    if (strcmp(getprogname(), "busybox (aarch64-linux)") != 0) {
+        fprintf(stderr,
+                "test-proctitle-host: the program name did not survive\n");
+        return 1;
+    }
 
     /* Tail byte must be NUL, the prefix must form a non-empty C string, and the
      * rewritten title must not have escaped the argv span (the byte after the

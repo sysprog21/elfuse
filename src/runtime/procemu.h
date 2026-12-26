@@ -56,6 +56,16 @@ int proc_intercept_readlink(const char *path, char *buf, size_t bufsiz);
 int proc_intercept_stat_at(const char *path, struct stat *mac_st, bool follow);
 int proc_intercept_stat(const char *path, struct stat *mac_st);
 
+/* Whether stat shows the caller's effective ids as the owner of path, a /proc
+ * name whose mode is mode: the directories of the process itself, except
+ * /proc/self/fd. /proc/<own pid> has to come as /proc/self.
+ */
+bool proc_shows_effective_ids(const char *path, mode_t mode);
+
+/* The link count of /proc/self/task: one for each thread running now, and two.
+ */
+nlink_t proc_task_dir_nlink(void);
+
 /* True when PATH names a live Unix98 pty slave (/dev/pts/N whose master is
  * open), filling out with the same synthesized stat proc_intercept_stat would
  * return. Such a path has no host backing, so metadata operations on it must be

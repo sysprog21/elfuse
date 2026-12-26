@@ -71,6 +71,7 @@
 #include "runtime/thread.h" /* thread_stop_requested */
 #include "syscall/proc.h"
 #include "syscall/signal.h"
+#include "syscall/synth-dev.h"
 
 #define FUSE_KERNEL_VERSION 7
 #define FUSE_KERNEL_MINOR_VERSION 45
@@ -258,7 +259,6 @@ typedef struct {
 #define FUSE_NODE_REF_HASH_SIZE (FUSE_MAX_NODE_REFS * 2)
 #define FUSE_NODE_REF_HASH_EMPTY (-1)
 #define FUSE_NODE_REF_HASH_TOMBSTONE (-2)
-#define FUSE_FAKE_DEV 0xF00D
 
 /* FUSE_FRAME_CAP and FUSE_MAX_NEGOTIATED_WRITE live in proved/fuse.h. */
 

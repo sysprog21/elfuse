@@ -637,6 +637,18 @@ typedef struct {
     int val[SOCK_OPT_COUNT];
 } sock_opt_cache_t;
 
+/* The inode, owner, mode and link count stat reports for a name procemu makes
+ * up, kept by a descriptor of it. ino is 0 when there is none. pid is the
+ * process whose effective ids the name shows (proc_shows_effective_ids), 0 for
+ * any other name.
+ */
+typedef struct {
+    uint64_t ino;
+    int64_t pid;
+    uint32_t uid, gid;
+    uint32_t mode, nlink;
+} proc_identity_t;
+
 typedef struct {
     /* Read lock-free in per-syscall validity gates (e.g. type == FD_CLOSED) and
      * written under fd_lock at open/close. _Atomic makes those lock-free reads
@@ -676,6 +688,9 @@ typedef struct {
      * it apart from a file the guest made and named the same.
      */
     bool image_copy;
+
+    /* For an open of a /proc name, what stat said of the name then. */
+    proc_identity_t proc_identity;
 
     /* Linux gives the file this path intercept stands for a poll method, so
      * epoll_ctl accepts it. Recorded at open because fstat cannot recover it

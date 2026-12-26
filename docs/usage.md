@@ -64,6 +64,80 @@ something other than what was asked for.
 guest's syscalls, so the number the guest sees is elfuse's to choose. The spec is
 numeric, and a bare `UID` sets the group to the same value.
 
+Files follow the same translation. `stat` reports a file the host user owns as
+owned by the user the guest started as. Its group shows as the group the guest
+started as when it is the host user's own, or one the host user is not in: macOS
+gives a new file the group of its directory, such as `wheel` in `/tmp`. A device
+keeps its group, such as `tty` on the terminal. So a file the guest creates
+belongs to the guest, and a later `setuid` does not change who owns it. A file of
+another host user keeps its owner and group, also when both users share the
+group, as `staff` is shared on macOS. A process whose effective user or group
+differs from those, such as one that dropped root under `--fakeroot`, owns the
+files it creates: elfuse records its ids at creation. A `chown` the guest made
+still decides what `stat` reports for that file. The owner shown also drives the
+permission checks elfuse makes itself, such as the execute check of `execve`, so
+a guest process that is not root and runs as the user it started as is judged by
+the owner bits of a file the host user owns. The translation is off when elfuse
+runs as the host's root, and for a file on a FUSE mount, whose daemon reports its
+own owner. A set-user-ID or set-group-ID file the host user owns does not change
+the effective ids even where `stat` shows root as its owner, such as a sysroot
+`su` under `--fakeroot`, because elfuse lets a process that dropped root change
+the mode and the shown owner of the host user's files. The group has one
+exception: when the host user is in `wheel`, a set-group-ID program made in
+`/tmp`, which has that group on the host, runs with an effective gid of 0.
+
+The owner of a new file differs from Linux in these cases:
+
+- In a directory of another group the host user is in, such as `admin` in
+  `/opt/homebrew`, it shows that group, as macOS assigns it. elfuse cannot tell it
+  from a group someone chose for the file.
+- A set-group-ID directory passes its group on, but a directory made in it does not
+  get the bit, so a file made in that one has the creator's group. macOS drops the
+  bit from a directory whose group the host user is not in, such as one in `/tmp`,
+  and that directory passes nothing on either.
+- A pipe or socket without a path has no record, so `fstat` shows the starting
+  user, also to a process that dropped root.
+- A `fork` copies the records to the child, and after that neither process sees the
+  records the other makes.
+- The records last one run. A file created by a process that dropped root in an
+  earlier run shows the starting user.
+- A record is made just after the file, not with it. Another thread that reaches
+  the new file in between sees the starting user as its owner, and a directory,
+  symlink, FIFO or socket it renames there shows the starting user from then on. A
+  file it renames over the new name, of the same type as the new one, takes the
+  creator's ids in place of its own owner. A `chown` it makes there is kept.
+- A file without a name loses its record when its last descriptor closes, even
+  while a copy of the descriptor is in flight on a socket. The receiver sees the
+  starting user. A file another thread removes before the `open` that creates it
+  has returned loses its record as well.
+- `setfsuid` and `setfsgid` change nothing here, so a new file takes the effective
+  ids, not the ones given to them.
+- A file made through a dangling symlink has no record when the directory of the
+  link and its target together are longer than a macOS path can be, 1023 bytes.
+- On a FAT or exFAT volume a new file loses its record at its first write, because
+  macOS gives it another inode number there.
+
+Every create looks at the directory of the new file for the set-group-ID bit,
+which takes about 1 us. Once a process has a record, its own or one a `fork` gave
+it, each `open` of an existing file with `O_CREAT` takes about 1 us more, whoever
+makes it: elfuse first tries to create the file, to know whether it is new. One
+`chown` that macOS refused is enough for that.
+
+`fchmod` on a descriptor of `/dev/shm` or `/dev/pts` itself fails with `EPERM`,
+where Linux lets their owner change the mode. The directory behind `/dev/shm` is
+shared by all runs of the host user and has to stay private to that user.
+
+An image marked by `ELFUSE_FAKEROOT_EXEC` runs as root while the guest keeps the
+user it started as, so every file the elevated process tree creates takes a
+record. Each `fork` copies the records at 24 bytes each: a package install that
+creates 100,000 files adds 2.4 MB to every `fork` it makes after that. A process
+keeps the record of a file that another process deletes, such as an `rm` it
+started, so deleted files count too. After 1,048,576 records for new files elfuse
+stops recording them, and later ones show the starting user. Records that `chown`
+adds have a limit of the same size of their own, past which a `chown` that needs a
+new record fails with `ENOMEM`. While another thread creates a file, that includes
+a `chown` to the owner the file already shows.
+
 `--fakeroot` cannot be combined with a non-root `--user`. Fakeroot starts the guest
 as uid/gid 0, and the setuid permission check grants every id switch on that basis,
 so a guest that reported an unprivileged uid could still call `setuid(0)` at will.

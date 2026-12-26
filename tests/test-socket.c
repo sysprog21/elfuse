@@ -11,11 +11,13 @@
 
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <sys/uio.h>
@@ -806,6 +808,82 @@ static int test_recvmmsg_eof(void)
     return failures;
 }
 
+/* Bytes of a relative socket path that fits Linux's 108-byte sun_path but not
+ * the 104 bytes of macOS's.
+ */
+#define LONG_NAME_LEN 105
+
+/* Bind a socket at name in the current directory, connect to it by the same
+ * name, and read the name back.
+ *
+ * Returns NULL, or what went wrong.
+ */
+static const char *bind_here(const char *name)
+{
+    struct sockaddr_un sa = {.sun_family = AF_UNIX}, got = {0};
+    socklen_t got_len = sizeof(got);
+    snprintf(sa.sun_path, sizeof(sa.sun_path), "%s", name);
+    struct stat st;
+    const char *wrong = NULL;
+    int server = socket(AF_UNIX, SOCK_STREAM, 0);
+    int client = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (server < 0 || client < 0)
+        wrong = "socket";
+    else if (bind(server, (struct sockaddr *) &sa, sizeof(sa)) < 0)
+        wrong = "bind";
+    else if (lstat(name, &st) < 0 || !S_ISSOCK(st.st_mode))
+        wrong = "no socket at the name";
+    else if (listen(server, 1) < 0 ||
+             connect(client, (struct sockaddr *) &sa, sizeof(sa)) < 0)
+        wrong = "connect";
+    else if (getsockname(server, (struct sockaddr *) &got, &got_len) < 0 ||
+             strcmp(got.sun_path, name))
+        wrong = "getsockname gives another name";
+    if (server >= 0)
+        close(server);
+    if (client >= 0)
+        close(client);
+    unlink(name);
+    return wrong;
+}
+
+/* A relative path names a socket in the current directory whatever its length:
+ * the same name works in one directory after another.
+ */
+static int test_long_relative_path(void)
+{
+    printf("test-socket: 19. a relative path of %d bytes... ", LONG_NAME_LEN);
+    char dir[] = "/tmp/elfuse-socket-XXXXXX", old[256];
+    char name[LONG_NAME_LEN + 1];
+    memset(name, 'n', LONG_NAME_LEN);
+    name[LONG_NAME_LEN] = '\0';
+    if (!getcwd(old, sizeof(old)) || !mkdtemp(dir)) {
+        printf("FAIL (fixture: %m)\n");
+        return 1;
+    }
+    const char *wrong = "fixture";
+    if (chdir(dir) == 0 && mkdir("a", 0755) == 0) {
+        wrong = bind_here(name);
+        if (!wrong && chdir("a") == 0)
+            wrong = bind_here(name);
+        if (!wrong && chdir("..") == 0) {
+            memcpy(name, "a/", 2);
+            wrong = bind_here(name);
+        }
+        (void) chdir(dir);
+        rmdir("a");
+    }
+    if (chdir(old) < 0 && !wrong)
+        wrong = "fixture";
+    rmdir(dir);
+    if (wrong) {
+        printf("FAIL (%s)\n", wrong);
+        return 1;
+    }
+    printf("PASS\n");
+    return 0;
+}
+
 int main(void)
 {
     int failures = 0;
@@ -839,6 +917,7 @@ int main(void)
     failures += test_seqpacket_peer_eof();
     failures += test_dgram_peer_close();
     failures += test_recvmmsg_eof();
+    failures += test_long_relative_path();
 
     if (failures == 0) {
         printf("test-socket: all tests passed -- PASS\n");

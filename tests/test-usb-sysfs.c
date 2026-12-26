@@ -1052,6 +1052,19 @@ static void check_device_node(const char *dir, int busnum, int devnum)
                     (int) minor(nst.st_rdev) == want_minor,
                 "dev / node / rdev agree");
 
+    /* Linux gives sysfs and udev's /dev/bus/usb to root, and stat has to say
+     * the same as access(2), which judges these entries by that owner.
+     */
+    TEST("the device's dir, attribute and node belong to root");
+    struct stat dst, ast;
+    char apath[600];
+    snprintf(apath, sizeof(apath), "%s/dev", dir);
+    EXPECT_TRUE(stat(dir, &dst) == 0 && dst.st_uid == 0 && dst.st_gid == 0 &&
+                    stat(apath, &ast) == 0 && ast.st_uid == 0 &&
+                    ast.st_gid == 0 && stat(node, &nst) == 0 &&
+                    nst.st_uid == 0 && nst.st_gid == 0,
+                "owner is not 0:0");
+
     /* The invariant this whole layer rests on: one blob, two views. */
     TEST("descriptors and the node read the same bytes");
     unsigned char *a = NULL, *b = NULL;

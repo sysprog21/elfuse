@@ -468,7 +468,9 @@ static inline bool magiclink_type_acts_on_host_fd(int type)
            type == FD_STDIO;
 }
 
-int path_fd_magiclink_open(const char *path, host_fd_ref_t *ref)
+int path_fd_magiclink_open(const char *path,
+                           host_fd_ref_t *ref,
+                           fd_entry_t *snap_out)
 {
     ref->fd = -1;
     ref->lifetime = NULL;
@@ -498,6 +500,8 @@ int path_fd_magiclink_open(const char *path, host_fd_ref_t *ref)
         if (!magiclink_type_acts_on_host_fd(snap.type))
             return -1;
         ref->fd = snap.host_fd;
+        if (snap_out)
+            *snap_out = snap;
         return 0;
     }
 
@@ -509,6 +513,8 @@ int path_fd_magiclink_open(const char *path, host_fd_ref_t *ref)
         return -1;
     }
     ref->fd = host_fd;
+    if (snap_out)
+        *snap_out = snap;
     return 0;
 }
 
@@ -528,7 +534,7 @@ static bool resolve_fd_magiclink_host_path(const char *path,
                                            size_t outsz)
 {
     host_fd_ref_t ref;
-    if (path_fd_magiclink_open(path, &ref) < 0)
+    if (path_fd_magiclink_open(path, &ref, NULL) < 0)
         return false;
 
     char resolved[PATH_MAX];
@@ -968,7 +974,7 @@ int path_translate_at(guest_fd_t dirfd,
         path_bare_name(tx->guest_path, link_bare, sizeof(link_bare));
     if (link_name != tx->guest_path && tx->guest_path[0] == '/') {
         host_fd_ref_t ref;
-        if (path_fd_magiclink_open(link_name, &ref) == 0) {
+        if (path_fd_magiclink_open(link_name, &ref, NULL) == 0) {
             struct stat st;
             bool is_dir = fstat(ref.fd, &st) == 0 && S_ISDIR(st.st_mode);
             host_fd_ref_close(&ref);

@@ -211,6 +211,14 @@ $(BUILD_DIR)/test-used-regions-host: $(BUILD_DIR)/test-used-regions-host.o \
 	@echo "  LD      $@"
 	$(Q)$(CC) $(CFLAGS) -o $@ $^ $(HVF_LDFLAGS)
 
+## Build the chown overlay host unit test (native macOS binary).
+# The test includes chown-overlay.c, to set its entry count, and stubs the
+# process ids and the fork IPC transport.
+$(BUILD_DIR)/test-chown-overlay-host: \
+		$(BUILD_DIR)/test-chown-overlay-host.o | $(BUILD_DIR)
+	@echo "  LD      $@"
+	$(Q)$(CC) $(CFLAGS) -o $@ $^
+
 ## Build the vCPU run-loop hook API compile test (native macOS binary).
 $(BUILD_DIR)/test-vcpu-run-hooks-host: \
 		$(BUILD_DIR)/test-vcpu-run-hooks-host.o | $(BUILD_DIR)
@@ -427,6 +435,11 @@ $(BUILD_DIR)/test-usbdev-ioctl-departed: tests/test-usbdev-ioctl-departed.c \
 		$(DEPARTED_HEADER) | $(BUILD_DIR)
 	@echo "  CROSS   $<"
 	$(Q)$(CROSS_COMPILE)gcc $(CROSS_TEST_CFLAGS) -I$(BUILD_DIR) -o $@ $<
+
+# test-chown-overlay starts threads to change the link count of /proc/self/task.
+$(BUILD_DIR)/test-chown-overlay: tests/test-chown-overlay.c | $(BUILD_DIR)
+	@echo "  CROSS   $< (with -lpthread)"
+	$(Q)$(CROSS_COMPILE)gcc $(CROSS_TEST_CFLAGS) -o $@ $< -lpthread
 
 # test-rlimit-fsize starts a second thread to show SIGXFSZ is sent to the thread
 # that wrote.

@@ -176,6 +176,26 @@ static void check_no_follow_ops_spare_the_target(void)
     unlink("/fd-magiclink.moved");
 }
 
+/* lstat names the link, so it answers whether or not the descriptor is open. */
+static void check_lstat_reports_the_link(void)
+{
+    struct stat st;
+    TEST("lstat of /dev/stdin reports the link");
+    EXPECT_TRUE(lstat("/dev/stdin", &st) == 0 && S_ISLNK(st.st_mode),
+                "lstat followed the link");
+
+    TEST("lstat of /dev/stdin with fd 0 closed");
+    int saved = dup(0);
+    close(0);
+    EXPECT_TRUE(lstat("/dev/stdin", &st) == 0 && S_ISLNK(st.st_mode) &&
+                    stat("/dev/stdin", &st) < 0 && errno == ENOENT,
+                "the answer depended on the descriptor");
+    if (saved >= 0) {
+        dup2(saved, 0);
+        close(saved);
+    }
+}
+
 /* Linux resolves both the pid and the fd component through name_to_int(), which
  * rejects a sign, leading whitespace, and a leading zero past "0" itself.
  */
@@ -289,6 +309,7 @@ int main(void)
     check_follow_style_ops();
     check_follows_descriptor_not_path();
     check_no_follow_ops_spare_the_target();
+    check_lstat_reports_the_link();
     check_strict_name_parsing();
     check_intercepts_unchanged();
 

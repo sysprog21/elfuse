@@ -30,6 +30,7 @@
 #include "runtime/procemu.h"
 #include "syscall/linux-wire.h"
 #include "syscall/asyncio.h"
+#include "syscall/fs.h"
 #include "syscall/internal.h"
 #include "syscall/poll.h"
 #include "syscall/proc.h"
@@ -315,6 +316,7 @@ static inline void fd_init_entry(int fd,
             fd_alias_spec.nonblock_owned = src->nonblock_owned;
             fd_alias_spec.path_poll_capable = src->path_poll_capable;
             fd_alias_spec.image_copy = src->image_copy;
+            fd_alias_spec.proc_identity = src->proc_identity;
         }
     }
 
@@ -356,6 +358,8 @@ static inline void fd_init_entry(int fd,
     fd_table[fd].path_poll_capable =
         fd_alias_pending && fd_alias_spec.path_poll_capable;
     fd_table[fd].image_copy = fd_alias_pending && fd_alias_spec.image_copy;
+    fd_table[fd].proc_identity =
+        fd_alias_pending ? fd_alias_spec.proc_identity : (proc_identity_t) {0};
     fd_table[fd].seals = 0;
 
     /* Whether a host read/write can block, so the fast-path and slow-path
@@ -885,6 +889,7 @@ fd_lifetime_t *fd_mark_closed_unlocked(int fd)
     fd_table[fd].proc_path[0] = '\0';
     fd_table[fd].path_poll_capable = false;
     fd_table[fd].image_copy = false;
+    fd_table[fd].proc_identity = (proc_identity_t) {0};
     fd_table[fd].linux_flags = 0;
     fd_table[fd].seals = 0;
     fd_table[fd].fasync_owner_type = FASYNC_OWNER_NONE;
@@ -1473,6 +1478,11 @@ void fd_cleanup_entry(int guest_fd, const fd_entry_t *snap)
      * yet, so the descriptor is still plain and still closable here.
      */
     bool stream_owns_host_fd = snap->type == FD_DIR && snap->dir;
+
+    /* Here rather than in sys_close, so that close_range, dup2 over an open fd
+     * and the CLOEXEC sweep of execve drop the record too.
+     */
+    chown_overlay_clear_closed_unlinked_fd(snap->host_fd);
 
     /* epoll_instance_t shares the dir field with dir_stream_t. */
     if (snap->dir && snap->type == FD_EPOLL)

@@ -1890,9 +1890,10 @@ where Linux serves the node.
 
 Only the search on the name before a `..` uses the guest's IDs; the host walks
 every other name with the host user's credentials, as for any sysroot path. With
-`mine` at mode `700` and owned by the host user, the default guest uid 1000
-reaches `/dev/bus/mine/f`, where Linux answers `EACCES`, and gets `EACCES`, as
-on Linux, for `/dev/bus/mine/../usb/001/001`. Under `--fakeroot`, with `other`
+`mine` at mode `700` and owned by the host user, a guest started with
+`--fakeroot` sees `mine` as root's; after `seteuid(4242)` it reaches
+`/dev/bus/mine/f`, where Linux answers `EACCES`, and gets `EACCES`, as on Linux,
+for `/dev/bus/mine/../usb/001/001`. Under `--fakeroot`, with `other`
 at mode `000` and a host user other than root,
 `/dev/bus/other/f/../../usb/001/001` is `EACCES` for a file `f`, where Linux
 answers `ENOTDIR`. The search check and the lookup of the rewritten name are two
@@ -1939,7 +1940,41 @@ placeholder file: libusb `fstat`s the node it just opened and refuses anything
 that is not a character device, so the descriptor has to report the character
 device the path side described. `/proc` stays `O_PATH`-only there: its
 descriptors are real host files whose contents are the answer, and stamping
-their type would misdescribe the object the guest is reading.
+their size and times would misdescribe the object the guest is reading. The
+device, inode, mode, link count, uid and gid differ there: the open records what
+`stat` said of the name, since the host file is elfuse's own, often an unlinked
+temporary one. The same holds for `/etc/mtab`, `/dev/shm` and `/dev/pts`.
+`fchown` by root replaces the owner. It fails with `EPERM` for anyone else, as on
+Linux, and `fchmod` does for everyone.
+
+Some descriptors record nothing and show the host file: one received over a
+socket, one of a name `open` serves and `stat` does not (`/proc/mounts`,
+`/proc/self/limits`), and one of the `/etc/passwd` or `/etc/group` elfuse makes
+up when there is no sysroot.
+
+A later `setuid` does not change what was recorded, except for a directory of the
+process in `/proc/self` other than `fd`: its descriptor follows the effective ids
+the process has now, and one of `/proc/self/task` the number of threads, so
+`fstat` agrees with `stat` of the name. Linux does the same for `/proc/self` and
+`/proc/self/task/TID`, and for that link count. For any other name it changes the
+owner on an open descriptor once something looks the name up again. So before
+that, elfuse already shows the new ids on `/proc/self/task` or
+`/proc/self/fdinfo`, and after it, still the old ones on a file. In a fork child
+such a descriptor still names the parent's directory. It shows what the parent
+had at the fork, while Linux follows the parent's later changes too.
+
+`stat` of a `/proc/self` name shows the effective ids for a directory and the
+real ids for a file and for `/proc/self/fd`. On Linux those belong to root once
+the process has changed its effective ids, and to the effective ids again after
+`prctl(PR_SET_DUMPABLE, 1)`, which elfuse accepts and does not track. So the two
+agree after a `seteuid` by root, and differ after a full `setuid`: elfuse shows
+the new ids and Linux shows root.
+
+`stat` of `/proc/self/fd/N` or `/dev/fd/N` is answered by the code behind
+`fstat` of `N`, so the two agree for every kind of descriptor. `lstat` does not
+go there, but it does not give the symbolic link that Linux gives either:
+`/proc/self/fd/N` shows the file that `N` is open on, and `/dev/fd/N` the one
+that elfuse's own host descriptor `N` is open on.
 
 The stamp and the descriptor are read in one `fd_lock` window
 (`host_fd_ref_open_entry`). They are two facts about one open file description,

@@ -6,6 +6,7 @@
  */
 
 #include <fcntl.h>
+#include <limits.h>
 #include <stdatomic.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -216,13 +217,20 @@ void absock_encode_name(const char *dir,
     }
 }
 
+/* First letter of a link's name: the path it stands for is absolute, or was
+ * relative and has the current directory in front.
+ */
+#define ABSOCK_LINK_ABSOLUTE 'p'
+#define ABSOCK_LINK_RELATIVE 'r'
+
 int absock_link_name(const char *dir,
                      const char *host_path,
                      char *out,
                      size_t out_sz)
 {
     size_t len = strlen(host_path);
-    int n = snprintf(out, out_sz, "%s/p%d-", dir, (int) getpid());
+    int n = snprintf(out, out_sz, "%s/%c%d-", dir, ABSOCK_LINK_ABSOLUTE,
+                     (int) getpid());
 
     if (n < 0 || (size_t) n >= out_sz ||
         out_sz - (size_t) n < ABSOCK_DIGEST_HEX + 1) {
@@ -351,20 +359,53 @@ static void absock_record_link_locked(const char *link_path)
     absock_link_count++;
 }
 
+/* What a relative socket path is joined to the current directory with in the
+ * target of its link. getcwd returns no "." component, so the first separator
+ * in a target is this one.
+ */
+#define ABSOCK_CWD_SEP "/./"
+
+/* Put the current directory in front of the relative path. */
+static int absock_path_from_cwd(const char *path, char *out, size_t out_sz)
+{
+    char cwd[PATH_MAX];
+    if (!getcwd(cwd, sizeof(cwd)))
+        return -1;
+    int n = snprintf(out, out_sz, "%s" ABSOCK_CWD_SEP "%s", cwd, path);
+    if (n < 0 || (size_t) n >= out_sz) {
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    return 0;
+}
+
 /* Point a short symlink in the private absock dir at an over-long translated
  * socket path so it fits sun_path. bind(2) through a dangling symlink creates
  * the socket at the target and connect(2) follows it (probed on macOS 15). The
  * link name is pid-scoped (absock_link_name), so no two live processes ever
  * share one: a connect re-derives its own link, never a sibling's.
+ *
+ * The host resolves a link's relative target from the directory of the link, so
+ * the target of a relative path starts with the current directory.
  */
 static int absock_shorten_path(const char *host_path, char *out, size_t out_sz)
 {
+    char from_cwd[LINUX_PATH_MAX];
+    bool relative = host_path[0] != '/';
+    if (relative) {
+        if (absock_path_from_cwd(host_path, from_cwd, sizeof(from_cwd)) < 0)
+            return -1;
+        host_path = from_cwd;
+    }
+
     pthread_mutex_lock(&absock_lock);
     if (absock_ensure_dir_locked() < 0 ||
         absock_link_name(absock_dir, host_path, out, out_sz) < 0) {
         pthread_mutex_unlock(&absock_lock);
         return -1;
     }
+    if (relative)
+        out[strlen(absock_dir) + 1] = ABSOCK_LINK_RELATIVE;
     int rc = symlink(host_path, out);
 
     /* ENOENT here is the namespace directory vanishing between the ensure above
@@ -399,6 +440,23 @@ static int absock_shorten_path(const char *host_path, char *out, size_t out_sz)
     absock_record_link_locked(out);
     pthread_mutex_unlock(&absock_lock);
     return 0;
+}
+
+bool absock_short_link_target(const char *sun_path, char *out, size_t out_sz)
+{
+    pthread_mutex_lock(&absock_lock);
+    size_t dir_len = strlen(absock_dir);
+    bool ours = dir_len > 0 && !strncmp(sun_path, absock_dir, dir_len) &&
+                sun_path[dir_len] == '/';
+    pthread_mutex_unlock(&absock_lock);
+    if (!ours)
+        return false;
+
+    ssize_t n = readlink(sun_path, out, out_sz);
+    if (n < 0 || (size_t) n >= out_sz)
+        return false;
+    out[n] = '\0';
+    return true;
 }
 
 /* Reverse-map one returned pathname AF_UNIX address to its guest spelling.
@@ -446,7 +504,15 @@ static int absock_sockaddr_un_from_mac(const struct sockaddr_un *sun,
         ssize_t n = readlink(host_path, target, sizeof(target) - 1);
         if (n > 0) {
             target[n] = '\0';
-            str_copy_trunc(host_path, target, sizeof(host_path));
+
+            /* The guest gave a relative path, so it reads back without the
+             * directory absock_shorten_path put in front.
+             */
+            const char *path = target;
+            const char *sep = strstr(target, ABSOCK_CWD_SEP);
+            if (host_path[ns_len + 1] == ABSOCK_LINK_RELATIVE && sep)
+                path = sep + strlen(ABSOCK_CWD_SEP);
+            str_copy_trunc(host_path, path, sizeof(host_path));
         }
     }
 

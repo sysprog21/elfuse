@@ -434,7 +434,8 @@ int path_fd_magiclink_guest_fd(const char *path);
  * ("/proc/self/fd/<n>", the own-pid spelling, "/dev/fd/<n>", "/dev/std*").
  *
  * Returns 0, or -1 when the path is not that shape or its descriptor is not
- * backed by a plain host object. On success the caller must hand *ref to
+ * backed by a plain host object. snap_out, when not NULL, gets the descriptor's
+ * table entry, read with the reference. On success the caller must hand *ref to
  * host_fd_ref_close and must not close ref->fd itself: this is the guest's own
  * descriptor, borrowed, not a private duplicate. Closing it directly would shut
  * the guest's fd, and on a file the guest has locked it would drop every record
@@ -446,4 +447,6 @@ int path_fd_magiclink_guest_fd(const char *path);
  * different inode if the file is renamed, or unlinked and recreated, in
  * between.
  */
-int path_fd_magiclink_open(const char *path, host_fd_ref_t *ref);
+int path_fd_magiclink_open(const char *path,
+                           host_fd_ref_t *ref,
+                           fd_entry_t *snap_out);

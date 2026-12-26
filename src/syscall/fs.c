@@ -56,6 +56,7 @@ _Static_assert(NAME_MAX == DIRENT64_NAME_MAX,
 #include "syscall/proc.h"
 #include "syscall/proc-pidfd.h" /* pidfd_pin */
 #include "syscall/signal.h"
+#include "syscall/synth-dev.h"
 #include "syscall/sys.h"
 
 /* Linux dirent64 layout. */
@@ -114,6 +115,9 @@ typedef struct removed_overlay_identity {
 } removed_overlay_identity_t;
 
 static pthread_mutex_t removed_overlay_lock = PTHREAD_MUTEX_INITIALIZER;
+
+/* Entries on the list. Changed only under removed_overlay_lock. */
+static _Atomic size_t removed_overlay_count;
 static removed_overlay_identity_t *removed_overlay_identities;
 
 static bool stat_identity_will_disappear(const struct stat *st)
@@ -658,6 +662,31 @@ static bool image_copy_stamp(const char *name,
            str_copy_trunc(out, name, outsz) < outsz;
 }
 
+/* What stat reports for name, just opened as type, for the fstat of the new
+ * descriptor. Empty for a name procemu does not make up, and for /sys and
+ * /dev/bus, whose fstat looks the name up. /proc/<own pid> arrives here as
+ * /proc/self.
+ */
+static proc_identity_t proc_identity_of(const char *name, int type)
+{
+    struct stat st;
+    if (!path_might_use_stat_intercept(name) ||
+        path_prefix_match(name, "/sys", 4) ||
+        path_prefix_match(name, "/dev/bus", 8) ||
+        proc_intercept_stat_at(name, &st, true) != 0 ||
+        st.st_dev != PROC_SYNTH_DEV ||
+        (type != FD_PATH && S_ISDIR(st.st_mode) != (type == FD_DIR)))
+        return (proc_identity_t) {0};
+    return (proc_identity_t) {
+        .ino = st.st_ino,
+        .pid = proc_shows_effective_ids(name, st.st_mode) ? proc_get_pid() : 0,
+        .uid = st.st_uid,
+        .gid = st.st_gid,
+        .mode = st.st_mode,
+        .nlink = st.st_nlink,
+    };
+}
+
 /* spec is the description this fd inherits from, or NULL for a fresh one. Only
  * the magic-link open passes one: it implements the open as a dup, so the host
  * flags are shared with the source and must not be probed or changed.
@@ -729,6 +758,16 @@ static int fd_alloc_opened_host(int host_fd,
             : resolve_virtual_path(virtual_path, proc_path_buf,
                                    sizeof(proc_path_buf));
 
+    /* A /proc name without a stamp is a link, and the descriptor is of its
+     * target.
+     */
+    proc_identity_t proc_identity = {0};
+    if (!spec && !image_copy &&
+        (have_proc_path ||
+         (virtual_path && !path_prefix_match(virtual_path, "/proc", 5))))
+        proc_identity = proc_identity_of(
+            have_proc_path ? proc_path_buf : virtual_path, type);
+
     /* Publish linux_flags, proc_path, and the urandom bitmap bit atomically
      * with respect to the slot's identity. The allocator drops fd_lock before
      * returning, so a sibling vCPU's pathological close(guest_fd) + open()
@@ -761,6 +800,7 @@ static int fd_alloc_opened_host(int host_fd,
             fd_table[guest_fd].path_poll_capable =
                 path_intercept_poll_capable(virtual_path);
             fd_table[guest_fd].image_copy = image_copy;
+            fd_table[guest_fd].proc_identity = proc_identity;
         }
         bool readable_urandom =
             type == FD_URANDOM &&
@@ -859,6 +899,124 @@ static int open_nonblocking_writer(int dirfd,
     }
 }
 
+/* Record @creator, read before the create, as the owner of the host file at
+ * dirfd/path, which the caller has just created with @type, an S_IFMT value.
+ * The name is looked up again, so a rename in between misses the record. A file
+ * of another type renamed over the name is left alone; one of the same type
+ * takes the record in place of its own. Ends the create.
+ */
+static void record_created_at(int dirfd,
+                              const char *path,
+                              mode_t type,
+                              const chown_overlay_creator_t *creator)
+{
+    struct stat st;
+    if (creator->record &&
+        fstatat(dirfd, path, &st, AT_SYMLINK_NOFOLLOW) == 0 &&
+        (st.st_mode & S_IFMT) == type)
+        chown_overlay_record_creator(&st, creator);
+    chown_overlay_creator_done(creator);
+}
+
+/* record_created_at for a file the caller has just created and holds open. */
+static void record_created_fd(int fd, const chown_overlay_creator_t *creator)
+{
+    struct stat st;
+    if (creator->record && fstat(fd, &st) == 0)
+        chown_overlay_record_creator(&st, creator);
+    chown_overlay_creator_done(creator);
+}
+
+/* Rounds open_or_create runs while another process keeps removing the name
+ * between its two opens.
+ */
+#define OPEN_CREATE_TRIES 64
+
+/* open_host_file with O_CREAT, except that it may open a directory. */
+static int open_or_create(int dirfd, const char *path, int flags, mode_t mode)
+{
+    char name[PATH_MAX], target[LINUX_PATH_MAX];
+    int links = 0;
+    for (int tries = 0; tries < OPEN_CREATE_TRIES;) {
+        chown_overlay_creator_t creator = chown_overlay_creator_at(dirfd, path);
+        if (!creator.record)
+            return open_nonblocking_writer(dirfd, path, flags, mode);
+
+        int fd = open_nonblocking_writer(dirfd, path, flags | O_EXCL, mode);
+        if (fd >= 0) {
+            record_created_fd(fd, &creator);
+            return fd;
+        }
+
+        /* Before the next open, which can wait for a FIFO's reader. */
+        chown_overlay_creator_done(&creator);
+        if ((flags & O_EXCL) || errno != EEXIST)
+            return -1;
+
+        fd = open_nonblocking_writer(dirfd, path, flags & ~O_CREAT, mode);
+        if (fd >= 0 || errno != ENOENT)
+            return fd;
+
+        /* The name was there but led nowhere. Either the file was removed
+         * between the two opens, and the next round creates it, or the name is
+         * a dangling symlink, which O_EXCL does not follow: the next round
+         * creates its target, named from the directory holding the link as the
+         * host would. An O_NOFOLLOW open of a link has failed with ELOOP above,
+         * so there the file was removed, and a link found now is a later one.
+         */
+        if (flags & O_NOFOLLOW) {
+            tries++;
+            continue;
+        }
+        ssize_t n = readlinkat(dirfd, path, target, sizeof(target) - 1);
+        if (n < 0) {
+            /* Removed, or no longer a link: try again. */
+            if (errno != ENOENT && errno != EINVAL)
+                return -1;
+            tries++;
+            continue;
+        }
+        target[n] = '\0';
+        if (++links > MAXSYMLINKS) {
+            errno = ELOOP;
+            return -1;
+        }
+        const char *slash = strrchr(path, '/');
+        size_t dir_len = slash ? (size_t) (slash - path) + 1 : 0;
+        char next[PATH_MAX];
+
+        /* The host can still follow a link whose directory and target do not
+         * fit one path. The new file then gets no record.
+         */
+        if (path_splice_link_target(path, dir_len, target, "", next,
+                                    sizeof(next)) < 0)
+            return open_nonblocking_writer(dirfd, path, flags, mode);
+        str_copy_trunc(name, next, sizeof(name));
+        path = name;
+    }
+
+    /* Without O_CREAT, so that no file is created without a record. */
+    return open_nonblocking_writer(dirfd, path, flags & ~O_CREAT, mode);
+}
+
+int open_host_file(int dirfd, const char *path, int flags, mode_t mode)
+{
+    if (!(flags & O_CREAT))
+        return open_nonblocking_writer(dirfd, path, flags, mode);
+
+    int fd = open_or_create(dirfd, path, flags, mode);
+    struct stat st;
+
+    /* Linux refuses a directory with O_CREAT. macOS opens one for reading. */
+    if (fd >= 0 && (flags & O_ACCMODE) == O_RDONLY && fstat(fd, &st) == 0 &&
+        S_ISDIR(st.st_mode)) {
+        close(fd);
+        errno = EISDIR;
+        return -1;
+    }
+    return fd;
+}
+
 /* @walk_flags may hold PATH_TR_CREATE_FOLLOW, which lets the path layer follow
  * a link ending an O_CREAT name, and PATH_TR_NO_MAGICLINKS.
  */
@@ -910,8 +1068,7 @@ int64_t sys_openat_path(guest_t *g,
     int flags = translate_open_flags(linux_flags);
     if (!tx.fuse_path && tx.proc_resolved == 0 && dirfd == LINUX_AT_FDCWD &&
         pathp[0] != '/' && !proc_get_sysroot()) {
-        int host_fd =
-            open_nonblocking_writer(AT_FDCWD, tx.host_path, flags, mode);
+        int host_fd = open_host_file(AT_FDCWD, tx.host_path, flags, mode);
         if (host_fd < 0)
             return linux_errno();
 
@@ -954,6 +1111,17 @@ int64_t sys_openat_path(guest_t *g,
         bool image_copy = false;
         int intercepted = proc_intercept_open(g, tx.intercept_path, linux_flags,
                                               mode, &image_copy);
+        if (intercepted >= 0 && (linux_flags & LINUX_O_CREAT)) {
+            /* An fd magic link (/dev/fd/N, /dev/stdin) can lead to a directory,
+             * which Linux refuses as in open_host_file.
+             */
+            struct stat st;
+            if (fstat(intercepted, &st) == 0 && S_ISDIR(st.st_mode)) {
+                close(intercepted);
+                return linux_flags & LINUX_O_EXCL ? -LINUX_EEXIST
+                                                  : -LINUX_EISDIR;
+            }
+        }
         if (intercepted >= 0) {
             /* Got a host fd from the intercept. Device nodes (/dev/...) use
              * fd_alloc() for POSIX lowest-fd semantics because busybox sh
@@ -1048,8 +1216,7 @@ int64_t sys_openat_path(guest_t *g,
     }
 
     if (dirfd == LINUX_AT_FDCWD) {
-        int host_fd =
-            open_nonblocking_writer(AT_FDCWD, tx.host_path, flags, mode);
+        int host_fd = open_host_file(AT_FDCWD, tx.host_path, flags, mode);
         if (host_fd < 0)
             return linux_errno();
 
@@ -1070,8 +1237,7 @@ int64_t sys_openat_path(guest_t *g,
     if (ref_err < 0)
         return ref_err;
 
-    int host_fd =
-        open_nonblocking_writer(dir_ref.fd, tx.host_path, flags, mode);
+    int host_fd = open_host_file(dir_ref.fd, tx.host_path, flags, mode);
     if (host_fd < 0 && errno == ENOENT) {
         /* Relative walkers (systemd chase() opens one component per openat)
          * step from host-backed directories into synthetic subtrees the host
@@ -1176,6 +1342,8 @@ static void removed_overlay_identity_remove(const struct stat *st)
         if (e->dev == dev && e->ino == ino) {
             *prev = e->next;
             free(e);
+            atomic_fetch_sub_explicit(&removed_overlay_count, 1,
+                                      memory_order_release);
             break;
         }
     }
@@ -1202,6 +1370,8 @@ static void removed_overlay_identity_add(const struct stat *st)
         e->ino = ino;
         e->next = removed_overlay_identities;
         removed_overlay_identities = e;
+        atomic_fetch_add_explicit(&removed_overlay_count, 1,
+                                  memory_order_release);
     }
     pthread_mutex_unlock(&removed_overlay_lock);
 }
@@ -1220,19 +1390,27 @@ static void chown_overlay_clear_removed_identity(const struct stat *st)
     chown_overlay_clear((uint64_t) st->st_dev, (uint64_t) st->st_ino);
 }
 
-static void chown_overlay_clear_closed_unlinked_fd(int host_fd)
+void chown_overlay_clear_closed_unlinked_fd(int host_fd)
 {
+    /* Every close comes here, most of them in a guest with nothing to drop. An
+     * entry this close has to see was made before the slot was retired, or by
+     * an unlink that looks at the fd table after adding it.
+     */
+    if (chown_overlay_empty() &&
+        atomic_load_explicit(&removed_overlay_count, memory_order_acquire) == 0)
+        return;
+
     struct stat st;
     if (fstat(host_fd, &st) < 0)
         return;
 
-    if (st.st_nlink == 0 && !stat_identity_has_open_fd(&st)) {
-        removed_overlay_identity_remove(&st);
-        chown_overlay_clear((uint64_t) st.st_dev, (uint64_t) st.st_ino);
-        return;
-    }
-
-    if (removed_overlay_identity_contains(&st) &&
+    /* Ask for the record before the scan of the fd table: a pipe has no links
+     * either, and each one closed would pay for that scan.
+     */
+    bool unlinked =
+        st.st_nlink == 0 &&
+        chown_overlay_recorded((uint64_t) st.st_dev, (uint64_t) st.st_ino);
+    if ((unlinked || removed_overlay_identity_contains(&st)) &&
         !stat_identity_has_open_fd(&st)) {
         removed_overlay_identity_remove(&st);
         chown_overlay_clear((uint64_t) st.st_dev, (uint64_t) st.st_ino);
@@ -1270,7 +1448,6 @@ int64_t sys_close(int fd)
     if (!fd_snapshot_and_close_relaxed(fd, &snap))
         return -LINUX_EBADF;
 
-    chown_overlay_clear_closed_unlinked_fd(snap.host_fd);
     fd_cleanup_entry(fd, &snap);
     return 0;
 }
@@ -3184,11 +3361,16 @@ int64_t sys_mkdirat(guest_t *g, int dirfd, uint64_t path_gva, int mode)
     if (ref_err < 0)
         return ref_err;
 
+    chown_overlay_creator_t creator = chown_overlay_creator_at(
+        path_translation_dirfd(&tx, &dir_ref), tx.host_path);
     if (mkdirat(path_translation_dirfd(&tx, &dir_ref), tx.host_path,
                 (mode_t) mode) < 0) {
+        chown_overlay_creator_done(&creator);
         host_fd_ref_close(&dir_ref);
         return linux_errno();
     }
+    record_created_at(path_translation_dirfd(&tx, &dir_ref), tx.host_path,
+                      S_IFDIR, &creator);
 
     host_fd_ref_close(&dir_ref);
     return 0;
@@ -3342,22 +3524,32 @@ int64_t sys_mknodat(guest_t *g, int dirfd, uint64_t path_gva, int mode, int dev)
      * nodes need root
      */
     if (S_ISFIFO(mode)) {
+        chown_overlay_creator_t creator = chown_overlay_creator_at(
+            path_translation_dirfd(&tx, &dir_ref), tx.host_path);
         if (mkfifoat(path_translation_dirfd(&tx, &dir_ref), tx.host_path,
                      mode & 0777) < 0) {
+            chown_overlay_creator_done(&creator);
             host_fd_ref_close(&dir_ref);
             return linux_errno();
         }
+        record_created_at(path_translation_dirfd(&tx, &dir_ref), tx.host_path,
+                          S_IFIFO, &creator);
         host_fd_ref_close(&dir_ref);
         return 0;
     }
 
     /* Regular files: create an empty file */
     if (S_ISREG(mode) || (mode & S_IFMT) == 0) {
+        chown_overlay_creator_t creator = chown_overlay_creator_at(
+            path_translation_dirfd(&tx, &dir_ref), tx.host_path);
         int fd = openat(path_translation_dirfd(&tx, &dir_ref), tx.host_path,
                         O_CREAT | O_WRONLY | O_EXCL, mode & 0777);
         host_fd_ref_close(&dir_ref);
-        if (fd < 0)
+        if (fd < 0) {
+            chown_overlay_creator_done(&creator);
             return linux_errno();
+        }
+        record_created_fd(fd, &creator);
         close(fd);
         return 0;
     }
@@ -3524,11 +3716,16 @@ int64_t sys_symlinkat(guest_t *g,
     }
 
     /* Resolve linkpath (the new symlink location) through sysroot */
+    chown_overlay_creator_t creator = chown_overlay_creator_at(
+        path_translation_dirfd(&tx, &dir_ref), tx.host_path);
     if (symlinkat(host_target, path_translation_dirfd(&tx, &dir_ref),
                   tx.host_path) < 0) {
+        chown_overlay_creator_done(&creator);
         host_fd_ref_close(&dir_ref);
         return linux_errno();
     }
+    record_created_at(path_translation_dirfd(&tx, &dir_ref), tx.host_path,
+                      S_IFLNK, &creator);
 
     host_fd_ref_close(&dir_ref);
     return 0;
@@ -3608,11 +3805,21 @@ int64_t sys_linkat(guest_t *g,
         }
         target[target_len] = '\0';
 
+        chown_overlay_creator_t creator = chown_overlay_creator();
         if (symlinkat(target, new_host_dirfd, new_tx.host_path) < 0) {
+            chown_overlay_creator_done(&creator);
             host_fd_ref_close(&olddir_ref);
             host_fd_ref_close(&newdir_ref);
             return linux_errno();
         }
+
+        /* A hard link shares the source's inode, so its owner too. */
+        struct stat new_st;
+        if (fstatat(new_host_dirfd, new_tx.host_path, &new_st,
+                    AT_SYMLINK_NOFOLLOW) == 0 &&
+            S_ISLNK(new_st.st_mode))
+            chown_overlay_copy_owner(&old_st, &new_st, &creator);
+        chown_overlay_creator_done(&creator);
     }
 
     host_fd_ref_close(&olddir_ref);
@@ -3685,6 +3892,11 @@ int64_t sys_faccessat(guest_t *g,
                                    !(flags & LINUX_AT_SYMLINK_NOFOLLOW));
         if (intercepted == 0) {
             host_fd_ref_close(&dir_ref);
+
+            /* A /dev/shm file and one behind /proc/self/fd/N are host files, so
+             * judge by the owner stat shows for them.
+             */
+            chown_overlay_apply(&intercepted_st);
             if (path_check_intercept_access(&intercepted_st, mode, flags) < 0)
                 return linux_errno();
             return 0;
@@ -3860,32 +4072,60 @@ int64_t sys_truncate(guest_t *g, uint64_t path_gva, int64_t length)
  * A FUSE file slot carries no host descriptor, so the pin itself fails on it;
  * the type is asked again only to keep the ENOSYS such a slot always reported.
  */
-static int64_t at_empty_path_ref_open(int dirfd, host_fd_ref_t *ref)
+static int64_t at_empty_path_ref_open(int dirfd,
+                                      host_fd_ref_t *ref,
+                                      fd_entry_t *snap)
 {
-    fd_entry_t snap;
-    int64_t err = host_fd_ref_open_entry(dirfd, ref, &snap);
-    int type = err < 0 ? fd_get_type(dirfd) : snap.type;
+    int64_t err = host_fd_ref_open_entry(dirfd, ref, snap);
+    int type = err < 0 ? fd_get_type(dirfd) : snap->type;
     if (type == FD_FUSE_DEV || type == FD_FUSE_FILE || type == FD_FUSE_DIR)
         err = -LINUX_ENOSYS;
-    else if (err == 0 && snap.type == FD_PATH && snap.proc_path[0] != '\0')
+    else if (err == 0 && snap->type == FD_PATH && snap->proc_path[0] != '\0')
         err = -LINUX_EPERM;
     if (err < 0)
         host_fd_ref_close(ref);
     return err;
 }
 
+/* host_fd_ref_open_io with the slot's entry from the same lookup. */
+static int64_t fd_ref_open_io_entry(int fd,
+                                    host_fd_ref_t *ref,
+                                    fd_entry_t *snap)
+{
+    int64_t err = host_fd_ref_open_entry(fd, ref, snap);
+    if (err == 0 && snap->type == FD_PATH) {
+        host_fd_ref_close(ref);
+        err = -LINUX_EBADF;
+    }
+    return err;
+}
+
+/* chmod the file behind a descriptor and drop the reference. A name procemu
+ * makes up keeps its mode: Linux answers EPERM for a /proc file, and the host
+ * file is elfuse's own. fstat of /dev/shm says 1777, and that mode given to the
+ * host directory, which later runs share, makes them refuse it as not private.
+ */
+static int64_t fd_ref_chmod(host_fd_ref_t *ref,
+                            const fd_entry_t *snap,
+                            uint32_t mode)
+{
+    int64_t rc = 0;
+    if (snap->proc_identity.ino != 0)
+        rc = -LINUX_EPERM;
+    else if (fchmod(ref->fd, mode) < 0)
+        rc = linux_errno();
+    host_fd_ref_close(ref);
+    return rc;
+}
+
 int64_t sys_fchmod(int fd, uint32_t mode)
 {
     host_fd_ref_t host_ref;
-    int64_t ref_err = host_fd_ref_open_io(fd, &host_ref);
+    fd_entry_t snap;
+    int64_t ref_err = fd_ref_open_io_entry(fd, &host_ref, &snap);
     if (ref_err < 0)
         return ref_err;
-    if (fchmod(host_ref.fd, mode) < 0) {
-        host_fd_ref_close(&host_ref);
-        return linux_errno();
-    }
-    host_fd_ref_close(&host_ref);
-    return 0;
+    return fd_ref_chmod(&host_ref, &snap, mode);
 }
 
 /* Guard for an AT_EMPTY_PATH operation on AT_FDCWD. That form never reaches
@@ -3936,15 +4176,11 @@ int64_t sys_fchmodat(guest_t *g,
         }
 
         host_fd_ref_t ref;
-        int64_t ref_err = at_empty_path_ref_open(dirfd, &ref);
+        fd_entry_t snap;
+        int64_t ref_err = at_empty_path_ref_open(dirfd, &ref, &snap);
         if (ref_err < 0)
             return ref_err;
-        if (fchmod(ref.fd, mode) < 0) {
-            host_fd_ref_close(&ref);
-            return linux_errno();
-        }
-        host_fd_ref_close(&ref);
-        return 0;
+        return fd_ref_chmod(&ref, &snap, mode);
     }
 
     /* An fd magic link names the descriptor's file, and Linux resolves it
@@ -3953,11 +4189,9 @@ int64_t sys_fchmodat(guest_t *g,
      */
     if (!(flags & LINUX_AT_SYMLINK_NOFOLLOW)) {
         host_fd_ref_t magic;
-        if (path_fd_magiclink_open(path, &magic) == 0) {
-            int mrc = fchmod(magic.fd, mode);
-            host_fd_ref_close(&magic);
-            return mrc < 0 ? linux_errno() : 0;
-        }
+        fd_entry_t snap;
+        if (path_fd_magiclink_open(path, &magic, &snap) == 0)
+            return fd_ref_chmod(&magic, &snap, mode);
     }
 
     path_translation_t tx;
@@ -4012,32 +4246,33 @@ int64_t sys_fchmodat(guest_t *g,
  * The success and EPERM cases share the same update so a partial chown (e.g.
  * owner=-1) preserves the prior override for the field the caller did not
  * touch, even when the host actually changed the other field.
+ *
+ * identity is what the open recorded of a name procemu makes up, whose owner
+ * fstat shows with no entry; NULL or empty for any other file.
  */
 static int64_t chown_result(int host_rc,
                             const struct stat *host_st,
+                            const proc_identity_t *identity,
                             uint32_t owner,
                             uint32_t group)
 {
     if (host_rc < 0 && errno != EPERM)
         return linux_errno();
     if (host_st) {
-        /* cur_uid/cur_gid must be the owner the guest *currently sees*, not the
-         * raw host stat values. The two differ on macOS where the host user UID
-         * (e.g. 501) does not match GUEST_UID (1000), and whenever the file
-         * already has an overlay entry that virtualises its owner.
-         * chown_overlay_set uses cur_uid/cur_gid for both the early-exit no-op
-         * guard and the stale-entry removal guard; passing the physical UID
-         * evaluates those guards in the wrong ID namespace.
-         *
-         * Apply the existing overlay to a temporary copy of the host stat to
-         * obtain the guest-visible owner before forwarding to
-         * chown_overlay_set.
+        /* Compared with the owner the file shows with no recorded entry
+         * (chown_overlay_base_owner), not with what the guest sees now: that
+         * view includes the entry being replaced, so a repeated chown would
+         * remove it.
          */
-        struct stat guest_st = *host_st;
-        chown_overlay_apply(&guest_st);
+        uint32_t base_uid, base_gid;
+        chown_overlay_base_owner(host_st, &base_uid, &base_gid);
+        if (identity && identity->ino != 0) {
+            base_uid = identity->uid;
+            base_gid = identity->gid;
+        }
         if (chown_overlay_set((uint64_t) host_st->st_dev,
                               (uint64_t) host_st->st_ino, owner, group,
-                              guest_st.st_uid, guest_st.st_gid) < 0) {
+                              base_uid, base_gid) < 0) {
             /* Override allocation failed; reporting success would lie about the
              * post-call stat round-trip. Linux's chown(2) lists ENOMEM among
              * its possible errors for related allocation paths, so surface that
@@ -4047,6 +4282,45 @@ static int64_t chown_result(int host_rc,
         }
     }
     return 0;
+}
+
+/* Whether Linux lets the caller give a name procemu makes up this owner: root
+ * may, and the owner may ask for the ids it has.
+ */
+static bool may_chown_proc_name(const proc_identity_t *identity,
+                                uint32_t owner,
+                                uint32_t group)
+{
+    uint32_t euid = proc_get_euid();
+    if (euid == 0 || (owner == (uint32_t) -1 && group == (uint32_t) -1))
+        return true;
+    return euid == identity->uid &&
+           (owner == (uint32_t) -1 || owner == identity->uid) &&
+           (group == (uint32_t) -1 || group == identity->gid);
+}
+
+/* chown the file behind a descriptor and drop the reference. The host file of a
+ * name procemu makes up is elfuse's own, so there only the record changes.
+ */
+static int64_t fd_ref_chown(host_fd_ref_t *ref,
+                            const fd_entry_t *snap,
+                            uint32_t owner,
+                            uint32_t group)
+{
+    proc_identity_t identity = fd_proc_identity(snap);
+    bool made_up = identity.ino != 0;
+    if (made_up && !may_chown_proc_name(&identity, owner, group)) {
+        host_fd_ref_close(ref);
+        return -LINUX_EPERM;
+    }
+    int host_rc = made_up ? 0 : fchown(ref->fd, owner, group);
+    int saved_errno = errno;
+    struct stat host_st;
+    const struct stat *st_ptr = fstat(ref->fd, &host_st) == 0 ? &host_st : NULL;
+    errno = saved_errno;
+    int64_t out = chown_result(host_rc, st_ptr, &identity, owner, group);
+    host_fd_ref_close(ref);
+    return out;
 }
 
 int64_t sys_fchownat(guest_t *g,
@@ -4092,25 +4366,17 @@ int64_t sys_fchownat(guest_t *g,
             const struct stat *st_ptr =
                 fstat(fd, &host_st) == 0 ? &host_st : NULL;
             errno = saved_errno;
-            int64_t out = chown_result(host_rc, st_ptr, owner, group);
+            int64_t out = chown_result(host_rc, st_ptr, NULL, owner, group);
             close_keep_errno(fd);
             return out;
         }
 
         host_fd_ref_t ref;
-        int64_t ref_err = at_empty_path_ref_open(dirfd, &ref);
+        fd_entry_t snap;
+        int64_t ref_err = at_empty_path_ref_open(dirfd, &ref, &snap);
         if (ref_err < 0)
             return ref_err;
-
-        int host_rc = fchown(ref.fd, owner, group);
-        int saved_errno = errno;
-        struct stat host_st;
-        const struct stat *st_ptr =
-            fstat(ref.fd, &host_st) == 0 ? &host_st : NULL;
-        errno = saved_errno;
-        int64_t out = chown_result(host_rc, st_ptr, owner, group);
-        host_fd_ref_close(&ref);
-        return out;
+        return fd_ref_chown(&ref, &snap, owner, group);
     }
 
     /* Same reasoning as the fd magic link branch in sys_fchmodat: act on the
@@ -4118,17 +4384,9 @@ int64_t sys_fchownat(guest_t *g,
      */
     if (!(flags & LINUX_AT_SYMLINK_NOFOLLOW)) {
         host_fd_ref_t magic;
-        if (path_fd_magiclink_open(path, &magic) == 0) {
-            int host_rc = fchown(magic.fd, owner, group);
-            int saved_errno = errno;
-            struct stat host_st;
-            const struct stat *st_ptr =
-                fstat(magic.fd, &host_st) == 0 ? &host_st : NULL;
-            errno = saved_errno;
-            int64_t out = chown_result(host_rc, st_ptr, owner, group);
-            host_fd_ref_close(&magic);
-            return out;
-        }
+        fd_entry_t snap;
+        if (path_fd_magiclink_open(path, &magic, &snap) == 0)
+            return fd_ref_chown(&magic, &snap, owner, group);
     }
 
     path_translation_t tx;
@@ -4193,7 +4451,7 @@ int64_t sys_fchownat(guest_t *g,
          */
         out = -LINUX_EAGAIN;
     } else {
-        out = chown_result(host_rc, st_ptr, owner, group);
+        out = chown_result(host_rc, st_ptr, NULL, owner, group);
     }
     host_fd_ref_close(&dir_ref);
     return out;
@@ -4202,22 +4460,11 @@ int64_t sys_fchownat(guest_t *g,
 int64_t sys_fchown(int fd, uint32_t owner, uint32_t group)
 {
     host_fd_ref_t host_ref;
-    int64_t ref_err = host_fd_ref_open_io(fd, &host_ref);
+    fd_entry_t snap;
+    int64_t ref_err = fd_ref_open_io_entry(fd, &host_ref, &snap);
     if (ref_err < 0)
         return ref_err;
-
-    int host_rc = fchown(host_ref.fd, owner, group);
-    int saved_errno = errno;
-
-    struct stat host_st;
-    const struct stat *st_ptr = NULL;
-    if (fstat(host_ref.fd, &host_st) == 0)
-        st_ptr = &host_st;
-
-    errno = saved_errno;
-    int64_t out = chown_result(host_rc, st_ptr, owner, group);
-    host_fd_ref_close(&host_ref);
-    return out;
+    return fd_ref_chown(&host_ref, &snap, owner, group);
 }
 
 int64_t sys_utimensat(guest_t *g,
@@ -4278,7 +4525,7 @@ int64_t sys_utimensat(guest_t *g,
          */
         if (!(flags & LINUX_AT_SYMLINK_NOFOLLOW)) {
             host_fd_ref_t magic;
-            if (path_fd_magiclink_open(path, &magic) == 0) {
+            if (path_fd_magiclink_open(path, &magic, NULL) == 0) {
                 int mrc = futimens(magic.fd, times_gva ? ts : NULL);
                 host_fd_ref_close(&magic);
                 host_fd_ref_close(&dir_ref);

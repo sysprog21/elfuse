@@ -60,6 +60,7 @@ NATIVE_TESTS := tests/test-multi-vcpu.c tests/test-rwx.c \
                 tests/test-tlbi-encoder-host.c \
                 tests/test-fork-ipc-protocol-host.c \
                 tests/test-used-regions-host.c \
+                tests/test-chown-overlay-host.c \
                 tests/test-casefold-host.c \
                 tests/test-casefold-walk-host.c \
                 tests/test-absock-names-host.c \

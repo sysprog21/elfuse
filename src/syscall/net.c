@@ -35,6 +35,7 @@
 #include <netinet/tcp.h>
 #include <sys/uio.h>
 
+#include "syscall/chown-overlay.h"
 #include "syscall/internal.h"
 #include "syscall/net.h"
 #include "syscall/net-abi.h"
@@ -561,15 +562,41 @@ int64_t sys_bind(guest_t *g, int fd, uint64_t addr_gva, uint32_t addrlen)
         }
     }
 
+    /* Of all binds only one to a path makes a file in the guest's tree. created
+     * is its host path. sun_path need not end in a NUL when it fills the field.
+     */
+    chown_overlay_creator_t creator = {0};
+    char sock_path[sizeof(((struct sockaddr_un *) 0)->sun_path) + 1];
+    char long_path[LINUX_PATH_MAX];
+    const char *created = sock_path;
+    if (absock_idx < 0 && mac_sa.ss_family == AF_UNIX) {
+        const struct sockaddr_un *un = (const struct sockaddr_un *) &mac_sa;
+        size_t len = strnlen(un->sun_path, sizeof(un->sun_path));
+        memcpy(sock_path, un->sun_path, len);
+        sock_path[len] = '\0';
+        if (absock_short_link_target(sock_path, long_path, sizeof(long_path)))
+            created = long_path;
+        creator = chown_overlay_creator_at(AT_FDCWD, created);
+    }
     if (bind(host_ref.fd, (struct sockaddr *) &mac_sa, (socklen_t) mac_len) <
         0) {
+        chown_overlay_creator_done(&creator);
         if (absock_idx >= 0)
             absock_bind_rollback(absock_idx);
         host_fd_ref_close(&host_ref);
         return linux_errno();
     }
-    if (absock_idx >= 0)
+    if (absock_idx >= 0) {
         absock_bind_commit(absock_idx);
+    } else if (creator.record) {
+        /* The name is looked up again, as in record_created_at, so only a
+         * socket takes the record and a link at the name is not followed.
+         */
+        struct stat st;
+        if (lstat(created, &st) == 0 && S_ISSOCK(st.st_mode))
+            chown_overlay_record_creator(&st, &creator);
+    }
+    chown_overlay_creator_done(&creator);
 
     host_fd_ref_close(&host_ref);
     return 0;

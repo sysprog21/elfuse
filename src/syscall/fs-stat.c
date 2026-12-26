@@ -27,6 +27,7 @@
 #include "syscall/usbdev.h"
 #include "syscall/path.h"
 #include "syscall/proc.h"
+#include "syscall/synth-dev.h"
 #include "utils.h"
 
 static uint64_t mac_to_linux_dev(dev_t dev)
@@ -165,6 +166,47 @@ static bool fd_stat_answers_from_stamp(const fd_entry_t *snap)
            path_prefix_match(snap->proc_path, "/dev/bus", 8);
 }
 
+/* What stat says of the name can change after the open: a directory of the
+ * process shows the effective ids it has now, and /proc/self/task counts its
+ * threads. fstat follows both. Linux gives the new owner on some of those
+ * directories only once the name is looked up again. Any other name keeps the
+ * owner of the open, on Linux until such a lookup, here for good. Only this
+ * process's state is known here, so a fork child keeps what its parent had at
+ * the fork.
+ */
+proc_identity_t fd_proc_identity(const fd_entry_t *entry)
+{
+    proc_identity_t identity = entry->proc_identity;
+    if (identity.pid != 0 && identity.pid == proc_get_pid()) {
+        identity.uid = proc_get_euid();
+        identity.gid = proc_get_egid();
+        if (!strcmp(entry->proc_path, "/proc/self/task"))
+            identity.nlink = (uint32_t) proc_task_dir_nlink();
+    }
+    return identity;
+}
+
+/* The host file is elfuse's own, often an unlinked temporary one, so its owner,
+ * mode and link count say nothing about the name. The size and times describe
+ * the content being read and stay. A chown through the descriptor is recorded
+ * for the host file (fd_ref_chown), and wins over the owner from the open.
+ */
+void fd_stat_take_proc_identity(const fd_entry_t *snap, struct stat *st)
+{
+    proc_identity_t identity = fd_proc_identity(snap);
+    if (identity.ino == 0)
+        return;
+    uint64_t host_dev = (uint64_t) st->st_dev;
+    uint64_t host_ino = (uint64_t) st->st_ino;
+    st->st_dev = PROC_SYNTH_DEV;
+    st->st_ino = identity.ino;
+    st->st_mode = (mode_t) identity.mode;
+    st->st_nlink = (nlink_t) identity.nlink;
+    st->st_uid = identity.uid;
+    st->st_gid = identity.gid;
+    chown_overlay_apply_entry(host_dev, host_ino, st);
+}
+
 static void translate_statfs(const struct statfs *mac, linux_statfs_t *lin)
 {
     memset(lin, 0, sizeof(*lin));
@@ -257,6 +299,17 @@ static int64_t stat_empty_path_fd(int dirfd, struct stat *mac_st)
     }
 
     if (fd_stat_answers_from_stamp(&snap)) {
+        /* A name procemu makes up is not looked up again: in a fork child
+         * /proc/self names another directory than the descriptor does, and a
+         * task directory of the parent has no name there.
+         */
+        if (snap.proc_identity.ino != 0) {
+            memset(mac_st, 0, sizeof(*mac_st));
+            mac_st->st_blksize = 4096;
+            fd_stat_take_proc_identity(&snap, mac_st);
+            goto done;
+        }
+
         /* The descriptor already names one object: an O_PATH open that followed
          * refers to the target, one made with O_NOFOLLOW to the link itself, so
          * the open's flag is what selects here.
@@ -274,6 +327,8 @@ static int64_t stat_empty_path_fd(int dirfd, struct stat *mac_st)
 
     if (fstat(ref.fd, mac_st) < 0)
         rc = linux_errno();
+    else
+        fd_stat_take_proc_identity(&snap, mac_st);
 
 done:
     host_fd_ref_close(&ref);
@@ -334,6 +389,24 @@ static int64_t stat_at_path(guest_t *g,
         return 0;
     }
 
+    /* /proc/self/fd/N and /dev/fd/N name the descriptor, so fstat answers. A
+     * closed one is a name that does not exist. A no-follow stat asks for the
+     * link itself, unless a slash after the name follows it anyway.
+     */
+    char bare_buf[LINUX_PATH_MAX];
+    const char *bare =
+        path_bare_name(tx.intercept_path, bare_buf, sizeof(bare_buf));
+    int link_fd = path_fd_magiclink_guest_fd(bare);
+    if (link_fd >= 0 &&
+        (!(flags & LINUX_AT_SYMLINK_NOFOLLOW) || bare != tx.intercept_path)) {
+        int64_t frc = stat_empty_path_fd(link_fd, mac_st);
+        if (frc == -LINUX_EBADF)
+            return -LINUX_ENOENT;
+        if (frc == 0 && bare != tx.intercept_path && !S_ISDIR(mac_st->st_mode))
+            return -LINUX_ENOTDIR;
+        return frc;
+    }
+
     if (tx.proc_resolved == 0 && dirfd == LINUX_AT_FDCWD && pathp[0] != '/' &&
         pathp[0] != '\0' && !proc_get_sysroot()) {
         int mac_flags = translate_at_flags(flags);
@@ -362,6 +435,7 @@ static int64_t stat_at_path(guest_t *g,
             return ref_err;
 
         int intercepted = PROC_NOT_INTERCEPTED;
+
         if (path_might_use_stat_intercept(tx.intercept_path)) {
             intercepted =
                 proc_intercept_stat_at(tx.intercept_path, mac_st,

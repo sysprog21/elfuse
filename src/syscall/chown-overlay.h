@@ -50,9 +50,9 @@ bool chown_overlay_recorded(uint64_t dev, uint64_t ino);
  * (chown_overlay_set_owner), since the host user owns every file the guest
  * creates, and a group that is the host user's, or one the host user is not in,
  * becomes the guest's gid, except on a device; not when elfuse runs as host
- * root, nor for an inode a FUSE, /proc, /dev/pts or USB layer made up. A
- * recorded override for (st->st_dev, st->st_ino) then replaces the fields it
- * names. Cheap atomic-load fast path when the table is empty.
+ * root, nor for an inode a FUSE, /proc, /dev/pts, USB or render node layer made
+ * up. A recorded override for (st->st_dev, st->st_ino) then replaces the fields
+ * it names. Cheap atomic-load fast path when the table is empty.
  */
 void chown_overlay_apply(struct stat *st);
 

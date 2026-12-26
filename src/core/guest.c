@@ -2232,7 +2232,7 @@ bool guest_backing_same_file(int fd_a, int fd_b)
     if (fd_a < 0 || fd_b < 0)
         return false;
     struct stat sa, sb;
-    return fstat(fd_a, &sa) == 0 && fstat(fd_b, &sb) == 0 &&
+    return fstat(fd_a, &sa) == 0 && fstat(fd_b, &sb) == 0 && sa.st_ino &&
            sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino;
 }
 

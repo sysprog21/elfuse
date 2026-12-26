@@ -55,6 +55,7 @@ _Static_assert(NAME_MAX == DIRENT64_NAME_MAX,
 #include "syscall/poll.h" /* epoll_dup_fd */
 #include "syscall/proc.h"
 #include "syscall/proc-pidfd.h" /* pidfd_pin */
+#include "syscall/render.h"
 #include "syscall/signal.h"
 #include "syscall/synth-dev.h"
 #include "syscall/sys.h"
@@ -222,6 +223,13 @@ static bool resolve_virtual_path(const char *path, char *out, size_t out_size)
         return true;
     }
 
+    /* An O_PATH descriptor of a dma-buf or a fence is known by its link. */
+    if (!strcmp(path, render_fd_link(FD_DMABUF)) ||
+        !strcmp(path, render_fd_link(FD_SYNC_FILE))) {
+        str_copy_trunc(out, path, out_size);
+        return true;
+    }
+
     /* The synthetic USB trees (usb-sysfs.c) are scratch-dir backed like
      * /dev/pts, and their consumers walk them with per-component relative
      * openat (systemd chase()) and then fstatfs the result expecting
@@ -230,8 +238,7 @@ static bool resolve_virtual_path(const char *path, char *out, size_t out_size)
      * so sys_fstatfs can answer synthetically instead of leaking the /tmp
      * filesystem.
      */
-    if (path_prefix_match(path, "/sys", 4) ||
-        path_prefix_match(path, "/dev/bus", 8)) {
+    if (path_in_scratch_tree(path)) {
         /* Refuse a name that does not fit rather than stamp a truncated one.
          * The stamp is FD_VIRTUAL_PATH_MAX bytes and str_copy_trunc cuts
          * silently, which for a long spelling ends the stamp mid-component --
@@ -663,16 +670,14 @@ static bool image_copy_stamp(const char *name,
 }
 
 /* What stat reports for name, just opened as type, for the fstat of the new
- * descriptor. Empty for a name procemu does not make up, and for /sys and
- * /dev/bus, whose fstat looks the name up. /proc/<own pid> arrives here as
+ * descriptor. Empty for a name procemu does not make up, and for one of the
+ * scratch trees, whose fstat looks the name up. /proc/<own pid> arrives here as
  * /proc/self.
  */
 static proc_identity_t proc_identity_of(const char *name, int type)
 {
     struct stat st;
-    if (!path_might_use_stat_intercept(name) ||
-        path_prefix_match(name, "/sys", 4) ||
-        path_prefix_match(name, "/dev/bus", 8) ||
+    if (!path_might_use_stat_intercept(name) || path_in_scratch_tree(name) ||
         proc_intercept_stat_at(name, &st, true) != 0 ||
         st.st_dev != PROC_SYNTH_DEV ||
         (type != FD_PATH && S_ISDIR(st.st_mode) != (type == FD_DIR)))
@@ -1104,6 +1109,14 @@ int64_t sys_openat_path(guest_t *g,
             if (usb_fd != INT64_MIN)
                 return usb_fd;
         }
+        int64_t render_fd = render_open_path(tx.intercept_path, linux_flags);
+        if (render_fd != INT64_MIN)
+            return render_fd;
+
+        /* The pipe behind an open of the node has no name for an O_PATH one. */
+        if ((linux_flags & (LINUX_O_PATH | LINUX_O_NOFOLLOW)) == LINUX_O_PATH &&
+            render_names_node(tx.intercept_path))
+            tx.intercept_path = RENDER_DEV_NODE;
         int64_t fuse_fd =
             fuse_open_path(g, tx.intercept_path, linux_flags, mode);
         if (fuse_fd != INT64_MIN)
@@ -1199,7 +1212,8 @@ int64_t sys_openat_path(guest_t *g,
             if (alias_fd >= 0)
                 stamp = (aliased && alias_src.proc_path[0] != '\0')
                             ? alias_src.proc_path
-                            : NULL;
+                        : aliased ? render_fd_link(alias_src.type)
+                                  : NULL;
             int guest_fd =
                 fd_alloc_opened_host(intercepted, type, linux_flags,
                                      min_guest_fd, fd_cleanup_for_type(type),
@@ -1608,6 +1622,20 @@ static int duplicate_guest_fd(int src_fd,
         pidfd_pinned = true;
     }
 
+    /* The render node's side table is keyed the same way, so it is pinned the
+     * same way.
+     */
+    bool render_pinned = false;
+    if (src_snap.type == FD_RENDER || src_snap.type == FD_DMABUF) {
+        if (!render_dup_begin(src_fd, src_snap.type, src_snap.ofd_id)) {
+            proc_pty_unlock_for_dup();
+            close(new_host_fd);
+            errno = EBADF;
+            return -1;
+        }
+        render_pinned = true;
+    }
+
     /* Not for a shared directory descriptor: source and alias are the one
      * descriptor there, so there is no second reference for either table to
      * record, and registering a descriptor as its own duplicate would count it
@@ -1663,9 +1691,6 @@ static int duplicate_guest_fd(int src_fd,
                                     min_guest_fd, new_type, new_host_fd,
                                     cleanup, &alloc_gen);
     if (guest_fd < 0) {
-        if (fixed_slot)
-            errno = EBADF;
-
         /* fd_cleanup_entry never ran on new_host_fd (no guest fd was
          * registered), so both halves of the pty bookkeeping must be dropped
          * explicitly here. Leaving the slave counted would keep a host fd that
@@ -1684,12 +1709,16 @@ static int duplicate_guest_fd(int src_fd,
         }
         if (pidfd_pinned)
             pidfd_unpin(src_snap.ofd_id);
+        if (render_pinned)
+            render_dup_end();
         errno = saved_errno;
         return -1;
     }
 
     if (pidfd_pinned)
         pidfd_unpin(src_snap.ofd_id);
+    if (render_pinned)
+        render_dup_end();
 
     /* A false return means a sibling reallocated the slot while the metadata
      * install was pending. Nothing to unwind: that sibling's close path already
@@ -2836,7 +2865,9 @@ int64_t sys_getdents64(guest_t *g, int fd, uint64_t buf_gva, uint64_t count)
             }
             host_name = de->d_name;
             entry_ino = de->d_ino;
-            entry_type = de->d_type;
+            entry_type = render_dirent_is_node(walk_path, host_name)
+                             ? DT_CHR
+                             : de->d_type;
         }
 
         char guest_name[NAME_MAX + 1];
@@ -3124,11 +3155,9 @@ int64_t sys_fchdir(int fd)
      * writing into a read-only view and reporting the wrong statfs magic.
      * Publishing the stamped guest spelling instead keeps the cwd on the
      * intercepts, exactly as chdir() does for these paths.
-     * resolve_proc_cwd_path knows the same two prefixes.
+     * resolve_proc_cwd_path asks the same question.
      */
-    if (!proc_virtual && fd_table[fd].proc_path[0] &&
-        (path_prefix_match(fd_table[fd].proc_path, "/sys", 4) ||
-         path_prefix_match(fd_table[fd].proc_path, "/dev/bus", 8)))
+    if (!proc_virtual && path_in_scratch_tree(fd_table[fd].proc_path))
         proc_virtual = fd_table[fd].proc_path;
     if (fchdir(host_ref.fd) < 0) {
         host_fd_ref_close(&host_ref);
@@ -3228,6 +3257,9 @@ int64_t sys_lseek(int fd, int64_t offset, int whence)
     if (frc != INT64_MIN)
         return frc;
     frc = usbdev_lseek_fd(fd, offset, whence);
+    if (frc != INT64_MIN)
+        return frc;
+    frc = render_lseek_fd(fd, offset, whence);
     if (frc != INT64_MIN)
         return frc;
 
@@ -3963,6 +3995,12 @@ int64_t sys_ftruncate(int fd, int64_t length)
     int64_t ref_err = host_fd_ref_open_io_state(fd, &host_ref, NULL, &bst);
     if (ref_err < 0)
         return ref_err;
+
+    if (bst.type == FD_SYNC_FILE) {
+        /* Not a regular file; what is behind it here may be one. */
+        host_fd_ref_close(&host_ref);
+        return -LINUX_EINVAL;
+    }
 
     /* Enforce memfd seals on truncate. */
     int seals = (int) bst.seals;

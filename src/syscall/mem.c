@@ -35,6 +35,7 @@
 #include "syscall/fuse.h"
 #include "syscall/internal.h"
 #include "syscall/mem.h"
+#include "syscall/render.h"
 #include "syscall/sys.h"
 
 /* Protects mmap/brk bump allocators and page table extension. Multiple threads
@@ -347,6 +348,7 @@ typedef struct {
     uint64_t gpa_base;
     uint64_t offset;
     int backing_fd; /* borrowed from the region tracker */
+    ino_t backing_ino;
     /* Snapshot-style MAP_SHARED source that may contain guest writes. */
     bool shared_non_overlay;
     bool overlay_active;
@@ -481,6 +483,7 @@ static int find_mremap_source(const guest_t *g,
         segment->gpa_base = expected_gpa;
         segment->offset = expected_offset;
         segment->backing_fd = r->backing_fd;
+        segment->backing_ino = r->backing_ino;
         segment->shared_non_overlay =
             r->shared && (r->prot & LINUX_PROT_WRITE) && r->backing_fd >= 0 &&
             !region_has_live_overlay(r);
@@ -1105,6 +1108,44 @@ static bool high_va_replaceable_gpa_base(guest_t *g,
     return true;
 }
 
+/* Copy from a POSIX shared memory object, which macOS maps but refuses to read:
+ * pread fails with ESPIPE. errno is unchanged when @fd is anything else.
+ */
+static bool shm_read(int fd, uint8_t *dst, size_t len, off_t off)
+{
+    int saved_errno = errno;
+    size_t skip = (size_t) off & (host_page_size_cached() - 1);
+    void *src =
+        mmap(NULL, len + skip, PROT_READ, MAP_SHARED, fd, off - (off_t) skip);
+    if (src != MAP_FAILED) {
+        memcpy(dst, (uint8_t *) src + skip, len);
+        munmap(src, len + skip);
+    }
+    errno = saved_errno;
+    return src != MAP_FAILED;
+}
+
+/* Whether @fd is such an object. A MAP_SHARED mapping of one has to be a host
+ * overlay: a copy cannot be written back, because pwrite fails on it too. macOS
+ * gives one no inode, so a file that has an inode is never read here.
+ */
+static bool fd_is_shm(int fd)
+{
+    struct stat st;
+    char probe;
+    return fstat(fd, &st) == 0 && st.st_ino == 0 &&
+           pread(fd, &probe, 1, 0) < 0 && errno == ESPIPE &&
+           shm_read(fd, (uint8_t *) &probe, 1, 0);
+}
+
+/* The same for a mapping, whose region recorded @ino when it was made, so a
+ * mapping of a file that has an inode is told apart without a system call.
+ */
+static bool backing_is_shm(int fd, ino_t ino)
+{
+    return fd >= 0 && ino == 0 && fd_is_shm(fd);
+}
+
 /* Fill @len bytes at @dst from @fd starting at @off. EINTR retries and EOF
  * stops early, leaving the rest of @dst as the caller set it (callers zero it
  * first, so a short file reads as zero-padded).
@@ -1120,6 +1161,8 @@ static int64_t pread_fill(int fd, uint8_t *dst, size_t len, off_t off)
         if (nr < 0) {
             if (errno == EINTR)
                 continue;
+            if (errno == ESPIPE && shm_read(fd, dst, len, off))
+                return 0;
             return linux_errno();
         }
         if (nr == 0)
@@ -1244,14 +1287,17 @@ static int64_t high_va_replace_prepare(guest_t *g,
  * because mmap_tagged found a FUSE file, a temp materialized from guest @fd and
  * opened read-only. Dups it for the region to keep, and for a mapping with
  * permissions reads one byte so a bad offset fails here instead of mid-fill.
- * Whatever was taken stays in *bk even on failure, because the caller's fail
- * path releases it.
+ * What is mapped here is a copy that msync writes back. macOS cannot write a
+ * shared memory object that way, so a shared mapping of one is refused: its
+ * other users would never see the guest's writes. Whatever was taken stays in
+ * *bk even on failure, because the caller's fail path releases it.
  *
  * Returns 0 or a negative errno.
  */
 static int64_t high_va_open_backing(guest_fd_t fd,
                                     int pinned_fd,
                                     int prot,
+                                    bool shared,
                                     uint64_t offset,
                                     high_va_backing_t *bk)
 {
@@ -1276,12 +1322,18 @@ static int64_t high_va_open_backing(guest_fd_t fd,
     bk->track_fd = dup(bk->host_fd);
     if (bk->track_fd < 0)
         return -LINUX_ENOMEM;
+    if (shared && fd_is_shm(bk->host_fd))
+        return -LINUX_ENOMEM;
     if (prot != LINUX_PROT_NONE) {
         char probe;
         ssize_t nr;
         do {
             nr = pread(bk->host_fd, &probe, sizeof(probe), (off_t) offset);
         } while (nr < 0 && errno == EINTR);
+        if (nr < 0 && errno == ESPIPE &&
+            shm_read(bk->host_fd, (uint8_t *) &probe, sizeof(probe),
+                     (off_t) offset))
+            return 0;
         if (nr < 0) {
             return linux_errno();
         }
@@ -1507,7 +1559,8 @@ static int64_t sys_mmap_high_va(guest_t *g,
     }
 
     if (!is_anon) {
-        step_err = high_va_open_backing(fd, pinned_fd, prot, offset, &bk);
+        step_err = high_va_open_backing(
+            fd, pinned_fd, prot, (flags & LINUX_MAP_SHARED) != 0, offset, &bk);
         if (step_err < 0) {
             ret = step_err;
             goto fail;
@@ -1774,6 +1827,22 @@ static bool mremap_source_has_overlay(const mremap_source_t *source)
     return false;
 }
 
+/* Whether mremap has to leave @source alone. It gives the destination a copy,
+ * which a shared memory object's live mapping must never become; see fd_is_shm.
+ * On Linux such a mapping moves, but no mapping of one grows, a private one
+ * included: its driver sets VM_DONTEXPAND, and mremap answers EFAULT.
+ */
+static bool mremap_source_has_shm(const mremap_source_t *source, bool grows)
+{
+    for (int i = 0; i < source->nsegments; i++) {
+        if ((grows || source->segments[i].overlay_active) &&
+            backing_is_shm(source->segments[i].backing_fd,
+                           source->segments[i].backing_ino))
+            return true;
+    }
+    return false;
+}
+
 /* A writable snapshot-style MAP_SHARED source may contain guest writes that
  * have not reached its backing file yet. mremap destroys the source VMA (and
  * may zero its slab backing) after copying, so publish those dirty bytes before
@@ -1787,7 +1856,8 @@ static int64_t flush_mremap_source_shared(guest_t *g,
 {
     for (int i = 0; i < source->nsegments; i++) {
         const mremap_source_segment_t *segment = &source->segments[i];
-        if (!segment->shared_non_overlay || segment->backing_fd < 0)
+        if (!segment->shared_non_overlay || segment->backing_fd < 0 ||
+            backing_is_shm(segment->backing_fd, segment->backing_ino))
             continue;
 
         uint64_t len = segment->end - segment->start;
@@ -3456,6 +3526,15 @@ typedef struct {
     region_snapshot_t *replaced_snaps;
     int replaced_nsnaps;
     host_fd_ref_t backing_ref;
+    uint64_t render_ofd;  /* the open of the render node being mapped, or 0 */
+    int owned_backing_fd; /* what backing_ref borrows for a render blob */
+    /* The mode of a render node's or a dma-buf's description, which the host fd
+     * does not have: opened only for reading, or not for reading.
+     */
+    bool guest_ro, guest_unreadable;
+    bool is_dmabuf;
+    uint64_t dmabuf_size;
+    int64_t refusal; /* the errno of the node or the dma-buf itself, or 0 */
 } mmap_fresh_t;
 
 static void mmap_fresh_init(mmap_fresh_t *fresh)
@@ -3466,6 +3545,13 @@ static void mmap_fresh_init(mmap_fresh_t *fresh)
     fresh->replaced_nsnaps = 0;
     host_fd_ref_t empty = HOST_FD_REF_INIT;
     fresh->backing_ref = empty;
+    fresh->render_ofd = 0;
+    fresh->guest_unreadable = false;
+    fresh->owned_backing_fd = -1;
+    fresh->guest_ro = false;
+    fresh->is_dmabuf = false;
+    fresh->dmabuf_size = 0;
+    fresh->refusal = 0;
 }
 
 /* Release whatever the mapping still owns, in any state.
@@ -3494,31 +3580,76 @@ static void mmap_fresh_dispose(mmap_fresh_t *fresh)
     fresh->replaced_remove_fd = -1;
     dispose_region_snapshots(&fresh->replaced_snaps, &fresh->replaced_nsnaps);
     host_fd_ref_close(&fresh->backing_ref);
+    if (fresh->owned_backing_fd >= 0)
+        (void) close(fresh->owned_backing_fd);
+    fresh->owned_backing_fd = -1;
     errno = saved_errno;
 }
 
-/* The errno do_mmap reports for a mapping of @host_fd before it places the
- * mapping, whatever the limits: EACCES on a descriptor not opened for reading,
- * or for a MAP_SHARED PROT_WRITE request on one not opened for writing, and
- * ENODEV for a file whose operations have no mmap (a pipe or a directory). A
- * socket has an mmap operation, so it gets past here. 0 when none applies.
- * @host_fd is the backing reference that mmap_tagged opens first, with the
- * EBADF that fget in ksys_mmap_pgoff reports for a bad or O_PATH descriptor. A
- * MAP_FIXED request runs this after its range and its MAP_FIXED_NOREPLACE
- * overlap have been checked, a non-fixed one once a gap is found, as do_mmap
- * checks those first.
+/* Whether the guest may write the file behind @fresh through a shared mapping.
  */
-static int64_t mmap_host_fd_errno(int host_fd, int prot, int flags)
+static bool mmap_backing_writable(const mmap_fresh_t *fresh)
 {
+    return !fresh->guest_ro && overlay_fd_writable(fresh->backing_ref.fd);
+}
+
+/* The errno do_mmap reports for a mapping of @fresh's file before it places the
+ * mapping, whatever the limits: EACCES on a descriptor not opened for reading,
+ * or for a MAP_SHARED PROT_WRITE request on one not opened for writing, then
+ * the render node's refusal, and ENODEV for a file whose operations have no
+ * mmap (a pipe or a directory). A socket has an mmap operation, so it gets past
+ * here. 0 when none applies. mmap_tagged opens the backing reference first,
+ * with the EBADF that fget in ksys_mmap_pgoff reports for a bad or O_PATH
+ * descriptor. A MAP_FIXED request runs this after its range and its
+ * MAP_FIXED_NOREPLACE overlap have been checked, a non-fixed one once a gap is
+ * found, as do_mmap checks those first.
+ */
+static int64_t mmap_host_fd_errno(const mmap_fresh_t *fresh,
+                                  int prot,
+                                  int flags)
+{
+    int host_fd = fresh->backing_ref.fd;
+    bool stores = (flags & LINUX_MAP_SHARED) && (prot & LINUX_PROT_WRITE);
     struct stat st;
+
+    /* The guest's own mode: a refused request has no blob to ask for one. */
+    if (fresh->guest_unreadable || (fresh->guest_ro && stores))
+        return -LINUX_EACCES;
+    if (fresh->refusal)
+        return fresh->refusal;
     if (!overlay_fd_readable(host_fd) ||
-        ((flags & LINUX_MAP_SHARED) && (prot & LINUX_PROT_WRITE) &&
-         !overlay_fd_writable(host_fd)))
+        (stores && !mmap_backing_writable(fresh)))
         return -LINUX_EACCES;
     if (fstat(host_fd, &st) == 0 &&
         (S_ISFIFO(st.st_mode) || S_ISDIR(st.st_mode)))
         return -LINUX_ENODEV;
     return 0;
+}
+
+/* Whether @fresh is a MAP_SHARED request for a shared memory object that no
+ * host overlay can serve, which would make it a copy: at a place where none can
+ * start, or over a descriptor the host opened read-only.
+ */
+static bool mmap_shm_misplaced(const mmap_fresh_t *fresh,
+                               int flags,
+                               uint64_t result_off,
+                               int64_t offset)
+{
+    uint64_t in_page =
+        (result_off | (uint64_t) offset) & (host_page_size_cached() - 1);
+    int host_fd = fresh->backing_ref.fd;
+    return (flags & LINUX_MAP_SHARED) &&
+           (in_page || !overlay_fd_writable(host_fd)) && fd_is_shm(host_fd);
+}
+
+/* Whether a mapping of @host_fd gets its contents when it is made. One with
+ * PROT_NONE does not, except for a shared memory object: mprotect installs no
+ * overlay later, and the mapping would open onto a copy.
+ */
+static bool mmap_needs_contents(int host_fd, int prot, int flags)
+{
+    return prot != LINUX_PROT_NONE ||
+           ((flags & LINUX_MAP_SHARED) && host_fd >= 0 && fd_is_shm(host_fd));
 }
 
 /* The errno for a request the limits refuse, once mmap_host_fd_errno has
@@ -3532,20 +3663,27 @@ static int64_t mmap_refused_errno(mmap_fresh_t *fresh, bool overlaps)
 }
 
 /* The errno for a non-fixed request once its place is known: the
- * mmap_host_fd_errno checks on @host_fd for a file mapping (-1 for an anonymous
- * one), then ENOMEM when the limits refuse @length. 0 when both pass.
+ * mmap_host_fd_errno checks on @fresh for a file mapping (its descriptor is -1
+ * for an anonymous one), then ENOMEM when mmap_shm_misplaced or the limits
+ * refuse it. 0 when all pass. A high hint passes 0 for @result_off and @offset:
+ * sys_mmap_high_va refuses shared memory there, and the request then gets
+ * another place.
  */
 static int64_t mmap_placed_errno(const guest_t *g,
-                                 int host_fd,
+                                 const mmap_fresh_t *fresh,
                                  int prot,
                                  int flags,
+                                 uint64_t result_off,
                                  uint64_t length,
+                                 int64_t offset,
                                  bool is_data)
 {
-    if (host_fd >= 0) {
-        int64_t file_err = mmap_host_fd_errno(host_fd, prot, flags);
+    if (fresh->backing_ref.fd >= 0) {
+        int64_t file_err = mmap_host_fd_errno(fresh, prot, flags);
         if (file_err < 0)
             return file_err;
+        if (mmap_shm_misplaced(fresh, flags, result_off, offset))
+            return -LINUX_ENOMEM;
     }
     return mem_rlimit_allows(g, length, is_data) ? 0 : -LINUX_ENOMEM;
 }
@@ -3701,10 +3839,10 @@ static int64_t mmap_fixed_range(const guest_t *g,
 
 /* Prepare the replacement of [result_off, result_off + length) by a MAP_FIXED
  * mapping whose backing reference, for a file mapping, @fresh already holds:
- * make sure the region table can absorb the change, snapshot what is being
- * replaced for rollback, and check that the first byte of a file mapping is
- * readable. Every failure releases @fresh itself, so the caller returns the
- * errno as is.
+ * refuse what mmap_shm_misplaced describes, make sure the region table can
+ * absorb the change, snapshot what is being replaced for rollback, and check
+ * that the first byte of a file mapping is readable. Every failure releases
+ * @fresh itself, so the caller returns the errno as is.
  */
 static int64_t mmap_fixed_prepare(guest_t *g,
                                   mmap_fresh_t *fresh,
@@ -3712,9 +3850,14 @@ static int64_t mmap_fixed_prepare(guest_t *g,
                                   uint64_t length,
                                   bool is_anon,
                                   bool is_prot_none,
+                                  int flags,
                                   int64_t offset)
 {
     int host_backing_fd = fresh->backing_ref.fd;
+    if (!is_anon && mmap_shm_misplaced(fresh, flags, result_off, offset)) {
+        mmap_fresh_dispose(fresh);
+        return -LINUX_ENOMEM;
+    }
 
     remove_range_t replaced = {result_off, result_off + length};
     if (!region_has_capacity_after_removes(g, &replaced, 1, 1)) {
@@ -3752,7 +3895,9 @@ static int64_t mmap_fixed_prepare(guest_t *g,
             do {
                 nr = pread(host_backing_fd, &probe, sizeof(probe), offset);
             } while (nr < 0 && errno == EINTR);
-            if (nr < 0) {
+            if (nr < 0 &&
+                !(errno == ESPIPE &&
+                  shm_read(host_backing_fd, (uint8_t *) &probe, 1, offset))) {
                 mmap_fresh_dispose(fresh);
                 return linux_errno();
             }
@@ -3836,15 +3981,17 @@ static int64_t mmap_check_args(const guest_t *g,
 /* Record on a freshly added MAP_SHARED file region what msync and mprotect need
  * to know. An aligned mapping is marked overlay-backed so msync skips the
  * snapshot-style pwrite and refresh paths, because the kernel keeps it coherent
- * with the file's page cache. A mapping whose backing fd cannot be written has
- * its maximum protection capped to read, whether or not a live overlay was
- * installed, so a later PROT_WRITE upgrade fails with EACCES.
+ * with the file's page cache. It counts as touched even with PROT_NONE, because
+ * a fork copies the file's bytes into the slab memory under an overlay, which
+ * has to be zeroed when the mapping goes. A mapping the guest may not write,
+ * @backing_ro, has its maximum protection capped to read, whether or not a live
+ * overlay was installed, so a later PROT_WRITE upgrade fails with EACCES.
  */
 static void mmap_mark_shared_file_region(guest_t *g,
                                          uint64_t result_off,
                                          uint64_t length,
                                          int64_t offset,
-                                         int host_backing_fd)
+                                         bool backing_ro)
 {
     size_t hps = host_page_size_cached();
     if ((result_off % hps == 0) && ((uint64_t) offset % hps == 0)) {
@@ -3852,11 +3999,12 @@ static void mmap_mark_shared_file_region(guest_t *g,
         if (i < g->nregions && g->regions[i].start == result_off &&
             g->regions[i].end == result_off + length) {
             g->regions[i].overlay_active = true;
+            g->regions[i].touched = true;
             g->regions[i].overlay_start = result_off;
             g->regions[i].overlay_end = result_off + ALIGN_UP(length, hps);
         }
     }
-    if (!overlay_fd_writable(host_backing_fd))
+    if (backing_ro)
         mark_region_backing_ro(g, result_off, result_off + length);
 }
 
@@ -3865,11 +4013,12 @@ static void mmap_mark_shared_file_region(guest_t *g,
  * the page tables and permissions in line, and fill the memory (zero for
  * anonymous, a live overlay for aligned MAP_SHARED files, a pread snapshot
  * otherwise). A PROT_NONE mapping invalidates the old entries and zeroes what
- * the guest could have written there. Records an installed overlay in @overlay.
- * Every failure undoes what it had changed and releases @fresh, so the caller
- * returns the errno as is. One exception: when the page table pool runs out
- * partway through that invalidation, the entries already cleared stay cleared,
- * as in munmap_guest_range.
+ * the guest could have written there, and gets an overlay only when
+ * mmap_needs_contents says so. Records an installed overlay in @overlay. Every
+ * failure undoes what it had changed and releases @fresh, so the caller returns
+ * the errno as is. One exception: when the page table pool runs out partway
+ * through that invalidation, the entries already cleared stay cleared, as in
+ * munmap_guest_range.
  */
 static int64_t mmap_fixed_commit(guest_t *g,
                                  mmap_fresh_t *fresh,
@@ -3976,13 +4125,28 @@ static int64_t mmap_fixed_commit(guest_t *g,
             return mmap_fixed_undo_overlays(g, fresh, -LINUX_ENOMEM);
         }
 
-        /* mprotect opens the new mapping later without zeroing it. */
-        zero_touched_regions(g, result_off, result_off + length);
+        /* mprotect opens the new mapping later without zeroing it. An overlay
+         * hides the old bytes instead: installing it can still fail, and then
+         * the old mapping comes back with them.
+         */
+        bool has_contents = mmap_needs_contents(host_backing_fd, prot, flags);
+        if (!has_contents)
+            zero_touched_regions(g, result_off, result_off + length);
 
         /* Remove any existing region coverage in the fixed range. */
         guest_region_remove_reserved(g, result_off, result_off + length,
                                      fresh->replaced_remove_fd);
         fresh->replaced_remove_fd = -1;
+
+        /* mmap_shm_misplaced has refused a place that takes no overlay. */
+        if (has_contents) {
+            uint64_t len = ALIGN_UP(length, host_page_size_cached());
+            int oerr = hvf_apply_file_overlay(g, result_off, len,
+                                              host_backing_fd, (off_t) offset);
+            if (oerr < 0)
+                return mmap_fixed_undo(g, fresh, result_off, length, oerr);
+            *overlay = (mmap_overlay_t) {true, result_off, len};
+        }
     }
     return 0;
 }
@@ -3992,13 +4156,16 @@ static int64_t mmap_fixed_commit(guest_t *g,
  * that are already mapped, and doing it per allocation avoids creating entries
  * for PROT_NONE gaps), sets the permissions on the range, raises the RX or RW
  * limit the fork transfer reads, and zeroes the range. Executable-only mappings
- * come from the RX region and everything else from the RW one.
+ * come from the RX region and everything else from the RW one. A render blob's
+ * memory is live, so a store that @prot does not allow has to fault there
+ * instead of reaching the renderer.
  * Returns 0 or -LINUX_ENOMEM; the caller releases the per-call state.
  */
 static int mmap_extend_fresh(guest_t *g,
                              uint64_t result_off,
                              uint64_t length,
-                             int prot)
+                             int prot,
+                             const mmap_fresh_t *fresh)
 {
     /* Extend page tables for this specific allocation range only.
      * guest_extend_page_tables skips already-mapped blocks, so calling it on
@@ -4030,7 +4197,8 @@ static int mmap_extend_fresh(guest_t *g,
          * for combined W+X. HVF allows this in stage-1 even though normal W^X
          * enforcement disallows it per HV_MEMORY flags.
          */
-        int ext_perms = MEM_PERM_RW;
+        bool is_blob = fresh->is_dmabuf || fresh->render_ofd;
+        int ext_perms = is_blob ? prot_to_perms(prot) : MEM_PERM_RW;
         if (prot & LINUX_PROT_EXEC)
             ext_perms |= MEM_PERM_X;
         if (guest_extend_page_tables(g, ext_start, ext_end, ext_perms) < 0)
@@ -4053,6 +4221,60 @@ static int mmap_extend_fresh(guest_t *g,
     /* Zero the mapped region */
     memset((uint8_t *) g->host_base + result_off, 0, length);
     return 0;
+}
+
+/* Pin the file behind @fd as the mapping's backing, and learn from the same
+ * lookup whether it is the render node.
+ */
+static int64_t mmap_open_backing(mmap_fresh_t *fresh, int fd)
+{
+    fd_entry_t entry;
+    int64_t err = host_fd_ref_open_entry(fd, &fresh->backing_ref, &entry);
+    if (err < 0)
+        return err;
+    if (entry.type == FD_PATH) {
+        host_fd_ref_close(&fresh->backing_ref);
+        return -LINUX_EBADF;
+    }
+    int accmode = entry.linux_flags & LINUX_O_ACCMODE;
+    if (entry.type == FD_RENDER) {
+        fresh->render_ofd = entry.ofd_id;
+        fresh->guest_unreadable =
+            accmode != LINUX_O_RDONLY && accmode != LINUX_O_RDWR;
+    }
+    fresh->is_dmabuf = entry.type == FD_DMABUF;
+    fresh->dmabuf_size = entry.dmabuf_size;
+    fresh->guest_ro = (entry.type == FD_RENDER || fresh->is_dmabuf) &&
+                      accmode == LINUX_O_RDONLY;
+    if (entry.unmappable)
+        fresh->refusal = -LINUX_EINVAL;
+    return 0;
+}
+
+/* An offset on the render node names a blob, whose memory is a descriptor of
+ * its own: map that one from its start. A dma-buf maps only within its size,
+ * whatever the request's flags (dma_buf_mmap_internal). Any other file is left
+ * alone. A refusal is kept for mmap_host_fd_errno, because do_mmap checks the
+ * address and the open's mode first.
+ */
+static void mmap_render_backing(mmap_fresh_t *fresh,
+                                uint64_t length,
+                                int64_t *offset)
+{
+    if (fresh->is_dmabuf && ((uint64_t) *offset > fresh->dmabuf_size ||
+                             length > fresh->dmabuf_size - (uint64_t) *offset))
+        fresh->refusal = -LINUX_EINVAL;
+    if (!fresh->render_ofd)
+        return;
+    int64_t blob_fd = render_mmap_backing(fresh->render_ofd, length, *offset);
+    if (blob_fd < 0) {
+        fresh->refusal = blob_fd;
+        return;
+    }
+    host_fd_ref_close(&fresh->backing_ref);
+    fresh->owned_backing_fd = (int) blob_fd;
+    fresh->backing_ref.fd = (int) blob_fd;
+    *offset = 0;
 }
 
 /* sys_mmap, but the region it records gets the name @name and the shm attach
@@ -4134,7 +4356,7 @@ static int64_t mmap_tagged(guest_t *g,
      */
     bool is_fuse = !is_anon && fuse_fd_refuse_mmap(fd);
     if (!is_anon && !is_fuse) {
-        int64_t ref_err = host_fd_ref_open_io(fd, &fresh.backing_ref);
+        int64_t ref_err = mmap_open_backing(&fresh, fd);
         if (ref_err < 0)
             return ref_err;
         host_backing_fd = fresh.backing_ref.fd;
@@ -4144,6 +4366,11 @@ static int64_t mmap_tagged(guest_t *g,
     if (arg_err < 0) {
         mmap_fresh_dispose(&fresh);
         return arg_err;
+    }
+
+    if (!is_anon && !is_fuse) {
+        mmap_render_backing(&fresh, length, &offset);
+        host_backing_fd = fresh.backing_ref.fd;
     }
     bool is_fixed =
         (flags & LINUX_MAP_FIXED) || (flags & LINUX_MAP_FIXED_NOREPLACE);
@@ -4182,8 +4409,7 @@ static int64_t mmap_tagged(guest_t *g,
             bool overlaps =
                 is_noreplace && region_range_overlaps(g, addr, addr + length);
             if (!overlaps && host_backing_fd >= 0) {
-                int64_t file_err =
-                    mmap_host_fd_errno(host_backing_fd, prot, flags);
+                int64_t file_err = mmap_host_fd_errno(&fresh, prot, flags);
                 if (file_err < 0) {
                     mmap_fresh_dispose(&fresh);
                     return file_err;
@@ -4214,7 +4440,7 @@ static int64_t mmap_tagged(guest_t *g,
             return -LINUX_EEXIST;
         }
         if (!is_anon) {
-            int64_t file_err = mmap_host_fd_errno(host_backing_fd, prot, flags);
+            int64_t file_err = mmap_host_fd_errno(&fresh, prot, flags);
             if (file_err < 0) {
                 mmap_fresh_dispose(&fresh);
                 return file_err;
@@ -4234,8 +4460,9 @@ static int64_t mmap_tagged(guest_t *g,
         if (!mem_rlimit_allows(g, length - replaced, is_data))
             return mmap_refused_errno(&fresh, false);
 
-        int64_t prep_err = mmap_fixed_prepare(g, &fresh, result_off, length,
-                                              is_anon, is_prot_none, offset);
+        int64_t prep_err =
+            mmap_fixed_prepare(g, &fresh, result_off, length, is_anon,
+                               is_prot_none, flags, offset);
         if (prep_err < 0)
             return prep_err;
 
@@ -4263,8 +4490,8 @@ static int64_t mmap_tagged(guest_t *g,
         if (g->is_rosetta && addr >= g->guest_size &&
             addr <= 0x0000FFFFFFFFFFFFULL) {
             /* The hint is the place, so the file and the limits come now. */
-            int64_t placed_err = mmap_placed_errno(g, host_backing_fd, prot,
-                                                   flags, length, is_data);
+            int64_t placed_err = mmap_placed_errno(g, &fresh, prot, flags, 0,
+                                                   length, 0, is_data);
             if (placed_err < 0) {
                 mmap_fresh_dispose(&fresh);
                 return placed_err;
@@ -4310,8 +4537,8 @@ static int64_t mmap_tagged(guest_t *g,
          * ENOMEM whatever the descriptor. A refused request leaves the
          * allocator as it was.
          */
-        int64_t placed_err =
-            mmap_placed_errno(g, host_backing_fd, prot, flags, length, is_data);
+        int64_t placed_err = mmap_placed_errno(
+            g, &fresh, prot, flags, result_off, length, offset, is_data);
         if (placed_err < 0) {
             mmap_alloc_restore(g, &saved);
             mmap_fresh_dispose(&fresh);
@@ -4340,7 +4567,7 @@ static int64_t mmap_tagged(guest_t *g,
         guest_invalidate_ptes(g, result_off, result_off + length);
 
     if (!is_prot_none && !is_fixed && !is_noreserve &&
-        mmap_extend_fresh(g, result_off, length, prot) < 0) {
+        mmap_extend_fresh(g, result_off, length, prot, &fresh) < 0) {
         mmap_fresh_dispose(&fresh);
         return -LINUX_ENOMEM;
     }
@@ -4358,10 +4585,12 @@ static int64_t mmap_tagged(guest_t *g,
      * installs a real host mmap MAP_FIXED|MAP_SHARED overlay so guest reads
      * observe concurrent host writes and guest writes hit the file directly.
      * MAP_PRIVATE pread-snapshots into private guest pages so writes stay
-     * local. Skip for PROT_NONE: the region has no page table entries yet; data
-     * is faulted in when mprotect makes the pages accessible.
+     * local. mmap_needs_contents says which PROT_NONE mapping is not skipped;
+     * its page table entries stay invalid until mprotect opens it.
      */
-    if (!is_anon && fd >= 0 && !is_prot_none) {
+    bool has_contents = !is_anon && fd >= 0 &&
+                        mmap_needs_contents(host_backing_fd, prot, flags);
+    if (has_contents && !overlay.installed) {
         size_t hps = host_page_size_cached();
 
         /* mmap rounds length up to the host page size internally; only addr and
@@ -4457,9 +4686,9 @@ static int64_t mmap_tagged(guest_t *g,
         return -LINUX_ENOMEM;
     }
 
-    if (!is_anon && fd >= 0 && !is_prot_none && (flags & LINUX_MAP_SHARED))
+    if (has_contents && (flags & LINUX_MAP_SHARED))
         mmap_mark_shared_file_region(g, result_off, length, offset,
-                                     host_backing_fd);
+                                     !mmap_backing_writable(&fresh));
 
     mmap_fresh_dispose(&fresh);
 
@@ -4973,6 +5202,10 @@ int64_t sys_mremap(guest_t *g,
         if (old_off < new_end && new_off < old_end)
             return finish_mremap(&source, -LINUX_EINVAL);
 
+        if (mremap_source_has_shm(&source, new_size > old_size))
+            return finish_mremap(
+                &source, new_size > old_size ? -LINUX_EFAULT : -LINUX_ENOMEM);
+
         /* Linux (mm/mremap.c, since v6.17) checks the destination in
          * check_mremap_params, then calls may_expand_vm from check_prep_vma
          * before mremap_to unmaps the destination. So a bad destination is
@@ -5098,6 +5331,8 @@ int64_t sys_mremap(guest_t *g,
 
     /* Grow in place: try to extend without moving */
     if (new_size > old_size) {
+        if (mremap_source_has_shm(&source, true))
+            return finish_mremap(&source, -LINUX_EFAULT);
         uint64_t grow_off = old_off + old_size, grow_len = new_size - old_size;
 
         /* Reject growing into infrastructure (page tables, shim text, shim
@@ -5776,6 +6011,10 @@ int64_t pwrite_all_at(int fd,
     return 0;
 }
 
+/* Not for shared memory: a mapping of that without its overlay is a copy for
+ * good, and writing it back would put old bytes over what the renderer has
+ * written since. The callers ask backing_is_shm.
+ */
 static int64_t sync_shared_aliases_range(guest_t *g,
                                          int backing_fd,
                                          uint64_t file_start,
@@ -5985,7 +6224,8 @@ int64_t sys_msync(guest_t *g, uint64_t addr, uint64_t length, int flags)
          * the refresh-from-file pass would do the same self-write. Both are
          * no-ops for overlays, so MS_SYNC collapses to a plain fsync.
          */
-        if (!r->overlay_active) {
+        if (!r->overlay_active &&
+            !backing_is_shm(r->backing_fd, r->backing_ino)) {
             int64_t err = sync_shared_aliases_range(g, r->backing_fd,
                                                     file_start, file_end);
             if (err < 0) {

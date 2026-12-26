@@ -168,6 +168,14 @@
  *                                     file-scope lock in this list either, in
  *                                     either direction, so its position here is
  *                                     nominal
+ *   render_lock  (syscall/render.c):  render node opens and their blobs.
+ *                                     Taken under fd_lock, under mmap_lock by
+ *                                     sys_mmap. Nothing is taken beneath
+ *                                     it. The per-open conn_lock, which
+ *                                     guards one flag, is taken with no other
+ *                                     lock held, and conn_end takes render_lock
+ *                                     beneath it; no lock is held while a
+ *                                     request waits for the server
  *
  * Leaves. Each of these is the innermost lock on every path that takes it, so
  * it has no position in the order above and cannot be half of an inversion:
@@ -178,6 +186,7 @@
  *   overlay_lock (chown-overlay.c)   shm_dir_lock (procemu.c)
  *   proc_scratch_lock (procemu.c)    syscpu_dir_lock (procemu.c)
  *   removed_overlay_lock (fs.c)      sysinfo_lock (sys.c)
+ *   render_dir_lock (render.c)
  *                                    sysroot_lock (proc-state.c)
  *                                    usb_lock (runtime/usb-sysfs.c)
  *                                    usbdev_loop_lock (usbdev.c)
@@ -300,6 +309,9 @@ typedef struct {
     bool path_poll_capable;
     bool image_copy; /* A copy of the image; see fd_entry_t */
     proc_identity_t proc_identity;
+    bool unmappable; /* see fd_entry_t */
+    uint64_t dmabuf_size;
+    uint64_t fence_ctx; /* see fd_entry_t */
 
     /* The live source to re-read under fd_lock, or -1 for a site with no
      * in-process source. The fields above are a snapshot the caller took before
@@ -313,8 +325,8 @@ typedef struct {
      * src_generation is what makes the re-read safe. A close+reopen in the same
      * window puts a different description behind the same number, and
      * re-reading then would copy identity and flags from a file the caller
-     * never saw. When the generation has moved the snapshot is used as-is,
-     * which is the behaviour this field replaces rather than a new risk.
+     * never saw. When the generation has moved, the state comes from another
+     * name with the same ofd_id, and from the snapshot when there is none.
      */
     int src_guest_fd;
     uint64_t src_generation;
@@ -340,6 +352,9 @@ static inline fd_alias_spec_t fd_alias_of(int src_guest_fd,
         .path_poll_capable = src->path_poll_capable,
         .image_copy = src->image_copy,
         .proc_identity = src->proc_identity,
+        .unmappable = src->unmappable,
+        .dmabuf_size = src->dmabuf_size,
+        .fence_ctx = src->fence_ctx,
         .src_guest_fd = src_guest_fd,
         .src_generation = src->generation,
     };
@@ -359,6 +374,9 @@ static inline fd_alias_spec_t fd_alias_host_shared(const fd_entry_t *src)
         .path_poll_capable = src->path_poll_capable,
         .image_copy = src->image_copy,
         .proc_identity = src->proc_identity,
+        .unmappable = src->unmappable,
+        .dmabuf_size = src->dmabuf_size,
+        .fence_ctx = src->fence_ctx,
     };
 }
 
@@ -411,6 +429,22 @@ int fd_alloc_alias(const fd_alias_spec_t *spec,
  * (the pidfd registry). The slot is then allocated with fd_alias_identity.
  */
 uint64_t fd_reserve_ofd_id(void);
+
+/* Take the lowest free number without opening it, for a creator that must not
+ * fail once it has acted (get_unused_fd_flags in Linux). The number reads as
+ * closed, and dup2 or dup3 onto it fails with EBUSY, until the caller opens it
+ * with fd_fill_slot, which cannot fail, or gives it back with fd_release_slot.
+ *
+ * fd_reserve_slot returns the number, or -1 when none is left.
+ */
+int fd_reserve_slot(void);
+void fd_release_slot(int fd);
+void fd_fill_slot(int fd,
+                  const fd_alias_spec_t *spec,
+                  int type,
+                  int host_fd,
+                  void (*cleanup)(int));
+
 int fd_alloc_alias_at(const fd_alias_spec_t *spec,
                       int fd,
                       int type,
@@ -491,8 +525,9 @@ int fd_alloc_from_relaxed(int minfd,
                           uint64_t *out_gen);
 
 /* Allocate a specific FD slot.
- * Returns -1 if out of range. cleanup is set atomically under fd_lock (pass
- * NULL for plain fds). out_gen: see fd_alloc_from().
+ * Returns -1 with errno EBADF if out of range, or EBUSY if fd_reserve_slot
+ * holds it. cleanup is set atomically under fd_lock (pass NULL for plain fds).
+ * out_gen: see fd_alloc_from().
  */
 int fd_alloc_at(int fd,
                 int type,
@@ -725,7 +760,8 @@ static inline int fd_host_flag_mask(int type)
 {
     /* An fd elfuse serves out of its own descriptor: nothing to ask. */
     if (fd_type_is_synthetic(type) || type == FD_FUSE_DEV ||
-        type == FD_FUSE_FILE || type == FD_FUSE_DIR)
+        type == FD_FUSE_FILE || type == FD_FUSE_DIR || type == FD_RENDER ||
+        type == FD_DMABUF || type == FD_SYNC_FILE)
         return 0;
 
     /* Bits the host description never carries for anyone: elfuse tracks O_ASYNC

@@ -75,6 +75,7 @@
 #include "syscall/net-identity.h"
 #include "syscall/path.h"
 #include "syscall/proc.h"
+#include "syscall/render.h"
 #include "syscall/sys.h"
 #include "syscall/synth-dev.h"
 
@@ -829,16 +830,30 @@ static void stat_fill_proc_dir(struct stat *st,
  *
  * Returns the dup or -1 with errno=EBADF for malformed indices or closed slots.
  *
- * fd_to_host_dup duplicates the host fd atomically under fd_lock so a
- * concurrent close+reopen on another vCPU cannot redirect the dup to an
- * unrelated host object that took the freed slot.
+ * fd_snapshot_and_dup reads the slot and duplicates its host fd under one
+ * fd_lock, so a concurrent close+reopen on another vCPU cannot redirect the dup
+ * to an unrelated host object that took the freed slot, nor pair one file's
+ * type with another's descriptor.
  */
-static int dev_fd_dup(const char *path, size_t prefix_len)
+static int dev_fd_dup(const char *path, size_t prefix_len, int linux_flags)
 {
     int n = proc_parse_fd_index(path, prefix_len, EBADF);
     if (n < 0)
         return -1;
-    int dup_fd = fd_to_host_dup(n);
+
+    /* A dma-buf and a fence have no open operation (no_open in fs/inode.c), so
+     * a read-only one cannot be opened again for writing.
+     */
+    fd_entry_t snap;
+    int dup_fd = fd_snapshot_and_dup(n, &snap);
+    int type = render_fd_type(&snap);
+    if (!(linux_flags & LINUX_O_PATH) &&
+        (type == FD_DMABUF || type == FD_SYNC_FILE)) {
+        if (dup_fd >= 0)
+            close(dup_fd);
+        errno = ENXIO;
+        return -1;
+    }
     if (dup_fd < 0) {
         errno = EBADF;
         return -1;
@@ -2948,7 +2963,7 @@ static int intercept_open_dev(const char *path, int linux_flags, int mode)
 
     /* /dev/fd/N -> dup(N) */
     if (!strncmp(path, "/dev/fd/", 8))
-        return dev_fd_dup(path, 8);
+        return dev_fd_dup(path, 8, linux_flags);
 
     /* /dev/pts -> synthetic devpts directory. stat/access advertise this
      * directory even on macOS hosts without /dev/pts, so open must be
@@ -3186,7 +3201,7 @@ static int intercept_open_dispatch(const guest_t *g,
 
     /* /proc/self/fd/N -> open the target of the fd (readlink-style) */
     if (!strncmp(path, "/proc/self/fd/", 14))
-        return dev_fd_dup(path, 14);
+        return dev_fd_dup(path, 14, linux_flags);
 
     /* /proc/meminfo -> synthetic memory info from host vm_statistics */
     if (!strcmp(path, "/proc/meminfo"))
@@ -3256,7 +3271,7 @@ static int intercept_open_dispatch(const guest_t *g,
             return ufd;
     }
 
-    return PROC_NOT_INTERCEPTED;
+    return render_intercept_open(path, linux_flags);
 }
 
 
@@ -3519,7 +3534,7 @@ static int intercept_stat_dispatch(const char *path,
         ref.fd = fd_host_ref_acquire(n, &snap, &ref.lifetime);
         if (ref.fd < 0)
             return -1;
-        int rc = fstat(ref.fd, st);
+        int rc = render_fstat(&snap, st) ? 0 : fstat(ref.fd, st);
         if (rc == 0)
             fd_stat_take_proc_identity(&snap, st);
         int saved_errno = errno;
@@ -3569,7 +3584,7 @@ static int intercept_stat_dispatch(const char *path,
             return urc;
     }
 
-    return PROC_NOT_INTERCEPTED;
+    return render_intercept_stat(path, st);
 }
 
 /* Copy the /proc/self/exe target into buf: the file the image resolves to, as a
@@ -3653,9 +3668,17 @@ static int intercept_readlink_dispatch(const char *path,
         fd_entry_t fd_snap;
         bool have_snap = fd_snapshot((int) n, &fd_snap);
         bool image_copy = have_snap && fd_snap.image_copy;
+        const char *render_link =
+            have_snap ? render_fd_link(render_fd_type(&fd_snap)) : NULL;
+        if (render_link) {
+            size_t rlen = strlen(render_link);
+            if (rlen > bufsiz)
+                rlen = bufsiz;
+            memcpy(buf, render_link, rlen);
+            return (int) rlen;
+        }
         if (have_snap && fd_snap.proc_path[0] == '/' &&
-            (image_copy || path_prefix_match(fd_snap.proc_path, "/sys", 4) ||
-             path_prefix_match(fd_snap.proc_path, "/dev/bus", 8))) {
+            (image_copy || path_in_scratch_tree(fd_snap.proc_path))) {
             size_t plen = strlen(fd_snap.proc_path);
             if (plen > bufsiz)
                 plen = bufsiz;

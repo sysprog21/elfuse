@@ -454,9 +454,10 @@ void chown_overlay_set_owner(uint32_t uid, uint32_t gid)
  * runs as host root, whose ids own the system files and must not become the
  * guest's (a root-owned setuid image would stop raising the euid), and not for
  * an inode an emulation layer made up: a FUSE inode carries the daemon's ids, a
- * /proc one the guest's own, and a USB one root's. The /dev/pts/N stat procemu
- * makes up carries st_dev 0, the guest's uid and the group tty; macOS gives a
- * pipe and an internet socket st_dev 0 too, with the host user's ids.
+ * /proc one, a dma-buf and a fence the guest's own, and a USB or /dev/dri one
+ * root's. The /dev/pts/N stat procemu makes up carries st_dev 0, the guest's
+ * uid and the group tty; macOS gives a pipe and an internet socket st_dev 0
+ * too, with the host user's ids.
  */
 static bool default_rule_covers(const struct stat *st)
 {
@@ -465,7 +466,8 @@ static bool default_rule_covers(const struct stat *st)
            (st->st_dev != 0 || S_ISFIFO(st->st_mode) ||
             S_ISSOCK(st->st_mode)) &&
            st->st_dev != (dev_t) FUSE_FAKE_DEV &&
-           st->st_dev != PROC_SYNTH_DEV && st->st_dev != USB_SYNTH_DEV;
+           st->st_dev != PROC_SYNTH_DEV && st->st_dev != USB_SYNTH_DEV &&
+           st->st_dev != RENDER_SYNTH_DEV && st->st_dev != RENDER_ANON_DEV;
 }
 
 void chown_overlay_base_owner(const struct stat *host_st,

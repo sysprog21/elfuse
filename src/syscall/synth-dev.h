@@ -23,3 +23,7 @@
 
 /* The /sys/bus/usb and /dev/bus/usb trees. */
 #define USB_SYNTH_DEV ((dev_t) 0x5553)
+
+/* The /dev/dri names of the render node, and its dma-bufs and fences. */
+#define RENDER_SYNTH_DEV ((dev_t) 0x6472)
+#define RENDER_ANON_DEV ((dev_t) 0x646d)

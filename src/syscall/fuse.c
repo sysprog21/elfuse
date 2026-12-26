@@ -3030,9 +3030,7 @@ int fuse_dup_fd(int src_fd,
         new_host_fd, fuse_fd_cleanup, &alloc_gen);
     if (guest_fd < 0) {
         if (new_host_fd >= 0)
-            close(new_host_fd);
-        if (fixed_slot)
-            errno = EBADF;
+            close_keep_errno(new_host_fd);
         return -1;
     }
 

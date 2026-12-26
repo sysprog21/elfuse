@@ -72,6 +72,7 @@ SRCS := \
     syscall/net-absock.c \
     syscall/net-sockopt.c \
     syscall/netlink.c \
+    syscall/render.c \
     syscall/usbdev.c \
     syscall/sysvipc.c \
     debug/crashreport.c \
@@ -456,6 +457,11 @@ $(BUILD_DIR)/test-shared-futex-wake: tests/test-shared-futex-wake.c | $(BUILD_DI
 # test-rlimit-cpu spins a worker thread under a sleeping leader to show the hard
 # limit ends the whole process.
 $(BUILD_DIR)/test-rlimit-cpu: tests/test-rlimit-cpu.c | $(BUILD_DIR)
+	@echo "  CROSS   $< (with -lpthread)"
+	$(Q)$(CROSS_COMPILE)gcc $(CROSS_TEST_CFLAGS) -o $@ $< -lpthread
+
+# test-render-node submits from four threads on one open of the node.
+$(BUILD_DIR)/test-render-node: tests/test-render-node.c | $(BUILD_DIR)
 	@echo "  CROSS   $< (with -lpthread)"
 	$(Q)$(CROSS_COMPILE)gcc $(CROSS_TEST_CFLAGS) -o $@ $< -lpthread
 

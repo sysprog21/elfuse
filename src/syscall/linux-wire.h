@@ -574,6 +574,9 @@ typedef struct {
 #define FD_FUSE_DIR 16
 #define FD_URANDOM 17
 #define FD_USBDEV 18
+#define FD_RENDER 19    /* the DRM render node */
+#define FD_DMABUF 20    /* a dma-buf exported from it */
+#define FD_SYNC_FILE 21 /* a fence it returned */
 #define FD_VIRTUAL_PATH_MAX 64
 
 /* File sealing flags (F_SEAL_*) for memfd_create. Tracked per-FD. */
@@ -700,7 +703,14 @@ typedef struct {
      * file and answers for itself. path_intercept_poll_capable decides it.
      */
     bool path_poll_capable;
-    int seals;      /* F_SEAL_* bits (non-zero only for memfd_create fds) */
+    bool unmappable; /* an FD_DMABUF of a blob made without USE_MAPPABLE */
+
+    /* The size an FD_DMABUF's blob was created with, or 0. The shared memory
+     * the server made for it can be larger.
+     */
+    uint64_t dmabuf_size;
+    uint64_t fence_ctx; /* the open and ring an FD_SYNC_FILE is from, or 0 */
+    int seals;          /* F_SEAL_* bits (non-zero only for memfd_create fds) */
     bool can_block; /* host read/write on this fd may block (pipe, socket, fifo,
                      * char/tty); false for regular files and directories. Set
                      * once at allocation via fstat so the interruptible wait

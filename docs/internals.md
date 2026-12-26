@@ -106,6 +106,7 @@ Key files:
 | `src/syscall/time.c` | clocks, timers, `setitimer`, clock-ID translation |
 | `src/syscall/sys.c` | `uname`, `sysinfo`, `getrandom`, `prlimit64` |
 | `src/syscall/net.c`, `net-abi.c`, `net-absock.c`, `net-msg.c`, `net-sockopt.c`, `netlink.c` | sockets, SCM_RIGHTS, abstract Unix sockets, netlink |
+| `src/syscall/render.c` | DRM render node over a virglrenderer vtest socket (see [GPU Render Node](#gpu-render-node)) |
 | `src/syscall/usbdev.c` | usbdevfs fds over IOKit (see [USB Device Passthrough](#usb-device-passthrough)) |
 | `src/syscall/translate.c` | errno and shared `AT_*` flag translation |
 | `src/syscall/proc.c` | vCPU run loop, `wait4`, ptrace coordination, HVC #6 routing |
@@ -113,7 +114,7 @@ Key files:
 | `src/runtime/forkipc.c`, `fork-state.c` | `fork`/`clone` state transfer over the fork IPC channel |
 | `src/runtime/thread.c`, `futex.c` | guest thread table, futex wait queues |
 | `src/runtime/procemu.c` | `/proc`, `/dev`, and selected pseudo-files |
-| `src/runtime/usb-sysfs.c` | synthetic `/dev/bus/usb` and `/sys/bus/usb` trees from the IOKit registry |
+| `src/runtime/usb-sysfs.c` | synthetic `/dev/bus/usb` and `/sys/bus/usb` trees from the IOKit registry, and the render node's `/sys` files |
 | `src/runtime/proctitle.c` | argv / comm rewriting for `prctl PR_SET_NAME` |
 | `src/debug/gdbstub.c`, `gdbstub-rsp.c`, `gdbstub-reg.c` | GDB RSP stub |
 
@@ -712,6 +713,7 @@ wait-on-address call, which compares and enqueues in one step.
 | FUSE (sessions, file/dir state) | global `fuse_lock` + per-session `session->lock` | `src/syscall/fuse.c` |
 | Sysroot snapshot | `pthread_mutex` | `src/syscall/proc-state.c` |
 | Synthetic USB tree (scratch dirs + device model) | `usb_lock` (leaf) | `src/runtime/usb-sysfs.c` |
+| Render node opens and blobs | `render_lock` + per-open `conn_lock` | `src/syscall/render.c` |
 | usbdevfs fd side table | `usbdev_table_lock` + per-entry lock | `src/syscall/usbdev.c` |
 | usbdevfs event-thread startup (runloop + notify port) | `usbdev_loop_lock` (leaf) | `src/syscall/usbdev.c` |
 
@@ -1572,6 +1574,125 @@ pays the branch that keeps the fixture off every path it must not touch.
 | `BULK_CONTINUATION` unlinks the rest of the cascade on error | flag accepted, no cascade unlink |
 | `dup` of a usbfs fd works | `EBADF` |
 
+## GPU Render Node
+
+`src/syscall/render.c` implements `/dev/dri/renderD128` with the ioctls that
+Mesa's Venus driver makes. It answers some itself and forwards what needs the
+renderer over the socket that `ELFUSE_RENDER_SOCKET` names. The peer is
+virglrenderer's vtest server, so the renderer and the Mac's Vulkan driver stay
+outside the elfuse process.
+
+```mermaid
+flowchart LR
+  subgraph elfuse["elfuse process"]
+    direction TB
+    app["Vulkan program<br/>and Mesa Venus (guest)"]
+    node["/dev/dri/renderD128<br/>src/syscall/render.c"]
+    app -- "ioctl" --> node
+  end
+  subgraph server["virglrenderer server process"]
+    vtest["vtest server<br/>and Venus decoder"]
+  end
+  gpu["macOS Vulkan driver<br/>and GPU"]
+  blob[("blob:<br/>POSIX shared memory")]
+  comp["compositor<br/>on the Mac"]
+  node -- "vtest messages over a socket" --> vtest
+  vtest -- "Vulkan calls" --> gpu
+  app <-- "mmap, no copy" --> blob
+  vtest <-- "creates and maps" --> blob
+  app -. "dma-buf over a Wayland socket" .-> comp
+  comp -. "maps the frame" .-> blob
+```
+
+The ioctls set things up and wake the renderer. The Vulkan commands themselves
+go through a ring in a blob, which both sides map:
+
+```mermaid
+sequenceDiagram
+  participant V as Mesa Venus (guest)
+  participant R as render.c (elfuse)
+  participant S as virglrenderer server
+  V->>R: RESOURCE_CREATE_BLOB
+  R->>S: VCMD_RESOURCE_CREATE_BLOB
+  S-->>R: resource id and a shared memory descriptor
+  R-->>V: handle
+  V->>R: mmap of the node at the blob's offset
+  R-->>V: the shared memory itself
+  V->>S: Vulkan commands, written to the ring in the blob
+  V->>R: EXECBUFFER with FENCE_FD_OUT
+  R->>S: VCMD_SUBMIT_CMD2, then VCMD_SYNC_WAIT
+  S-->>R: a descriptor that turns readable
+  R-->>V: fence descriptor
+  V->>R: PRIME_HANDLE_TO_FD
+  R-->>V: dma-buf, a descriptor of the same shared memory
+```
+
+- One open file description is one connection and one rendering context. A dup
+  shares it. One thread has the connection from a request to the end of its
+  reply, so replies cannot mix. A signal that the guest survives does not end
+  that wait. One that ends the process does, and closes the connection. An
+  execve that ends the other threads waits for a request of theirs for up to
+  1 s, so that an open that survives it stays usable, and then closes the
+  connection too. The main thread runs the execve of any other thread, and
+  finishes its own request first: the execve can still fail, and then the open
+  lives on. The server has 5 s in all to answer a request. After that the
+  connection is closed and the request fails with `EIO`, because no signal
+  handler of the guest runs while a thread waits here. The time elfuse itself
+  was stopped, by Ctrl-Z for example, does not count, and neither does the wait
+  for the requests ahead on the same open, each of which has its own 5 s. An
+  open of the node is different: it waits without a limit for the server's
+  first answer, since a server can be busy with another client. Only a signal
+  that ends the process ends that wait, because Linux's open never returns
+  `EINTR` and Mesa does not try again.
+- A connection has one user, so a fork child gets the node's descriptor and not
+  the open behind it. The number stays taken, and what the child asks of it fails
+  with `ENODEV` instead of reaching another file. The descriptor behind it is a
+  pipe of the child's own: the parent's would read as an event once the parent
+  exits. All nodes of a process share one pipe whose write end stays open, so a
+  thread that waits on a node does not wake when another thread closes it.
+- A blob is a POSIX shared memory object that the server creates and passes
+  back. `mmap` of the node maps the blob's descriptor through the ordinary
+  shared-file overlay, and leaves the node's own open; no request copies pixels.
+  A shared mapping that would need a copy fails with `ENOMEM` instead: one that
+  does not start on a 16 KiB host page, one that `mremap` would move, one for
+  reading of a blob the server passed read-only (`EACCES` for writing), and one
+  of an x86_64 guest under Rosetta without an address below the guest's RAM
+  size, because the addresses above it take no overlay. A `PROT_NONE` mapping
+  gets its overlay when it is made, unlike one of any other file, because
+  `mprotect` installs none. As with any shared file mapping, the pages left in a
+  16 KiB host page still end in private memory when a `munmap`, a `MAP_FIXED`
+  mapping or a shrinking `mremap` takes the others. `msync` skips those pages,
+  because writing them back would undo what the renderer has stored since.
+- A mapping of a blob gets the page permissions the guest asked for, so a store
+  through a read-only one faults instead of reaching the renderer.
+- A close or `GEM_CLOSE` that frees a blob tells the server at once when no
+  request has the connection and the socket has room. Otherwise it only queues
+  the message, which goes out when that request or the next one ends, so a close
+  waits neither for another request nor for a server that does not read.
+- An exported dma-buf is that same shared memory descriptor. A compositor on
+  the host receives it over `SCM_RIGHTS` and can map the frame in place.
+- macOS gives a shared memory descriptor no identity (`st_ino` is 0), so an
+  import cannot compare descriptors. Every export of one blob shares one open
+  file description instead, as on Linux, and the import looks that up.
+- A fence is a descriptor the server returns for a point on a ring's timeline
+  and makes readable when the ring gets there. Its guest number is reserved
+  before the commands are sent, so a submit that finds no free number has not
+  run; one that fails with `EIO` can have. The server drops the fences of a
+  connection that ends without signalling them, and elfuse does not signal them
+  in its place. virglrenderer's descriptor on macOS is a FIFO that the guest's
+  own end keeps open, so it stays quiet when the server dies too. A guest sees
+  only the poll events Linux's file has (`render_poll_events`), whatever kind
+  of descriptor the server sent.
+- kqueue takes no filter on shared memory, so an `epoll` registration of a
+  dma-buf is a triggered `EVFILT_USER` knote: always readable and writable, as
+  on Linux while no fence is attached. No close of a host descriptor removes
+  such a knote, so `epoll_note_fd_closed` does when the last descriptor of the
+  dma-buf goes. A wait gives the other events their slots first, because an
+  edge or a one-shot event that finds no slot is lost.
+
+The files libdrm reads to identify the device are added to the synthetic
+`/sys` tree in `src/runtime/usb-sysfs.c`.
+
 ## procfs And Device Emulation
 
 `src/runtime/procemu.c` intercepts a focused set of guest-visible paths
@@ -1758,8 +1879,9 @@ Related implementation: `src/runtime/procemu.c`, `src/syscall/path.c`,
 
 ### Ownership Of `/sys` And `/dev/bus` Names
 
-The layer synthesizes exactly one subtree on each side, `/sys/bus/usb` and
+The USB layer synthesizes one subtree on each side, `/sys/bus/usb` and
 `/dev/bus/usb`, on top of a `/sys` and a `/dev/bus` that a sysroot supplies.
+The render node adds a few files of its own under `/sys`.
 Which of the two answers a name is one decision, taken once in
 `classify_and_normalize`, and every entry point -- `open`, `stat`, `lstat`,
 `readlink`, `access`, `getdents64`, `statfs`, `chdir` -- answers from it.
@@ -1790,13 +1912,16 @@ for one let `access(2)`, and then `statfs(2)`, answer from the backing while
 the fold is lexical and is the ours/not-ours gate and nothing else: the served
 path is built by `usb_sys_resolve_suffix`, which resolves symlinks and applies
 each `..` to what the previous component resolved to, as Linux does, so
-`<dev>/subsystem/..` names `/sys/bus`. On `/dev/bus` a `..` after a usbfs node
-is not applied, since Linux applies `..` only to a directory, and the name
-answers `ENOTDIR` once the node exists. Deciding ownership on the unfolded
-spelling splits the two halves apart in both directions:
-`/dev/bus/usb/../other/f` reads as a malformed device number and is claimed,
-and `/dev/bus/other/../usb/001/002` reads as a foreign bus and is disowned.
-A suffix that folds away above its own root leaves as `USB_PATH_NONE`.
+`<dev>/subsystem/..` names `/sys/bus`. A name with more `..` than the fold has
+components is not ours, though, even when a link on the way leads deeper: four
+`..` after `/sys/dev/char/226:128` ask the backing, where Linux answers
+`/sys/devices`. On `/dev/bus` a `..` after a usbfs node is not applied, since
+Linux applies `..` only to a directory, and the name answers `ENOTDIR` once the
+node exists. Deciding ownership on the unfolded spelling splits the two halves
+apart in both directions: `/dev/bus/usb/../other/f` reads as a malformed device
+number and is claimed, and `/dev/bus/other/../usb/001/002` reads as a foreign
+bus and is disowned. A suffix that folds away above its own root leaves as
+`USB_PATH_NONE`.
 
 A backing cannot apply such a `..` on `/dev/bus`: the directories are the
 layer's, and the macOS host has no `/dev/bus` at all. So a `/dev/bus` name that
@@ -1934,8 +2059,8 @@ nothing, which is exactly the case that used to make `statfs("/sys/class")`
 report `SYSFS_MAGIC` while `fstatfs` on the fd it had just opened reported the
 sysroot's filesystem.
 
-`fstat` answers from the stamp for `O_PATH` descriptors and for `/sys` and
-`/dev/bus` names, because the object behind a `/dev/bus/usb/BBB/DDD` node is a
+`fstat` answers from the stamp for `O_PATH` descriptors and for `/sys`,
+`/dev/bus` and (with a render node) `/dev/dri` names, because the object behind a `/dev/bus/usb/BBB/DDD` node is a
 placeholder file: libusb `fstat`s the node it just opened and refuses anything
 that is not a character device, so the descriptor has to report the character
 device the path side described. `/proc` stays `O_PATH`-only there: its

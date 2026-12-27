@@ -105,8 +105,8 @@ INVENTORY = {
     ),
     "syscall/fuse.c::fuse_request_locked": (
         "forbids",
-        "FUSE_INTERRUPT is on the wire and the request is detached, so a "
-        "restart would re-issue the operation under a fresh unique.",
+        "FUSE_INTERRUPT is on the wire, so a restart would re-issue the "
+        "operation under a fresh unique.",
     ),
     "syscall/usbdev.c::ioret_neg_errno": (
         "forbids",

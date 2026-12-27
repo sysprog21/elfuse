@@ -37,7 +37,7 @@ ELFUSE_HOST_NOFILE_MIN ?= $(shell bash "$(CURDIR)/tests/test-config.sh" --host-n
         test-sysroot-inotify-names test-sysroot-exec-names \
         test-sysroot-interp-fallback test-sysroot-interp-cased \
         test-sysroot-absock-names test-absock-cleanup test-registry-stale-pid \
-        test-linkat-symlink-fallback test-casefold-host \
+        test-linkat-symlink-fallback test-seek-no-holes test-casefold-host \
         test-usb-sysfs-sysroot-caseexact \
         test-casefold-walk-host test-absock-names-host \
         test-wakeup-pipe-host test-guest-env-host \
@@ -365,6 +365,7 @@ check: $(ELFUSE_BIN) $(TEST_DEPS) check-syscall-coverage check-eintr-contract ch
 	$(call run-lane,test-sysroot-corpus,frozen on-disk spelling corpus)
 	$(call run-lane,test-sysroot-path-matrix,addressing modes agree across the path matrix)
 	$(call run-lane,test-usb-sysfs-sysroot-caseexact,the /dev/bus backing run on a case-sensitive volume)
+	$(call run-lane,test-seek-no-holes,data and hole seeks on a volume without hole support)
 	$(call run-lane,test-usage-synopsis,usage synopsis renderings)
 	$(call run-lane,test-shebang-host,shebang parser unit test)
 	$(call run-lane,test-shim-futex-stats,futex EL1 fast path is live)
@@ -553,6 +554,39 @@ test-sysroot-symlink-chain-splice: $(ELFUSE_BIN) $(BUILD_DIR)/test-symlink-chain
 		ln -s realdir "$$tmpdir/d1/$$prev"; \
 	done; \
 	$(ELFUSE_BIN) --sysroot "$$tmpdir" $(BUILD_DIR)/test-symlink-chain-splice /d1
+
+## SEEK_DATA and SEEK_HOLE on HFS+, where macOS refuses both with ENOTTY.
+## Skips (exit 0) when hdiutil cannot make or attach the image, or when the
+## volume answers the seek and so cannot exercise the fallback.
+test-seek-no-holes: $(ELFUSE_BIN) $(TEST_DIR)/test-file-ops
+	@$(SYSROOT_SCRATCH); \
+	dmg="$$tmpdir/image.dmg"; mnt="$$tmpdir/mnt"; mkdir "$$mnt"; \
+	if ! hdiutil create -size 16m -fs HFS+ -volname elfuseseek -quiet \
+	        "$$dmg" >/dev/null 2>&1; then \
+		printf "$(YELLOW)SKIP$(RESET) test-seek-no-holes (hdiutil create failed)\n"; \
+		exit 0; \
+	fi; \
+	trap 'hdiutil detach "$$mnt" -force -quiet >/dev/null 2>&1 || :; \
+		rm -f "$$dmg"; rmdir "$$mnt" "$$tmpdir"' EXIT; \
+	if ! hdiutil attach "$$dmg" -nobrowse -mountpoint "$$mnt" -quiet \
+	        >/dev/null 2>&1; then \
+		printf "$(YELLOW)SKIP$(RESET) test-seek-no-holes (hdiutil attach failed)\n"; \
+		exit 0; \
+	fi; \
+	printf 'data\n' > "$$mnt/probe"; \
+	host=$$(python3 -c 'import os, sys; \
+	fd = os.open(sys.argv[1], os.O_RDONLY); \
+	print(os.lseek(fd, 0, os.SEEK_DATA))' "$$mnt/probe" 2>&1) || :; \
+	case "$$host" in \
+	0) \
+		printf "$(YELLOW)SKIP$(RESET) test-seek-no-holes (the volume finds holes; fallback not exercised)\n"; \
+		exit 0;; \
+	*"Errno 25"*) ;; \
+	*) \
+		printf "$(RED)FAIL$(RESET) test-seek-no-holes (host probe: %s)\n" "$$host"; \
+		exit 1;; \
+	esac; \
+	$(ELFUSE_BIN) $(TEST_DIR)/test-file-ops "$$mnt/file"
 
 ## sys_linkat() falls back to symlinkat() when the host linkat() rejects a
 ## hard link to a symlink source. APFS accepts that call directly and would

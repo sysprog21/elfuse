@@ -81,6 +81,9 @@
 #define FUSE_BIG_WRITES (1u << 5)
 #define FUSE_MAX_PAGES (1u << 22)
 
+/* fuse_getattr_in_t.getattr_flags: fh is set. */
+#define FUSE_GETATTR_FH (1u << 0)
+
 enum fuse_opcode {
     FUSE_LOOKUP = 1,
     FUSE_FORGET = 2,
@@ -131,6 +134,12 @@ typedef struct {
     uint32_t dummy;
     fuse_attr_t attr;
 } fuse_attr_out_t;
+
+typedef struct {
+    uint32_t getattr_flags;
+    uint32_t dummy;
+    uint64_t fh;
+} fuse_getattr_in_t;
 
 typedef struct {
     uint32_t flags;
@@ -338,8 +347,8 @@ typedef struct {
     /* refcount keeps the slot alive while any thread holds a snapshot or does
      * an in-flight FUSE request against this fd. 1 = held by the underlying
      * open fd; +1 per in-flight op acquired via fuse_file_get_locked. The slot
-     * is zeroed only when refcount hits 0 so a concurrent close cannot pull the
-     * io_cond out from under a waiting reader.
+     * is zeroed, and the daemon's fh released, only when refcount hits 0 so a
+     * concurrent close cannot pull either out from under a waiting reader.
      */
     int refcount;
     int guest_fd;
@@ -1052,19 +1061,34 @@ static int fuse_request_locked(fuse_session_t *session,
             bool restart = false;
             if (signal_pending_interruption(&restart) && !restart) {
                 if (!req->interrupt_sent) {
+                    /* A full request table refuses the interrupt. The daemon
+                     * may answer only once it sees it, so the next tick tries
+                     * again.
+                     */
                     fuse_interrupt_in_t in = {.unique = req->unique};
-                    (void) fuse_queue_noreply_locked(session, FUSE_INTERRUPT, 0,
-                                                     &in, sizeof(in));
-                    req->interrupt_sent = true;
-                }
-                req->detached = true;
+                    req->interrupt_sent =
+                        fuse_queue_noreply_locked(session, FUSE_INTERRUPT, 0,
+                                                  &in, sizeof(in)) == 0;
 
-                /* FUSE_INTERRUPT is on the wire and the request is detached, so
-                 * an SVC restart would re-issue the whole operation under a
-                 * fresh unique: a duplicate write or unlink rather than a
-                 * resumed wait.
+                    /* The request is queued already, so an SVC restart would
+                     * re-issue the whole operation under a fresh unique: a
+                     * duplicate write or unlink rather than a resumed wait. An
+                     * EINTR that the daemon answers with is final too.
+                     */
+                    syscall_restart_forbid();
+                }
+
+                /* Linux waits for the answer after the interrupt, for every
+                 * request. These do so here: FUSE_GETATTR, because lseek and
+                 * fstat have no EINTR of their own to report, and the reads,
+                 * because the daemon still uses the file's fh until it answers,
+                 * and FUSE_RELEASE must not overtake that.
                  */
-                syscall_restart_forbid();
+                if ((opcode == FUSE_GETATTR || opcode == FUSE_READ ||
+                     opcode == FUSE_READDIR) &&
+                    !signal_pending_fatal() && !thread_stop_requested())
+                    continue;
+                req->detached = true;
                 return -LINUX_EINTR;
             }
         }
@@ -1125,14 +1149,21 @@ static int fuse_lookup_locked(fuse_session_t *session,
     return hold_rc;
 }
 
+/* @fh is the open file to ask about, or NULL to ask by @nodeid alone. */
 static int fuse_getattr_locked(fuse_session_t *session,
                                uint64_t nodeid,
+                               const uint64_t *fh,
                                fuse_attr_t *attr)
 {
+    fuse_getattr_in_t in = {0};
+    if (fh) {
+        in.getattr_flags = FUSE_GETATTR_FH;
+        in.fh = *fh;
+    }
     uint8_t *reply = NULL;
     size_t reply_len = 0;
-    int rc = fuse_request_locked(session, FUSE_GETATTR, nodeid, NULL, 0, &reply,
-                                 &reply_len);
+    int rc = fuse_request_locked(session, FUSE_GETATTR, nodeid, &in, sizeof(in),
+                                 &reply, &reply_len);
     if (rc < 0)
         return rc;
     if (reply_len < sizeof(fuse_attr_out_t)) {
@@ -1141,8 +1172,11 @@ static int fuse_getattr_locked(fuse_session_t *session,
     }
     fuse_attr_out_t out;
     memcpy(&out, reply, sizeof(out));
-    *attr = out.attr;
     free(reply);
+    /* Linux takes a size that loff_t cannot hold as a broken reply. */
+    if (out.attr.size > INT64_MAX)
+        return -LINUX_EIO;
+    *attr = out.attr;
     return 0;
 }
 
@@ -1158,7 +1192,7 @@ static int fuse_walk_path_locked(fuse_session_t *session,
     const char *p = skip_slashes(relpath);
 
     if (*p == '\0') {
-        int rc = fuse_getattr_locked(session, nodeid, &attr);
+        int rc = fuse_getattr_locked(session, nodeid, NULL, &attr);
         if (rc < 0)
             return rc;
         *nodeid_out = nodeid;
@@ -1278,17 +1312,9 @@ static fuse_file_t *fuse_unbind_file_fd_locked(int guest_fd)
     return NULL;
 }
 
-static int fuse_file_alias_count_locked(fuse_file_t *file)
-{
-    int count = 0;
-    for (int i = 0; i < FD_TABLE_SIZE; i++) {
-        if (fuse_file_bindings[i].used && fuse_file_bindings[i].file == file)
-            count++;
-    }
-    return count;
-}
-
-/* Bump file slot refcount. Holder must release via fuse_file_put_locked. */
+/* Bump file slot refcount. Holder must release via fuse_file_put_locked, or via
+ * fuse_file_drop once the daemon has opened the file.
+ */
 static void fuse_file_get_locked(fuse_file_t *file)
 {
     file->refcount++;
@@ -1380,53 +1406,41 @@ static int fuse_release_common_locked(fuse_session_t *session,
     return forget_rc;
 }
 
-static void fuse_fd_cleanup(int guest_fd)
+/* Drop a reference to a file the daemon has opened. The last one also releases
+ * the daemon's fh, as Linux's last fput does: a request still in flight after
+ * the close keeps its fh valid.
+ */
+static void fuse_file_drop(fuse_file_t *file)
 {
-    /* Step 1: snapshot the file slot's release-relevant fields and detach the
-     * slot from the fd. The slot itself stays alive (refcount > 0) until any
-     * in-flight op releases its ref; only then is io_cond destroyed and the
-     * slot zeroed.
-     */
-    fuse_session_t *file_session = NULL;
-    bool have_file = false;
-    bool file_dir = false;
-    uint64_t file_nodeid = 0, file_fh = 0;
-    int file_linux_flags = 0;
-
     pthread_mutex_lock(&fuse_lock);
-    fuse_file_t *file = fuse_unbind_file_fd_locked(guest_fd);
-    if (file) {
-        file_session = file->session;
-        file_dir = file->dir;
-        file_nodeid = file->nodeid;
-        file_fh = file->fh;
-        file_linux_flags = file->linux_flags;
-        have_file = true;
-        bool final_alias = (fuse_file_alias_count_locked(file) == 0);
-        if (final_alias) {
-            /* Mark the slot logically closed but keep refcount intact so an
-             * in-flight read sees io_cond / session through its existing snap.
-             * fuse_file_put_locked decrements when those ops release.
-             */
-            file->used = false;
-            pthread_cond_broadcast(&file->io_cond);
-            fuse_session_get_locked(file_session);
-        } else {
-            have_file = false;
-        }
-        fuse_file_put_locked(file); /* drop this fd alias ref */
+    if (file->refcount > 1) {
+        fuse_file_put_locked(file);
+        pthread_mutex_unlock(&fuse_lock);
+        return;
     }
+    fuse_session_t *session = file->session;
+    bool dir = file->dir;
+    uint64_t nodeid = file->nodeid, fh = file->fh;
+    int linux_flags = file->linux_flags;
+    fuse_session_get_locked(session);
+    fuse_file_put_locked(file);
     pthread_mutex_unlock(&fuse_lock);
 
-    if (have_file && file_session) {
-        pthread_mutex_lock(&file_session->lock);
-        fuse_release_common_locked(file_session, file_dir, file_nodeid, file_fh,
-                                   file_linux_flags);
-        pthread_mutex_unlock(&file_session->lock);
-        pthread_mutex_lock(&fuse_lock);
-        fuse_session_put_locked(file_session);
-        pthread_mutex_unlock(&fuse_lock);
-    }
+    pthread_mutex_lock(&session->lock);
+    fuse_release_common_locked(session, dir, nodeid, fh, linux_flags);
+    pthread_mutex_unlock(&session->lock);
+    pthread_mutex_lock(&fuse_lock);
+    fuse_session_put_locked(session);
+    pthread_mutex_unlock(&fuse_lock);
+}
+
+static void fuse_fd_cleanup(int guest_fd)
+{
+    pthread_mutex_lock(&fuse_lock);
+    fuse_file_t *file = fuse_unbind_file_fd_locked(guest_fd);
+    pthread_mutex_unlock(&fuse_lock);
+    if (file)
+        fuse_file_drop(file);
 
     pthread_mutex_lock(&fuse_lock);
     fuse_session_t *session = fuse_unbind_dev_fd_locked(guest_fd);
@@ -2031,53 +2045,6 @@ int fuse_materialize_path(const char *path, char *out_path, size_t outsz)
     return rc;
 }
 
-/* fstat against a FUSE-backed fd.
- *
- * Returns 0 on success, negative Linux errno otherwise.
- *
- * Returns -LINUX_EBADF when the fd does not refer to a live FUSE file so
- * callers can distinguish "not ours" from "ours but failed".
- */
-int fuse_fstat_fd(int fd, struct stat *st)
-{
-    fd_entry_t snap;
-    if (fd_snapshot(fd, &snap) && snap.type == FD_FUSE_DEV)
-        return fuse_proc_stat(st);
-
-    pthread_mutex_lock(&fuse_lock);
-    fuse_file_t *file = fuse_file_by_fd_locked(fd);
-    if (!file || !file->session) {
-        pthread_mutex_unlock(&fuse_lock);
-        return -LINUX_EBADF;
-    }
-    fuse_session_t *session = file->session;
-    int mount_id = file->mount_id;
-    uint64_t nodeid = file->nodeid;
-    fuse_session_get_locked(session);
-    pthread_mutex_lock(&session->lock);
-    pthread_mutex_unlock(&fuse_lock);
-    fuse_attr_t attr;
-    int rc = fuse_getattr_locked(session, nodeid, &attr);
-    pthread_mutex_unlock(&session->lock);
-    pthread_mutex_lock(&fuse_lock);
-    fuse_session_put_locked(session);
-    if (rc == 0) {
-        /* file may have been concurrently closed and the slot reused. Refetch
-         * by guest_fd and only update the attr cache if it still maps to the
-         * same (session, mount_id, nodeid) identity.
-         */
-        file = fuse_file_by_fd_locked(fd);
-        if (file && file->session == session && file->mount_id == mount_id &&
-            file->nodeid == nodeid)
-            file->attr = attr;
-    }
-    pthread_mutex_unlock(&fuse_lock);
-    if (rc < 0)
-        return rc;
-    fuse_fill_stat_from_attr(&attr, st);
-    return 0;
-}
-
 /* Hold an open inside session->lock for a while, off unless
  * ELFUSE_FUSE_OPEN_LOCK_DELAY_US is set to a positive microsecond count.
  *
@@ -2253,9 +2220,9 @@ int64_t fuse_open_path(guest_t *g, const char *path, int linux_flags, int mode)
     return guest_fd;
 }
 
-/* Snapshot of fuse_file_t fields needed for a single read/readdir request. The
- * snapshot pins both the session (via session_get_locked) and the file slot
- * (via file_get_locked) for the duration of the operation. file is the actual
+/* Snapshot of fuse_file_t fields needed for a single request. The snapshot pins
+ * both the session (via session_get_locked) and the file slot (via
+ * file_get_locked) for the duration of the operation. file is the actual
  * fuse_file_t pointer so io_in_progress / io_cond can be touched on release
  * without re-looking-up by guest_fd.
  */
@@ -2264,18 +2231,70 @@ typedef struct {
     fuse_session_t *session;
     uint64_t nodeid;
     uint64_t fh;
-    int mount_id;
     int linux_flags;
     bool path_only;
     bool dir;
     bool serialize; /* true for stream reads/readdir; false for pread */
 } fuse_file_snap_t;
 
-/* Acquire exclusive offset-affecting access to a FUSE file, bump the file and
- * session refcounts, and snapshot the identity into @snap. Stream reads (and
- * readdir) pass @serialize=true so concurrent read() calls on the same fd are
- * serialized via io_in_progress, matching Linux f_pos_lock semantics.
- * pread/getattr-style operations that do not touch the stream offset pass
+/* Hold the FUSE file or directory behind @guest_fd and its session, and
+ * snapshot its identity into @snap. The operation stays on this file when
+ * guest_fd is closed or replaced meanwhile, as with Linux's fdget, and the
+ * daemon's fh and nodeid stay valid until fuse_file_release.
+ *
+ * Returns 0 on success, or -LINUX_EBADF when guest_fd is no such file.
+ */
+static int fuse_file_pin(int guest_fd, fuse_file_snap_t *snap)
+{
+    pthread_mutex_lock(&fuse_lock);
+    fuse_file_t *file = fuse_file_by_fd_locked(guest_fd);
+    if (!file || !file->session) {
+        pthread_mutex_unlock(&fuse_lock);
+        return -LINUX_EBADF;
+    }
+    fuse_file_get_locked(file);
+    fuse_session_get_locked(file->session);
+    *snap = (fuse_file_snap_t) {
+        .file = file,
+        .session = file->session,
+        .nodeid = file->nodeid,
+        .fh = file->fh,
+        .linux_flags = file->linux_flags,
+        .path_only = file->path_only,
+        .dir = file->dir,
+    };
+    pthread_mutex_unlock(&fuse_lock);
+    return 0;
+}
+
+/* Wait for the stream operation in flight on a pinned file, then keep others
+ * out until fuse_file_release, matching Linux f_pos_lock semantics.
+ */
+static void fuse_file_serialize(fuse_file_snap_t *snap)
+{
+    pthread_mutex_lock(&fuse_lock);
+    while (snap->file->io_in_progress)
+        pthread_cond_wait(&snap->file->io_cond, &fuse_lock);
+    snap->file->io_in_progress = true;
+    snap->serialize = true;
+    pthread_mutex_unlock(&fuse_lock);
+}
+
+static void fuse_file_release(fuse_file_snap_t *snap)
+{
+    pthread_mutex_lock(&fuse_lock);
+    if (snap->serialize) {
+        snap->file->io_in_progress = false;
+        pthread_cond_broadcast(&snap->file->io_cond);
+    }
+    fuse_session_put_locked(snap->session);
+    pthread_mutex_unlock(&fuse_lock);
+    fuse_file_drop(snap->file);
+}
+
+/* Pin a FUSE file, or a directory with @want_dir. Stream reads (and readdir)
+ * pass @serialize=true so that concurrent read() calls on the same fd go one at
+ * a time. pread-style operations that do not touch the stream offset pass
  * @serialize=false.
  *
  * Returns 0 on success or a negative Linux errno.
@@ -2285,57 +2304,51 @@ static int fuse_file_acquire(int guest_fd,
                              bool serialize,
                              fuse_file_snap_t *snap)
 {
-    pthread_mutex_lock(&fuse_lock);
-    for (;;) {
-        fuse_file_t *file = fuse_file_by_fd_locked(guest_fd);
-        if (!file || !file->session) {
-            pthread_mutex_unlock(&fuse_lock);
-            return -LINUX_EBADF;
-        }
-        if (file->dir != want_dir) {
-            pthread_mutex_unlock(&fuse_lock);
-            return want_dir ? -LINUX_ENOTDIR : -LINUX_EBADF;
-        }
-        if (serialize && file->io_in_progress) {
-            /* Bump file ref so the slot (and io_cond) survive the wait. */
-            fuse_file_get_locked(file);
-            pthread_cond_wait(&file->io_cond, &fuse_lock);
-            fuse_file_put_locked(file);
-            /* Re-look-up: the slot may have been closed or replaced. */
-            continue;
-        }
-        if (serialize)
-            file->io_in_progress = true;
-        snap->file = file;
-        snap->session = file->session;
-        snap->nodeid = file->nodeid;
-        snap->fh = file->fh;
-        snap->mount_id = file->mount_id;
-        snap->linux_flags = file->linux_flags;
-        snap->path_only = file->path_only;
-        snap->dir = file->dir;
-        snap->serialize = serialize;
-        fuse_file_get_locked(file);
-        fuse_session_get_locked(snap->session);
-        pthread_mutex_unlock(&fuse_lock);
-        return 0;
+    int rc = fuse_file_pin(guest_fd, snap);
+    if (rc < 0)
+        return rc;
+    if (snap->dir != want_dir) {
+        fuse_file_release(snap);
+        return want_dir ? -LINUX_ENOTDIR : -LINUX_EBADF;
     }
+    if (serialize)
+        fuse_file_serialize(snap);
+    return 0;
 }
 
-static void fuse_file_release(fuse_file_snap_t *snap)
+/* fstat against a FUSE-backed fd.
+ *
+ * Returns 0 on success, negative Linux errno otherwise.
+ *
+ * Returns -LINUX_EBADF when the fd does not refer to a live FUSE file so
+ * callers can distinguish "not ours" from "ours but failed".
+ */
+int fuse_fstat_fd(int fd, struct stat *st)
 {
-    pthread_mutex_lock(&fuse_lock);
-    if (snap->serialize) {
-        /* Clearing io_in_progress on the pinned slot is safe even if the slot
-         * has been logically closed; in that case the broadcast goes to no live
-         * waiter and the slot will be zeroed on the final put.
-         */
-        snap->file->io_in_progress = false;
-        pthread_cond_broadcast(&snap->file->io_cond);
+    fd_entry_t snap;
+    if (fd_snapshot(fd, &snap) && snap.type == FD_FUSE_DEV)
+        return fuse_proc_stat(st);
+
+    fuse_file_snap_t pin;
+    int rc = fuse_file_pin(fd, &pin);
+    if (rc < 0)
+        return rc;
+
+    /* By nodeid alone: Linux's fstat does not pass the fh. */
+    fuse_attr_t attr;
+    pthread_mutex_lock(&pin.session->lock);
+    rc = fuse_getattr_locked(pin.session, pin.nodeid, NULL, &attr);
+    pthread_mutex_unlock(&pin.session->lock);
+    if (rc == 0) {
+        pthread_mutex_lock(&fuse_lock);
+        pin.file->attr = attr;
+        pthread_mutex_unlock(&fuse_lock);
     }
-    fuse_file_put_locked(snap->file);
-    fuse_session_put_locked(snap->session);
-    pthread_mutex_unlock(&fuse_lock);
+    fuse_file_release(&pin);
+    if (rc < 0)
+        return rc;
+    fuse_fill_stat_from_attr(&attr, st);
+    return 0;
 }
 
 int fuse_materialize_fd(int fd, char *out_path, size_t outsz)
@@ -2354,7 +2367,7 @@ int fuse_materialize_fd(int fd, char *out_path, size_t outsz)
 
     pthread_mutex_lock(&snap.session->lock);
     fuse_attr_t attr;
-    rc = fuse_getattr_locked(snap.session, snap.nodeid, &attr);
+    rc = fuse_getattr_locked(snap.session, snap.nodeid, NULL, &attr);
     if (rc == 0)
         rc = fuse_materialize_open_file_locked(snap.session, snap.nodeid,
                                                snap.fh, LINUX_O_RDONLY, &attr,
@@ -2366,12 +2379,9 @@ int fuse_materialize_fd(int fd, char *out_path, size_t outsz)
 
 /* Read up to count bytes from a FUSE-backed file or directory at offset. Writes
  * the daemon's reply into the guest buffer at @buf_gva. Updates the stream
- * offset on success when @advance_offset is true and the fd still references
- * the same (session, mount_id, nodeid) identity (post-close races leave offsets
- * untouched).
+ * offset of the held file on success when @advance_offset is true.
  */
 static int64_t fuse_read_common(guest_t *g,
-                                int guest_fd,
                                 fuse_file_snap_t *snap,
                                 uint64_t buf_gva,
                                 uint64_t count,
@@ -2419,10 +2429,7 @@ static int64_t fuse_read_common(guest_t *g,
     free(reply);
     if (advance_offset) {
         pthread_mutex_lock(&fuse_lock);
-        fuse_file_t *file = fuse_file_by_fd_locked(guest_fd);
-        if (file && file->session == snap->session &&
-            file->mount_id == snap->mount_id && file->nodeid == snap->nodeid)
-            file->offset = offset + reply_len;
+        snap->file->offset = offset + reply_len;
         pthread_mutex_unlock(&fuse_lock);
     }
     return (int64_t) reply_len;
@@ -2436,7 +2443,7 @@ int64_t fuse_read_fd(guest_t *g, int fd, uint64_t buf_gva, uint64_t count)
         return err;
     /* The acquire holds io_in_progress, so the offset is stable. */
     uint64_t offset = snap.file->offset;
-    int64_t rc = fuse_read_common(g, fd, &snap, buf_gva, count, offset, true);
+    int64_t rc = fuse_read_common(g, &snap, buf_gva, count, offset, true);
     fuse_file_release(&snap);
     return rc;
 }
@@ -2453,8 +2460,8 @@ int64_t fuse_pread_fd(guest_t *g,
     int err = fuse_file_acquire(fd, false, false, &snap);
     if (err < 0)
         return err;
-    int64_t rc = fuse_read_common(g, fd, &snap, buf_gva, count,
-                                  (uint64_t) offset, false);
+    int64_t rc =
+        fuse_read_common(g, &snap, buf_gva, count, (uint64_t) offset, false);
     fuse_file_release(&snap);
     return rc;
 }
@@ -2468,8 +2475,7 @@ int64_t fuse_getdents64(guest_t *g, int fd, uint64_t buf_gva, uint64_t count)
 
     uint64_t dir_off = snap.file->offset;
 
-    int64_t raw =
-        fuse_read_common(g, fd, &snap, buf_gva, count, dir_off, false);
+    int64_t raw = fuse_read_common(g, &snap, buf_gva, count, dir_off, false);
     if (raw <= 0) {
         fuse_file_release(&snap);
         return raw;
@@ -2543,10 +2549,7 @@ int64_t fuse_getdents64(guest_t *g, int fd, uint64_t buf_gva, uint64_t count)
         dst += lreclen;
         src += freclen;
         pthread_mutex_lock(&fuse_lock);
-        fuse_file_t *cur = fuse_file_by_fd_locked(fd);
-        if (cur && cur->session == snap.session &&
-            cur->mount_id == snap.mount_id && cur->nodeid == snap.nodeid)
-            cur->offset = fde->off;
+        snap.file->offset = fde->off;
         pthread_mutex_unlock(&fuse_lock);
     }
 
@@ -2870,6 +2873,50 @@ bool fuse_fd_refuse_mmap(int fd)
     return refuse;
 }
 
+/* The position that a seek on @file ends at, or a negative Linux errno. Caller
+ * holds fuse_lock.
+ */
+static int64_t fuse_seek_locked(const fuse_file_t *file,
+                                int64_t offset,
+                                int whence)
+{
+    int64_t cur = (int64_t) file->offset;
+    int64_t end_size = (int64_t) file->attr.size;
+    int64_t base;
+    switch (whence) {
+    case 0:
+        base = 0;
+        break;
+    case 1:
+        base = cur;
+        break;
+    case 2:
+        base = end_size;
+        break;
+    case LINUX_SEEK_DATA:
+    case LINUX_SEEK_HOLE:
+        base = seek_all_data(offset, end_size, whence);
+        if (base < 0)
+            return base;
+        offset = 0;
+        break;
+    default:
+        return -LINUX_EINVAL;
+    }
+
+    /* Both overflow checks complete before the addition itself; INT64_MIN for
+     * offset would otherwise produce signed-overflow UB on the bounds test.
+     */
+    if (offset > 0 && base > INT64_MAX - offset)
+        return -LINUX_EOVERFLOW;
+    if (offset < 0 && base < INT64_MIN - offset)
+        return -LINUX_EOVERFLOW;
+    int64_t new_off = base + offset;
+    if (new_off < 0)
+        return -LINUX_EINVAL;
+    return new_off;
+}
+
 int64_t fuse_lseek_fd(int fd, int64_t offset, int whence)
 {
     fd_entry_t snap;
@@ -2884,86 +2931,50 @@ int64_t fuse_lseek_fd(int fd, int64_t offset, int whence)
     if (snap.type != FD_FUSE_FILE && snap.type != FD_FUSE_DIR)
         return INT64_MIN;
 
-    /* Fast-reject O_PATH fds before the wait loop, then re-lookup under the
-     * lock for the seek itself.
+    /* The one lookup of the file: O_PATH is judged on it, and the seek stays on
+     * it if fd is replaced meanwhile.
      */
-    pthread_mutex_lock(&fuse_lock);
-    fuse_file_t *probe = fuse_file_by_fd_locked(fd);
-    if (!probe || !probe->session) {
-        pthread_mutex_unlock(&fuse_lock);
-        return -LINUX_EBADF;
+    fuse_file_snap_t pin;
+    int rc = fuse_file_pin(fd, &pin);
+    if (rc < 0)
+        return rc;
+
+    /* Refused without waiting for a read in flight. Linux waits for the read
+     * before it refuses the whence.
+     */
+    if (pin.path_only || whence < 0 || whence > LINUX_SEEK_HOLE) {
+        rc = pin.path_only ? -LINUX_EBADF : -LINUX_EINVAL;
+        fuse_file_release(&pin);
+        return rc;
     }
-    if (probe->path_only) {
-        pthread_mutex_unlock(&fuse_lock);
-        return -LINUX_EBADF;
-    }
-    pthread_mutex_unlock(&fuse_lock);
+    fuse_file_serialize(&pin);
 
-    /* Linux SEEK_SET=0, SEEK_CUR=1, SEEK_END=2. SEEK_HOLE/SEEK_DATA are not
-     * supported against FUSE files without daemon round-trip; reject for now.
+    /* These three go by the size the daemon reports now (fuse_file_llseek).
+     * This asks on every call; Linux asks only once attr_valid has run out. The
+     * daemon is not asked for the data itself (FUSE_LSEEK); the answer is
+     * Linux's for a daemon without it.
      */
-    if (whence != 0 && whence != 1 && whence != 2)
-        return -LINUX_EINVAL;
-
-    pthread_mutex_lock(&fuse_lock);
-
-    /* Block while a stream read is in flight on this fd so the seek does not
-     * race the post-read offset update. The wait holds a file ref so io_cond
-     * cannot be destroyed under it.
-     */
-    for (;;) {
-        fuse_file_t *waiter = fuse_file_by_fd_locked(fd);
-        if (!waiter || !waiter->session) {
-            pthread_mutex_unlock(&fuse_lock);
-            return -LINUX_EBADF;
+    bool ask = !pin.dir && (whence == SEEK_END || whence == LINUX_SEEK_DATA ||
+                            whence == LINUX_SEEK_HOLE);
+    fuse_attr_t attr;
+    if (ask) {
+        pthread_mutex_lock(&pin.session->lock);
+        rc = fuse_getattr_locked(pin.session, pin.nodeid, &pin.fh, &attr);
+        pthread_mutex_unlock(&pin.session->lock);
+        if (rc < 0) {
+            fuse_file_release(&pin);
+            return rc;
         }
-        if (!waiter->io_in_progress)
-            break;
-        fuse_file_get_locked(waiter);
-        pthread_cond_wait(&waiter->io_cond, &fuse_lock);
-        fuse_file_put_locked(waiter);
-    }
-    fuse_file_t *file = fuse_file_by_fd_locked(fd);
-    if (!file || !file->session) {
-        pthread_mutex_unlock(&fuse_lock);
-        return -LINUX_EBADF;
-    }
-    int64_t cur = (int64_t) file->offset;
-    int64_t end_size = (int64_t) file->attr.size;
-    int64_t base;
-    switch (whence) {
-    case 0:
-        base = 0;
-        break;
-    case 1:
-        base = cur;
-        break;
-    case 2:
-        base = end_size;
-        break;
-    default:
-        pthread_mutex_unlock(&fuse_lock);
-        return -LINUX_EINVAL;
     }
 
-    /* Both overflow checks complete before the addition itself; INT64_MIN for
-     * offset would otherwise produce signed-overflow UB on the bounds test.
-     */
-    if (offset > 0 && base > INT64_MAX - offset) {
-        pthread_mutex_unlock(&fuse_lock);
-        return -LINUX_EOVERFLOW;
-    }
-    if (offset < 0 && base < INT64_MIN - offset) {
-        pthread_mutex_unlock(&fuse_lock);
-        return -LINUX_EOVERFLOW;
-    }
-    int64_t new_off = base + offset;
-    if (new_off < 0) {
-        pthread_mutex_unlock(&fuse_lock);
-        return -LINUX_EINVAL;
-    }
-    file->offset = (uint64_t) new_off;
+    pthread_mutex_lock(&fuse_lock);
+    if (ask)
+        pin.file->attr = attr;
+    int64_t new_off = fuse_seek_locked(pin.file, offset, whence);
+    if (new_off >= 0)
+        pin.file->offset = (uint64_t) new_off;
     pthread_mutex_unlock(&fuse_lock);
+    fuse_file_release(&pin);
     return new_off;
 }
 

@@ -243,7 +243,6 @@ typedef struct {
 #define FUSE_DIRENT_SIZE_RAW(namelen) \
     FUSE_REC_ALIGN(FUSE_NAME_OFFSET + (namelen))
 
-#define FUSE_MAX_SESSIONS 8
 #define FUSE_MAX_MOUNTS 8
 #define FUSE_MAX_OPEN_FILES 128
 #define FUSE_MAX_PENDING 128
@@ -288,8 +287,35 @@ typedef struct fuse_request {
     struct fuse_request *next;
 } fuse_request_t;
 
+/* Held lookup references for one live daemon: the per-node nlookup counts the
+ * daemon expects to see balanced by FUSE_FORGET. The table is the bulk of a
+ * session's footprint (~144 KiB: 4096 x 24 + 8192 x 4 + 4096 x 4 bytes) and is
+ * freed as soon as the daemon closes /dev/fuse, because nothing can balance
+ * against it after that. Open files then pin only the refcounted core, which
+ * still carries requests[FUSE_MAX_PENDING] (~14 KiB) until the last one closes.
+ */
 typedef struct {
-    bool used;
+    struct {
+        bool used;
+        uint64_t nodeid;
+        uint64_t nlookup;
+    } node_refs[FUSE_MAX_NODE_REFS];
+    int32_t node_ref_hash[FUSE_NODE_REF_HASH_SIZE]; /* nodeid -> node_refs[]
+                                                       index
+                                                       */
+    int32_t node_ref_free[FUSE_MAX_NODE_REFS];      /* stack of free node_refs[]
+                                                        indices
+                                                        */
+    int node_ref_free_count;
+    int node_ref_tombstones; /* live entries tracked via node_ref_free_count */
+} fuse_node_refs_t;
+
+/* One FUSE daemon session. Sessions are allocated on demand and live in no
+ * fixed table, so a closed session whose files are still open (refcount held by
+ * those files) does not block a new daemon from opening /dev/fuse. refs is
+ * cleared with the daemon; the core is freed when the last reference goes.
+ */
+typedef struct {
     int guest_fd;
     int refcount;
     pthread_mutex_t lock;
@@ -304,19 +330,7 @@ typedef struct {
     fuse_request_t requests[FUSE_MAX_PENDING];
     fuse_request_t *queue_head;
     fuse_request_t *queue_tail;
-    struct {
-        bool used;
-        uint64_t nodeid;
-        uint64_t nlookup;
-    } node_refs[FUSE_MAX_NODE_REFS];
-    int32_t node_ref_hash[FUSE_NODE_REF_HASH_SIZE]; /* nodeid -> node_refs[]
-                                                       index
-                                                       */
-    int32_t node_ref_free[FUSE_MAX_NODE_REFS];      /* stack of free node_refs[]
-                                                        indices
-                                                        */
-    int node_ref_free_count;
-    int node_ref_tombstones; /* live entries tracked via node_ref_free_count */
+    fuse_node_refs_t *refs;
 } fuse_session_t;
 
 typedef struct {
@@ -390,7 +404,6 @@ typedef struct {
 } fuse_file_binding_t;
 
 static pthread_mutex_t fuse_lock = PTHREAD_MUTEX_INITIALIZER;
-static fuse_session_t fuse_sessions[FUSE_MAX_SESSIONS];
 static fuse_mount_t fuse_mounts[FUSE_MAX_MOUNTS];
 
 /* Set once the first mount is installed and never cleared. path_translate_at
@@ -576,9 +589,9 @@ static void fuse_session_get_locked(fuse_session_t *session)
     session->refcount++;
 }
 
-/* Drop a session reference under fuse_lock. When the last reference is dropped
- * and the session has been closed, destroy the synchronization primitives and
- * clear the slot. Callers must not hold session->lock.
+/* Drop a session reference under fuse_lock. The last one destroys the
+ * synchronization primitives and frees the session. Callers must not hold
+ * session->lock.
  *
  * The /dev/fuse fd is itself one of the session's refs (taken when the fd is
  * allocated, dropped in fuse_fd_cleanup), so the only path that can drive
@@ -598,10 +611,11 @@ static void fuse_session_put_locked(fuse_session_t *session)
         return;
     if (session->notify_wr >= 0)
         close(session->notify_wr);
+    free(session->refs);
     pthread_mutex_destroy(&session->lock);
     pthread_cond_destroy(&session->queue_cond);
     pthread_cond_destroy(&session->init_cond);
-    memset(session, 0, sizeof(*session));
+    free(session);
 }
 
 static void fuse_notify_readable_locked(fuse_session_t *session)
@@ -744,11 +758,11 @@ static int fuse_node_ref_hash_find(fuse_session_t *session, uint64_t nodeid)
     unsigned start = fuse_node_ref_hash(nodeid);
     for (unsigned probe = 0; probe < FUSE_NODE_REF_HASH_SIZE; probe++) {
         unsigned slot = (start + probe) % FUSE_NODE_REF_HASH_SIZE;
-        int32_t idx = session->node_ref_hash[slot];
+        int32_t idx = session->refs->node_ref_hash[slot];
         if (idx == FUSE_NODE_REF_HASH_EMPTY)
             return -1;
         if (idx != FUSE_NODE_REF_HASH_TOMBSTONE &&
-            session->node_refs[idx].nodeid == nodeid)
+            session->refs->node_refs[idx].nodeid == nodeid)
             return idx;
     }
     return -1;
@@ -762,12 +776,12 @@ static void fuse_node_ref_hash_insert(fuse_session_t *session,
     unsigned start = fuse_node_ref_hash(nodeid);
     for (unsigned probe = 0; probe < FUSE_NODE_REF_HASH_SIZE; probe++) {
         unsigned slot = (start + probe) % FUSE_NODE_REF_HASH_SIZE;
-        int32_t cur = session->node_ref_hash[slot];
+        int32_t cur = session->refs->node_ref_hash[slot];
         if (cur == FUSE_NODE_REF_HASH_EMPTY ||
             cur == FUSE_NODE_REF_HASH_TOMBSTONE) {
             if (cur == FUSE_NODE_REF_HASH_TOMBSTONE)
-                session->node_ref_tombstones--;
-            session->node_ref_hash[slot] = (int32_t) idx;
+                session->refs->node_ref_tombstones--;
+            session->refs->node_ref_hash[slot] = (int32_t) idx;
             return;
         }
     }
@@ -785,13 +799,13 @@ static void fuse_node_ref_hash_remove(fuse_session_t *session, uint64_t nodeid)
     unsigned start = fuse_node_ref_hash(nodeid);
     for (unsigned probe = 0; probe < FUSE_NODE_REF_HASH_SIZE; probe++) {
         unsigned slot = (start + probe) % FUSE_NODE_REF_HASH_SIZE;
-        int32_t idx = session->node_ref_hash[slot];
+        int32_t idx = session->refs->node_ref_hash[slot];
         if (idx == FUSE_NODE_REF_HASH_EMPTY)
             return;
         if (idx != FUSE_NODE_REF_HASH_TOMBSTONE &&
-            session->node_refs[idx].nodeid == nodeid) {
-            session->node_ref_hash[slot] = FUSE_NODE_REF_HASH_TOMBSTONE;
-            session->node_ref_tombstones++;
+            session->refs->node_refs[idx].nodeid == nodeid) {
+            session->refs->node_ref_hash[slot] = FUSE_NODE_REF_HASH_TOMBSTONE;
+            session->refs->node_ref_tombstones++;
             return;
         }
     }
@@ -811,11 +825,12 @@ static void fuse_node_ref_hash_remove(fuse_session_t *session, uint64_t nodeid)
 static void fuse_node_ref_hash_rebuild(fuse_session_t *session)
 {
     for (int i = 0; i < FUSE_NODE_REF_HASH_SIZE; i++)
-        session->node_ref_hash[i] = FUSE_NODE_REF_HASH_EMPTY;
-    session->node_ref_tombstones = 0;
+        session->refs->node_ref_hash[i] = FUSE_NODE_REF_HASH_EMPTY;
+    session->refs->node_ref_tombstones = 0;
     for (int i = 0; i < FUSE_MAX_NODE_REFS; i++) {
-        if (session->node_refs[i].used)
-            fuse_node_ref_hash_insert(session, session->node_refs[i].nodeid, i);
+        if (session->refs->node_refs[i].used)
+            fuse_node_ref_hash_insert(session,
+                                      session->refs->node_refs[i].nodeid, i);
     }
 }
 
@@ -823,14 +838,14 @@ static int fuse_node_ref_hold_locked(fuse_session_t *session,
                                      uint64_t nodeid,
                                      uint64_t nlookup)
 {
-    if (nodeid == FUSE_ROOT_ID || nlookup == 0)
+    if (nodeid == FUSE_ROOT_ID || nlookup == 0 || !session->refs)
         return 0;
     int idx = fuse_node_ref_hash_find(session, nodeid);
     if (idx >= 0) {
-        session->node_refs[idx].nlookup += nlookup;
+        session->refs->node_refs[idx].nlookup += nlookup;
         return 0;
     }
-    if (session->node_ref_free_count == 0)
+    if (session->refs->node_ref_free_count == 0)
         return -LINUX_ENOMEM;
 
     /* Keep live+tombstone occupancy under 3/4 of the table before adding
@@ -839,13 +854,14 @@ static int fuse_node_ref_hold_locked(fuse_session_t *session,
      * table. See fuse_node_ref_hash_rebuild for why this is needed at all
      * despite live entries alone never reaching capacity.
      */
-    int live = FUSE_MAX_NODE_REFS - session->node_ref_free_count;
-    if (live + session->node_ref_tombstones >= FUSE_NODE_REF_HASH_SIZE * 3 / 4)
+    int live = FUSE_MAX_NODE_REFS - session->refs->node_ref_free_count;
+    if (live + session->refs->node_ref_tombstones >=
+        FUSE_NODE_REF_HASH_SIZE * 3 / 4)
         fuse_node_ref_hash_rebuild(session);
-    idx = session->node_ref_free[--session->node_ref_free_count];
-    session->node_refs[idx].used = true;
-    session->node_refs[idx].nodeid = nodeid;
-    session->node_refs[idx].nlookup = nlookup;
+    idx = session->refs->node_ref_free[--session->refs->node_ref_free_count];
+    session->refs->node_refs[idx].used = true;
+    session->refs->node_refs[idx].nodeid = nodeid;
+    session->refs->node_refs[idx].nlookup = nlookup;
     fuse_node_ref_hash_insert(session, nodeid, idx);
     return 0;
 }
@@ -888,13 +904,13 @@ static int fuse_node_ref_drop_locked(fuse_session_t *session,
                                      uint64_t nodeid,
                                      uint64_t nlookup)
 {
-    if (nodeid == FUSE_ROOT_ID || nlookup == 0)
+    if (nodeid == FUSE_ROOT_ID || nlookup == 0 || !session->refs)
         return 0;
     int idx = fuse_node_ref_hash_find(session, nodeid);
     if (idx < 0)
         return 0;
-    if (nlookup >= session->node_refs[idx].nlookup) {
-        nlookup = session->node_refs[idx].nlookup;
+    if (nlookup >= session->refs->node_refs[idx].nlookup) {
+        nlookup = session->refs->node_refs[idx].nlookup;
 
         /* Order matters: fuse_node_ref_hash_remove's probe identifies the right
          * hash slot by comparing node_refs[idx].nodeid against @nodeid, so it
@@ -904,10 +920,12 @@ static int fuse_node_ref_drop_locked(fuse_session_t *session,
          * reuses this same node_refs[] index.
          */
         fuse_node_ref_hash_remove(session, nodeid);
-        memset(&session->node_refs[idx], 0, sizeof(session->node_refs[idx]));
-        session->node_ref_free[session->node_ref_free_count++] = idx;
+        memset(&session->refs->node_refs[idx], 0,
+               sizeof(session->refs->node_refs[idx]));
+        session->refs->node_ref_free[session->refs->node_ref_free_count++] =
+            idx;
     } else {
-        session->node_refs[idx].nlookup -= nlookup;
+        session->refs->node_refs[idx].nlookup -= nlookup;
     }
     fuse_forget_one_t one = {.nodeid = nodeid, .nlookup = nlookup};
     return fuse_emit_forget_multi_locked(session, &one, 1);
@@ -1487,6 +1505,12 @@ static void fuse_fd_cleanup(int guest_fd)
             pthread_cond_broadcast(&session->requests[i].cond);
         }
     }
+
+    /* Nothing can balance held lookups against a dead daemon, so release the
+     * lookup table now instead of keeping it pinned by open file fds.
+     */
+    free(session->refs);
+    session->refs = NULL;
     pthread_mutex_unlock(&session->lock);
 
     /* Wake any file slots blocked on io_in_progress; their owners will see the
@@ -1522,7 +1546,6 @@ static void fuse_fd_cleanup(int guest_fd)
 void fuse_init(void)
 {
     pthread_mutex_lock(&fuse_lock);
-    memset(fuse_sessions, 0, sizeof(fuse_sessions));
     memset(fuse_mounts, 0, sizeof(fuse_mounts));
     memset(fuse_files, 0, sizeof(fuse_files));
     memset(fuse_dev_bindings, 0, sizeof(fuse_dev_bindings));
@@ -1536,67 +1559,64 @@ void fuse_init(void)
 
 int fuse_proc_open(int linux_flags)
 {
-    pthread_mutex_lock(&fuse_lock);
-    fuse_session_t *slot = NULL;
-    for (int i = 0; i < FUSE_MAX_SESSIONS; i++) {
-        if (!fuse_sessions[i].used) {
-            slot = &fuse_sessions[i];
-            memset(slot, 0, sizeof(*slot));
-            slot->used = true;
-            slot->refcount = 1; /* held by the /dev/fuse fd itself */
-            pthread_mutex_init(&slot->lock, NULL);
-            pthread_cond_init(&slot->queue_cond, NULL);
-            pthread_cond_init(&slot->init_cond, NULL);
-            slot->notify_wr = -1;
-            slot->max_write = 64 * 1024;
-            slot->next_unique = 1;
-
-            /* memset above leaves node_ref_hash at all-zero, which collides
-             * with a valid node_refs[] index of 0; every slot must be set to
-             * the empty sentinel explicitly. node_ref_free lists every
-             * node_refs[] slot as available.
-             */
-            for (int j = 0; j < FUSE_NODE_REF_HASH_SIZE; j++)
-                slot->node_ref_hash[j] = FUSE_NODE_REF_HASH_EMPTY;
-            for (int j = 0; j < FUSE_MAX_NODE_REFS; j++)
-                slot->node_ref_free[j] = j;
-            slot->node_ref_free_count = FUSE_MAX_NODE_REFS;
-            break;
-        }
-    }
-    pthread_mutex_unlock(&fuse_lock);
-    if (!slot) {
-        errno = EMFILE;
+    fuse_session_t *session = calloc(1, sizeof(*session));
+    if (!session) {
+        errno = ENOMEM;
         return -1;
     }
+    session->refs = calloc(1, sizeof(*session->refs));
+    if (!session->refs) {
+        free(session);
+        errno = ENOMEM;
+        return -1;
+    }
+    session->refcount = 1; /* held by the /dev/fuse fd itself */
+    pthread_mutex_init(&session->lock, NULL);
+    pthread_cond_init(&session->queue_cond, NULL);
+    pthread_cond_init(&session->init_cond, NULL);
+    session->notify_wr = -1;
+    session->max_write = 64 * 1024;
+    session->next_unique = 1;
+
+    /* calloc leaves node_ref_hash at all-zero, which collides with a valid
+     * node_refs[] index of 0; every entry must be set to the empty sentinel
+     * explicitly. node_ref_free lists every node_refs[] slot as available.
+     */
+    for (int j = 0; j < FUSE_NODE_REF_HASH_SIZE; j++)
+        session->refs->node_ref_hash[j] = FUSE_NODE_REF_HASH_EMPTY;
+    for (int j = 0; j < FUSE_MAX_NODE_REFS; j++)
+        session->refs->node_ref_free[j] = j;
+    session->refs->node_ref_free_count = FUSE_MAX_NODE_REFS;
 
     int notify_pipe[2];
     if (pipe(notify_pipe) < 0) {
+        int e = errno;
         pthread_mutex_lock(&fuse_lock);
-        fuse_session_put_locked(slot);
+        fuse_session_put_locked(session);
         pthread_mutex_unlock(&fuse_lock);
+        errno = e;
         return -1;
     }
     fcntl(notify_pipe[0], F_SETFL, O_NONBLOCK);
     fcntl(notify_pipe[1], F_SETFL, O_NONBLOCK);
     fcntl(notify_pipe[0], F_SETFD, FD_CLOEXEC);
     fcntl(notify_pipe[1], F_SETFD, FD_CLOEXEC);
-    slot->notify_wr = notify_pipe[1];
+    session->notify_wr = notify_pipe[1];
 
     int guest_fd = fd_alloc(FD_FUSE_DEV, notify_pipe[0], fuse_fd_cleanup);
     if (guest_fd < 0) {
         close(notify_pipe[0]);
         pthread_mutex_lock(&fuse_lock);
-        fuse_session_put_locked(slot);
+        fuse_session_put_locked(session);
         pthread_mutex_unlock(&fuse_lock);
         errno = EMFILE;
         return -1;
     }
 
     pthread_mutex_lock(&fuse_lock);
-    slot->guest_fd = guest_fd;
-    if (fuse_bind_dev_fd_locked(guest_fd, slot) < 0) {
-        fuse_session_put_locked(slot);
+    session->guest_fd = guest_fd;
+    if (fuse_bind_dev_fd_locked(guest_fd, session) < 0) {
+        fuse_session_put_locked(session);
         pthread_mutex_unlock(&fuse_lock);
         fd_retire_published(guest_fd, notify_pipe[0]);
         errno = EMFILE;
@@ -1713,12 +1733,20 @@ int64_t sys_mount(guest_t *g,
         pthread_mutex_unlock(&fuse_lock);
         return -LINUX_EBADF;
     }
+
+    /* Keep the session alive across the INIT wait below. The mount holds its
+     * own ref only while fuse_mounts[i].session still names this session; a
+     * concurrent close of the last /dev/fuse fd can tombstone the mount and
+     * drop that ref while the INIT wait is parked with session->lock released.
+     */
+    fuse_session_get_locked(session);
     for (int i = 0; i < FUSE_MAX_MOUNTS; i++) {
         if (fuse_mounts[i].used && fuse_mounts[i].session &&
             !strcmp(fuse_mounts[i].path, target_canon)) {
             /* Live mount at this path already; reject as EBUSY. A tombstoned
              * slot at the same path is reclaimed below.
              */
+            fuse_session_put_locked(session);
             pthread_mutex_unlock(&fuse_lock);
             return -LINUX_EBUSY;
         }
@@ -1751,19 +1779,26 @@ int64_t sys_mount(guest_t *g,
         mount->mount_id = fuse_next_mount_id++;
         atomic_store_explicit(&fuse_any_mount, true, memory_order_release);
     }
+    int mount_id = mount ? mount->mount_id : 0;
     pthread_mutex_unlock(&fuse_lock);
-    if (!mount)
+    if (!mount) {
+        pthread_mutex_lock(&fuse_lock);
+        fuse_session_put_locked(session);
+        pthread_mutex_unlock(&fuse_lock);
         return -LINUX_ENOMEM;
+    }
 
     pthread_mutex_lock(&session->lock);
     int init_rc = fuse_send_init_locked(session);
     pthread_mutex_unlock(&session->lock);
-    if (init_rc < 0) {
-        pthread_mutex_lock(&fuse_lock);
+    pthread_mutex_lock(&fuse_lock);
+    if (init_rc < 0 && mount->used && mount->session == session &&
+        mount->mount_id == mount_id)
         fuse_uninstall_mount_locked(mount);
-        pthread_mutex_unlock(&fuse_lock);
+    fuse_session_put_locked(session);
+    pthread_mutex_unlock(&fuse_lock);
+    if (init_rc < 0)
         return init_rc;
-    }
     return 0;
 }
 

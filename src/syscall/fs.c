@@ -1088,8 +1088,12 @@ int64_t sys_openat_path(guest_t *g,
 
     /* Intercept /proc and /dev paths before touching the host filesystem */
     if (path_might_use_open_intercept(tx.intercept_path)) {
-        if (!strcmp(tx.intercept_path, "/dev/fuse"))
-            return fuse_proc_open(linux_flags);
+        if (!strcmp(tx.intercept_path, "/dev/fuse")) {
+            int fuse_fd = fuse_proc_open(linux_flags);
+            if (fuse_fd >= 0)
+                return fuse_fd;
+            return linux_errno();
+        }
 
         /* /dev/bus/usb/BBB/DDD: typed FD_USBDEV constructor (any access mode
          * except O_PATH, which the stage-1 placeholder serves). A node named

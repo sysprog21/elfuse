@@ -765,6 +765,12 @@ $(BUILD_DIR)/test-fuse-open-lock: tests/test-fuse-open-lock.c | $(BUILD_DIR)
 	@echo "  CROSS   $< (with -lpthread)"
 	$(Q)$(CROSS_COMPILE)gcc $(CROSS_TEST_CFLAGS) -o $@ $< -lpthread
 
+# test-fuse-session-reuse runs a guest daemon thread per session round
+$(BUILD_DIR)/test-fuse-session-reuse: \
+    tests/test-fuse-session-reuse.c | $(BUILD_DIR)
+	@echo "  CROSS   $< (with -lpthread)"
+	$(Q)$(CROSS_COMPILE)gcc $(CROSS_TEST_CFLAGS) -o $@ $< -lpthread
+
 # test-fuse-reply runs a guest daemon thread against concurrent consumers
 $(BUILD_DIR)/test-fuse-reply: tests/test-fuse-reply.c | $(BUILD_DIR)
 	@echo "  CROSS   $< (with -lpthread)"

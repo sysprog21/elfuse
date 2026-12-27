@@ -1,0 +1,331 @@
+/*
+ * FUSE session reuse: a closed daemon whose files are still open must not pin a
+ * session slot, and an open failure of /dev/fuse keeps its errno.
+ *
+ * A session is referenced by its /dev/fuse fd, by each live mount and by each
+ * open FUSE file fd. With a fixed table of eight sessions, a daemon that
+ * restarted while consumers kept old files open ran out of slots: the ninth
+ * open("/dev/fuse") failed with EPERM (fuse_proc_open's -1 was returned as the
+ * syscall result) until the held files closed.
+ *
+ *   rounds  Twelve rounds each open /dev/fuse, mount it, open a file under the
+ *           mount and keep that fd, then close /dev/fuse to simulate the
+ *           daemon exiting. Every round has to succeed, and a read on the old
+ *           file has to report ENOTCONN instead of reaching the dead daemon.
+ *   fdtable The guest descriptor table is full, so opening /dev/fuse has to
+ *           fail with EMFILE, the errno the descriptor allocator set, not
+ * EPERM.
+ */
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#include "linux-fuse.h"
+
+#define ROUNDS 12
+
+static const char file_data[] = "fuse session reuse\n";
+static const char good_name[] = "good";
+static int failures;
+
+struct round_ctx {
+    int fusefd;
+    char mount_dir[64];
+    char good_path[96];
+};
+
+static void die(const char *msg)
+{
+    perror(msg);
+    exit(1);
+}
+
+static void fill_attr(struct fuse_attr *attr, uint64_t ino)
+{
+    memset(attr, 0, sizeof(*attr));
+    attr->ino = ino;
+    attr->uid = getuid();
+    attr->gid = getgid();
+    attr->blksize = 4096;
+    if (ino == FUSE_ROOT_ID) {
+        attr->mode = S_IFDIR | 0755;
+        attr->nlink = 2;
+    } else {
+        attr->mode = S_IFREG | 0644;
+        attr->nlink = 1;
+        attr->size = sizeof(file_data) - 1;
+        attr->blocks = 1;
+    }
+}
+
+static void reply(int fusefd,
+                  uint64_t unique,
+                  int32_t error,
+                  const void *payload,
+                  size_t len)
+{
+    static uint8_t buf[8192];
+    struct fuse_out_header out = {
+        .len = (uint32_t) (sizeof(out) + len),
+        .error = error,
+        .unique = unique,
+    };
+    memcpy(buf, &out, sizeof(out));
+    if (len)
+        memcpy(buf + sizeof(out), payload, len);
+    if (write(fusefd, buf, sizeof(out) + len) != (ssize_t) (sizeof(out) + len))
+        die("write(/dev/fuse)");
+}
+
+static void *daemon_main(void *arg)
+{
+    struct round_ctx *ctx = arg;
+    static uint8_t buf[1 << 16];
+    for (;;) {
+        ssize_t nr = read(ctx->fusefd, buf, sizeof(buf));
+        if (nr < 0) {
+            if (errno == ENOTCONN || errno == EBADF)
+                return NULL;
+            die("read(/dev/fuse)");
+        }
+        struct fuse_in_header *in = (struct fuse_in_header *) buf;
+        switch (in->opcode) {
+        case FUSE_INIT: {
+            struct fuse_init_out out = {
+                .major = 7,
+                .minor = 45,
+                .max_readahead = 1024 * 1024,
+                .max_write = 65536,
+            };
+            reply(ctx->fusefd, in->unique, 0, &out, sizeof(out));
+            break;
+        }
+        case FUSE_GETATTR: {
+            struct fuse_attr_out out;
+            memset(&out, 0, sizeof(out));
+            fill_attr(&out.attr, in->nodeid);
+            reply(ctx->fusefd, in->unique, 0, &out, sizeof(out));
+            break;
+        }
+        case FUSE_LOOKUP: {
+            const char *name = (const char *) (in + 1);
+            if (in->nodeid != FUSE_ROOT_ID || strcmp(name, good_name)) {
+                reply(ctx->fusefd, in->unique, -ENOENT, NULL, 0);
+                break;
+            }
+            struct fuse_entry_out out;
+            memset(&out, 0, sizeof(out));
+            out.nodeid = 2;
+            fill_attr(&out.attr, 2);
+            reply(ctx->fusefd, in->unique, 0, &out, sizeof(out));
+            break;
+        }
+        case FUSE_OPEN: {
+            struct fuse_open_out out = {.fh = 7};
+            reply(ctx->fusefd, in->unique, 0, &out, sizeof(out));
+            break;
+        }
+        case FUSE_READ: {
+            struct fuse_read_in *rin = (struct fuse_read_in *) (in + 1);
+            size_t total = sizeof(file_data) - 1;
+            size_t avail = rin->offset < total ? total - rin->offset : 0;
+            if (avail > rin->size)
+                avail = rin->size;
+            reply(ctx->fusefd, in->unique, 0, file_data + rin->offset, avail);
+            break;
+        }
+        case FUSE_RELEASE:
+            reply(ctx->fusefd, in->unique, 0, NULL, 0);
+            break;
+        case FUSE_FORGET:
+        case FUSE_BATCH_FORGET:
+        case FUSE_INTERRUPT:
+            break;
+        default:
+            reply(ctx->fusefd, in->unique, -ENOSYS, NULL, 0);
+            break;
+        }
+    }
+}
+
+/* Open /dev/fuse, start its daemon, mount it at ctx->mount_dir and open the
+ * file under the mount.
+ *
+ * Returns the /dev/fuse fd or -1. The caller closes the /dev/fuse fd and joins
+ * the daemon.
+ */
+static int start_session(pthread_t *daemon, struct round_ctx *ctx, int *file_fd)
+{
+    int fusefd = open("/dev/fuse", O_RDWR);
+    if (fusefd < 0) {
+        fprintf(stderr, "open(/dev/fuse) failed errno=%d (%s)\n", errno,
+                strerror(errno));
+        return -1;
+    }
+    ctx->fusefd = fusefd;
+    int rc = pthread_create(daemon, NULL, daemon_main, ctx);
+    if (rc != 0) {
+        fprintf(stderr, "pthread_create failed rc=%d\n", rc);
+        close(fusefd);
+        return -1;
+    }
+    char opts[128];
+    snprintf(opts, sizeof(opts), "fd=%d,rootmode=40000,user_id=%u,group_id=%u",
+             fusefd, (unsigned) getuid(), (unsigned) getgid());
+    if (syscall(SYS_mount, "elfuse-test", ctx->mount_dir, "fuse", 0, opts) <
+        0) {
+        fprintf(stderr, "mount(fuse) failed errno=%d (%s)\n", errno,
+                strerror(errno));
+        close(fusefd);
+        pthread_join(*daemon, NULL);
+        return -1;
+    }
+    int fd = open(ctx->good_path, O_RDONLY);
+    if (fd < 0) {
+        fprintf(stderr, "open(%s) failed errno=%d (%s)\n", ctx->good_path,
+                errno, strerror(errno));
+        close(fusefd);
+        pthread_join(*daemon, NULL);
+        return -1;
+    }
+    *file_fd = fd;
+    return fusefd;
+}
+
+/* The guest descriptor table is full: opening /dev/fuse has to fail with
+ * EMFILE, the errno fuse_proc_open's descriptor allocator set.
+ */
+static void run_fd_table_full(void)
+{
+    struct rlimit old;
+    if (getrlimit(RLIMIT_NOFILE, &old) < 0)
+        die("getrlimit");
+    struct rlimit low = {.rlim_cur = 64, .rlim_max = old.rlim_max};
+    if (setrlimit(RLIMIT_NOFILE, &low) < 0)
+        die("setrlimit");
+    int fillers[64], n = 0;
+    while (n < 64) {
+        int fd = open("/dev/null", O_RDONLY);
+        if (fd < 0)
+            break;
+        fillers[n++] = fd;
+    }
+    if (errno != EMFILE) {
+        fprintf(stderr, "filling the fd table stopped with errno=%d\n", errno);
+        failures++;
+    } else {
+        errno = 0;
+        int fd = open("/dev/fuse", O_RDWR);
+        if (fd >= 0 || errno != EMFILE) {
+            fprintf(stderr,
+                    "open(/dev/fuse) with full fd table returned %d errno=%d, "
+                    "want errno=%d\n",
+                    fd, errno, EMFILE);
+            failures++;
+            if (fd >= 0)
+                close(fd);
+        }
+    }
+    while (n > 0)
+        close(fillers[--n]);
+    if (setrlimit(RLIMIT_NOFILE, &old) < 0)
+        die("setrlimit(restore)");
+}
+
+static void run_rounds(void)
+{
+    int held[ROUNDS];
+    int lookup_fd[ROUNDS];
+    struct round_ctx ctx[ROUNDS];
+    int made = 0;
+    int done = 0;
+    for (int r = 0; r < ROUNDS; r++) {
+        snprintf(ctx[r].mount_dir, sizeof(ctx[r].mount_dir),
+                 "/tmp/elfuse-fuse-session-%d-XXXXXX", r + 1);
+        if (!mkdtemp(ctx[r].mount_dir))
+            die("mkdtemp");
+        made++;
+        snprintf(ctx[r].good_path, sizeof(ctx[r].good_path), "%s/%s",
+                 ctx[r].mount_dir, good_name);
+        pthread_t daemon;
+        int file_fd = -1;
+        int fusefd = start_session(&daemon, &ctx[r], &file_fd);
+        if (fusefd < 0) {
+            fprintf(stderr, "round %d: session did not start\n", r + 1);
+            failures++;
+            break;
+        }
+
+        /* Keep an O_PATH lookup open across the daemon exit: its node ref is
+         * left in the session's held-lookup table when /dev/fuse closes, so
+         * closing it after the ENOTCONN check drives the session free path with
+         * the table already released.
+         */
+        int probe = open(ctx[r].good_path, O_PATH);
+        if (probe < 0) {
+            fprintf(stderr, "round %d: O_PATH open failed errno=%d (%s)\n",
+                    r + 1, errno, strerror(errno));
+            failures++;
+            close(fusefd);
+            pthread_join(daemon, NULL);
+            close(file_fd);
+            rmdir(ctx[r].mount_dir);
+            break;
+        }
+        char buf[64];
+        ssize_t nr = read(file_fd, buf, sizeof(buf));
+        if (nr != (ssize_t) (sizeof(file_data) - 1) ||
+            memcmp(buf, file_data, (size_t) nr) != 0) {
+            fprintf(stderr, "round %d: unexpected read payload (nr=%zd)\n",
+                    r + 1, nr);
+            failures++;
+        }
+        held[r] = file_fd;
+        lookup_fd[r] = probe;
+        done++;
+        close(fusefd); /* the daemon exits; the file fds stay open */
+        pthread_join(daemon, NULL);
+        if (failures)
+            break;
+        errno = 0;
+        nr = read(file_fd, buf, sizeof(buf));
+        if (nr >= 0 || errno != ENOTCONN) {
+            fprintf(stderr,
+                    "round %d: read on held file returned %zd errno=%d, "
+                    "want ENOTCONN\n",
+                    r + 1, nr, errno);
+            failures++;
+        }
+        if (rmdir(ctx[r].mount_dir) < 0) {
+            fprintf(stderr, "round %d: rmdir failed errno=%d (%s)\n", r + 1,
+                    errno, strerror(errno));
+            failures++;
+        }
+    }
+    for (int r = 0; r < done; r++) {
+        close(held[r]);
+        close(lookup_fd[r]);
+    }
+    for (int r = 0; r < made; r++)
+        rmdir(ctx[r].mount_dir);
+}
+
+int main(void)
+{
+    run_fd_table_full();
+    run_rounds();
+    if (failures) {
+        fprintf(stderr, "%d check(s) failed\n", failures);
+        return 1;
+    }
+    printf("test-fuse-session-reuse: ok\n");
+    return 0;
+}

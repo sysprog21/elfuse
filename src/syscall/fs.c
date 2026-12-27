@@ -733,7 +733,7 @@ static int fd_alloc_opened_host(int host_fd,
     int minfd = min_guest_fd >= 0 ? min_guest_fd : 0;
     uint64_t alloc_gen = 0;
     int guest_fd = ds ? fd_alloc_alias_dir(spec, -1, minfd, type, host_fd,
-                                           cleanup, ds, linux_flags, &alloc_gen)
+                                           cleanup, ds, &alloc_gen)
                       : fd_alloc_alias_relaxed(spec, -1, minfd, type, host_fd,
                                                cleanup, &alloc_gen);
     if (guest_fd < 0) {
@@ -1658,7 +1658,7 @@ static int duplicate_guest_fd(int src_fd,
     int guest_fd =
         ds ? fd_alloc_alias_dir(&spec, fixed_slot ? fixed_guest_fd : -1,
                                 min_guest_fd, new_type, new_host_fd, cleanup,
-                                ds, spec.linux_flags, &alloc_gen)
+                                ds, &alloc_gen)
            : fd_alloc_alias_relaxed(&spec, fixed_slot ? fixed_guest_fd : -1,
                                     min_guest_fd, new_type, new_host_fd,
                                     cleanup, &alloc_gen);

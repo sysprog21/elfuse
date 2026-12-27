@@ -313,8 +313,8 @@ typedef struct {
      * src_generation is what makes the re-read safe. A close+reopen in the same
      * window puts a different description behind the same number, and
      * re-reading then would copy identity and flags from a file the caller
-     * never saw. When the generation has moved the snapshot is used as-is,
-     * which is the behaviour this field replaces rather than a new risk.
+     * never saw. When the generation has moved, the state comes from another
+     * name with the same ofd_id, and from the snapshot when there is none.
      */
     int src_guest_fd;
     uint64_t src_generation;
@@ -327,7 +327,8 @@ typedef struct {
  * the description state again under the lock that publishes the new slot. Pass
  * -1 for a source that is no longer addressable by number -- the Rosetta socket
  * upgrade rebuilds the very slot it snapshotted, so re-reading it would find
- * the replacement it is in the middle of installing.
+ * the replacement it is in the middle of installing. Another open name of the
+ * description then gives the state.
  */
 static inline fd_alias_spec_t fd_alias_of(int src_guest_fd,
                                           const fd_entry_t *src)
@@ -431,7 +432,6 @@ int fd_alloc_alias_dir(const fd_alias_spec_t *spec,
                        int host_fd,
                        void (*cleanup)(int),
                        void *dir,
-                       int linux_flags,
                        uint64_t *out_gen);
 
 /* Allocate the lowest available FD and publish type, host_fd, dir, and

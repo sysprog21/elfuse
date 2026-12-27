@@ -273,6 +273,44 @@ static fd_host_probe_t fd_probe_host(int type, int host_fd)
     return probe;
 }
 
+/* A live name of the description that the pending alias for @fd was made from,
+ * or NULL when none is left: the source, or once that was closed any other.
+ * That can be @fd itself, when a dup2 replaces a name of the same description:
+ * the slot still has the old entry's state, and one that was closed has no
+ * ofd_id. Caller holds fd_lock.
+ */
+static const fd_entry_t *fd_alias_live_name(int fd)
+{
+    int src_fd = fd_alias_spec.src_guest_fd;
+
+    /* The slot being filled can be the source's own, which the close freed. It
+     * already reads as open and still has the source's generation.
+     */
+    if (RANGE_CHECK(src_fd, 0, FD_TABLE_SIZE) && src_fd != fd) {
+        const fd_entry_t *src = &fd_table[src_fd];
+        if (src->type != FD_CLOSED &&
+            src->generation == fd_alias_spec.src_generation)
+            return src;
+    }
+
+    /* A spec without a source slot can still name a description that has other
+     * descriptors, and a new identity matches none.
+     */
+    if (!fd_alias_spec.ofd_id)
+        return NULL;
+    for (int w = 0; w < FD_BITMAP_WORDS; w++) {
+        uint64_t used = ~fd_free_bitmap[w];
+        while (used) {
+            int name = w * 64 + bit_ctz64(used);
+            used &= used - 1;
+            if (fd_table[name].type != FD_CLOSED &&
+                fd_table[name].ofd_id == fd_alias_spec.ofd_id)
+                return &fd_table[name];
+        }
+    }
+    return NULL;
+}
+
 static inline void fd_init_entry(int fd,
                                  int type,
                                  int host_fd,
@@ -284,7 +322,7 @@ static inline void fd_init_entry(int fd,
     fd_table[fd].host_fd = host_fd;
     fd_table[fd].lifetime = NULL;
 
-    /* Take the description state again, here, from the live source. The spec
+    /* Take the description state again, here, from a live name of it. The spec
      * carries a snapshot the caller made before this lock was held, and an
      * F_SETFL that lands in between sweeps the aliases that exist at that
      * moment -- which cannot include the one being built. Publishing from the
@@ -294,30 +332,28 @@ static inline void fd_init_entry(int fd,
      *
      * The generation is what makes this safe to do at all: a close+reopen in
      * the same window puts a different description behind the same number, and
-     * copying from it would be worse than the staleness. When it has moved the
-     * snapshot stands, which is exactly the behaviour this replaces.
+     * copying from it would be worse than the staleness. When it has moved, any
+     * other name of the description serves as well. With none left the snapshot
+     * stands, so a flag that was set through the source right before the close
+     * of that last name is lost.
      */
-    if (fd_alias_pending && fd_alias_spec.src_guest_fd >= 0 &&
-        RANGE_CHECK(fd_alias_spec.src_guest_fd, 0, FD_TABLE_SIZE)) {
-        const fd_entry_t *src = &fd_table[fd_alias_spec.src_guest_fd];
-        if (src->type != FD_CLOSED &&
-            src->generation == fd_alias_spec.src_generation) {
-            fd_alias_spec.ofd_id = src->ofd_id;
+    const fd_entry_t *src = fd_alias_pending ? fd_alias_live_name(fd) : NULL;
+    if (src) {
+        fd_alias_spec.ofd_id = src->ofd_id;
 
-            /* Only the description's own bits. The caller may have ORed its own
-             * on top of the snapshot -- a dup3 asking for CLOEXEC -- and those
-             * belong to the new descriptor, not to the description, so a
-             * wholesale overwrite would drop them.
-             */
-            fd_alias_spec.linux_flags =
-                (fd_alias_spec.linux_flags & ~FD_DESCRIPTION_FLAGS) |
-                (src->linux_flags & FD_DESCRIPTION_FLAGS);
-            fd_alias_spec.foreign_description = src->foreign_description;
-            fd_alias_spec.nonblock_owned = src->nonblock_owned;
-            fd_alias_spec.path_poll_capable = src->path_poll_capable;
-            fd_alias_spec.image_copy = src->image_copy;
-            fd_alias_spec.proc_identity = src->proc_identity;
-        }
+        /* Only the description's own bits. The caller may have ORed its own on
+         * top of the snapshot -- a dup3 asking for CLOEXEC -- and those belong
+         * to the new descriptor, not to the description, so a wholesale
+         * overwrite would drop them.
+         */
+        fd_alias_spec.linux_flags =
+            (fd_alias_spec.linux_flags & ~FD_DESCRIPTION_FLAGS) |
+            (src->linux_flags & FD_DESCRIPTION_FLAGS);
+        fd_alias_spec.foreign_description = src->foreign_description;
+        fd_alias_spec.nonblock_owned = src->nonblock_owned;
+        fd_alias_spec.path_poll_capable = src->path_poll_capable;
+        fd_alias_spec.image_copy = src->image_copy;
+        fd_alias_spec.proc_identity = src->proc_identity;
     }
 
     /* An alias names the description it was made from. Installed here, inside
@@ -405,8 +441,9 @@ static inline void fd_init_entry(int fd,
      */
     fd_table[fd].nonblock_owned =
         fd_alias_pending ? fd_alias_spec.nonblock_owned : probe->nonblock_owned;
-    fd_table[fd].fasync_owner_type = FASYNC_OWNER_NONE;
-    fd_table[fd].fasync_owner = 0;
+    fd_table[fd].fasync_owner_type =
+        src ? src->fasync_owner_type : FASYNC_OWNER_NONE;
+    fd_table[fd].fasync_owner = src ? src->fasync_owner : 0;
     sock_opt_clear(&fd_table[fd]);
     fd_table[fd].cleanup = cleanup;
 
@@ -558,6 +595,18 @@ int fd_alloc(int type, int host_fd, void (*cleanup)(int))
     return fd;
 }
 
+/* Give the slot that was just filled its @dir and @linux_flags. An alias has
+ * the live flags of its description by now, and those stay. Caller holds
+ * fd_lock.
+ */
+static void fd_set_dir(int fd, void *dir, int linux_flags)
+{
+    fd_table[fd].dir = dir;
+    if (!fd_alias_pending)
+        fd_table[fd].linux_flags =
+            fd_flags_with_accmode(fd_table[fd].type, linux_flags);
+}
+
 int fd_alloc_dir(int type,
                  int host_fd,
                  void (*cleanup)(int),
@@ -567,11 +616,8 @@ int fd_alloc_dir(int type,
     fd_host_probe_t probe = fd_probe_host(type, host_fd);
     pthread_mutex_lock(&fd_lock);
     int fd = fd_alloc_locked(0, type, host_fd, cleanup, &probe);
-    if (fd >= 0) {
-        fd_table[fd].dir = dir;
-        fd_table[fd].linux_flags =
-            fd_flags_with_accmode(fd_table[fd].type, linux_flags);
-    }
+    if (fd >= 0)
+        fd_set_dir(fd, dir, linux_flags);
     pthread_mutex_unlock(&fd_lock);
     return fd;
 }
@@ -594,9 +640,7 @@ int fd_alloc_dir_from(int minfd,
     pthread_mutex_lock(&fd_lock);
     int fd = fd_alloc_locked(minfd, type, host_fd, cleanup, &probe);
     if (fd >= 0) {
-        fd_table[fd].dir = dir;
-        fd_table[fd].linux_flags =
-            fd_flags_with_accmode(fd_table[fd].type, linux_flags);
+        fd_set_dir(fd, dir, linux_flags);
         if (out_gen)
             *out_gen = fd_table[fd].generation;
     }
@@ -629,9 +673,7 @@ int fd_alloc_dir_at(int fd,
         epoll_note_fd_closed(fd, old.ofd_id);
     }
     fd_init_entry(fd, type, host_fd, cleanup, &probe);
-    fd_table[fd].dir = dir;
-    fd_table[fd].linux_flags =
-        fd_flags_with_accmode(fd_table[fd].type, linux_flags);
+    fd_set_dir(fd, dir, linux_flags);
     if (out_gen)
         *out_gen = fd_table[fd].generation;
     pthread_mutex_unlock(&fd_lock);
@@ -722,14 +764,13 @@ int fd_alloc_alias_dir(const fd_alias_spec_t *spec,
                        int host_fd,
                        void (*cleanup)(int),
                        void *dir,
-                       int linux_flags,
                        uint64_t *out_gen)
 {
     fd_alias_begin(spec);
-    int fd = fixed_fd >= 0 ? fd_alloc_dir_at(fixed_fd, type, host_fd, cleanup,
-                                             dir, linux_flags, out_gen)
-                           : fd_alloc_dir_from(minfd, type, host_fd, cleanup,
-                                               dir, linux_flags, out_gen);
+    int fd =
+        fixed_fd >= 0
+            ? fd_alloc_dir_at(fixed_fd, type, host_fd, cleanup, dir, 0, out_gen)
+            : fd_alloc_dir_from(minfd, type, host_fd, cleanup, dir, 0, out_gen);
     return fd_alias_end(fd);
 }
 

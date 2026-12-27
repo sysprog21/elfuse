@@ -40,10 +40,10 @@ int usb_sysfs_intercept_readlink(const char *path, char *buf, size_t bufsiz);
  *
  * /sys and /dev/bus exist on both sides: a Linux sysroot has class/, devices/,
  * kernel/ under /sys and other buses under /dev/bus, while this layer adds only
- * bus/usb and usb. Serving the synthetic directory alone made getdents64
- * replace that listing rather than extend it, so `ls /sys` saw an almost-empty
- * sysfs while every hidden name stayed openable by its exact path --
- * enumeration and direct access disagreed.
+ * bus/usb, usb and the render node's files. Serving the synthetic directory
+ * alone made getdents64 replace that listing rather than extend it, so `ls
+ * /sys` saw an almost-empty sysfs while every hidden name stayed openable by
+ * its exact path -- enumeration and direct access disagreed.
  *
  * False for the one subtree this layer does own, /sys/bus/usb and /dev/bus/usb:
  * there an absence is authoritative (lookup answers ENOENT rather than falling

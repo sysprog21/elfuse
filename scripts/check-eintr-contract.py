@@ -127,6 +127,27 @@ INVENTORY = {
         "restartable",
         "Polled retry helper; reports before the operation it guards runs.",
     ),
+    "syscall/render.c::conn_wait": (
+        "forbids",
+        "Part of a request is at the server, and the connection is closed.",
+    ),
+    "syscall/render.c::conn_begin": (
+        "restartable",
+        "Waits for another thread's request before it sends anything.",
+    ),
+    "syscall/render.c::render_read": (
+        "restartable",
+        "Waits for an event on the node, and none ever comes.",
+    ),
+    "syscall/render.c::conn_wait_turn": (
+        "restartable",
+        "Waits for the server's first reply. The open then closes the "
+        "connection, so a restart begins with a new one.",
+    ),
+    "syscall/render.c::render_wait_fence": (
+        "restartable",
+        "Waits for the in-fence before EXECBUFFER sends anything.",
+    ),
     "syscall/io.c::copy_past_fsize": (
         "restartable",
         "Waits for a byte in an empty pipe before the write path can refuse "

@@ -97,6 +97,12 @@ static inline int path_translation_at_flags(const path_translation_t *tx,
  */
 bool path_prefix_match(const char *path, const char *prefix, size_t plen);
 
+/* Whether @path lies in a tree served from a scratch directory: /sys, /dev/bus
+ * or /dev/dri. A descriptor or a cwd there keeps the guest spelling, because
+ * the host's name for it is one the guest never used.
+ */
+bool path_in_scratch_tree(const char *path);
+
 /* Whether @path ends in the directory requirement Linux attaches to a trailing
  * slash or a final ".": the name has to resolve to a directory, and a final
  * symlink is followed to get there.

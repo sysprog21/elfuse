@@ -601,6 +601,12 @@ void thread_reset_for_exec(void);
  */
 int thread_exec_de_thread(void);
 
+/* How long thread_exec_de_thread waits for the siblings to leave the guest,
+ * before the join. A host call that lets a sibling finish something first has
+ * to end well below it.
+ */
+#define THREAD_EXEC_CEILING_MS 10000
+
 /* Ptrace helpers. */
 
 /* Tracee: snapshot vCPU regs, enter ptrace-stop, block until resumed.

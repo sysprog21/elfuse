@@ -38,6 +38,10 @@ linker resolved against an external sysroot via `--sysroot`.
   udev-backed `lsusb` also needs `name_to_handle_at`, and macOS publishes
   no root hubs, so there are no `usbN` entries and `lsusb -t` lists devices
   without their bus rows
+- GPU access for Mesa's Venus Vulkan driver in arm64 guests, when
+  `ELFUSE_RENDER_SOCKET` is set: `/dev/dri/renderD128` is a virtio-gpu render
+  node that forwards to a virglrenderer server on the host
+  (see [docs/usage.md](docs/usage.md#gpu-render-node))
 - Guest-internal FUSE: `/dev/fuse` and `mount("fuse")` work without
   macFUSE / FUSE-T / FSKit
 - Built-in GDB Remote Serial Protocol stub usable from `gdb` or `lldb`

@@ -68,6 +68,7 @@
 #include "syscall/signal.h"
 #include "syscall/sys.h"
 #include "syscall/usbdev.h"
+#include "syscall/render.h"
 #include "syscall/sysvipc.h"
 #include "proved/timespec.h"
 
@@ -119,6 +120,7 @@ void syscall_init(void)
     fuse_init();
     usbdev_init();
     pidfd_init();
+    render_init();
     io_init();
     fd_register_cleanup(FD_URANDOM, urandom_fd_cleanup);
     wakeup_pipe_init();
@@ -1657,10 +1659,15 @@ static int64_t sc_fsync_common(guest_t *g,
     (void) x5;
     (void) verbose;
     host_fd_ref_t host_ref;
-    int64_t err = host_fd_ref_open_io((int) x0, &host_ref);
+    fd_block_state_t st;
+    int64_t err = host_fd_ref_open_io_state((int) x0, &host_ref, NULL, &st);
     if (err < 0)
         return err;
-    int64_t ret = (fsync(host_ref.fd) < 0) ? linux_errno() : 0;
+    int64_t ret = 0;
+    if (st.type == FD_SYNC_FILE)
+        ret = -LINUX_EINVAL; /* no fsync operation on Linux */
+    else if (fsync(host_ref.fd) < 0)
+        ret = linux_errno();
     host_fd_ref_close(&host_ref);
     return ret;
 }

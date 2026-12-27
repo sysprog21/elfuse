@@ -1344,7 +1344,6 @@ int thread_exec_de_thread(void)
      * iterations would run for minutes and blow the caller's timeout instead of
      * reaching the diagnosed exit.
      */
-    enum { DE_THREAD_CEILING_MS = 10000 };
     struct timespec started;
     clock_gettime(CLOCK_MONOTONIC, &started);
 
@@ -1366,7 +1365,7 @@ int thread_exec_de_thread(void)
             remaining = now;
             progress_ms = elapsed_ms;
         }
-        if (elapsed_ms >= DE_THREAD_CEILING_MS)
+        if (elapsed_ms >= THREAD_EXEC_CEILING_MS)
             break;
     }
 

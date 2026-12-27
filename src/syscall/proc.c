@@ -4622,9 +4622,10 @@ static bool vcpu_handle_el0_fault(guest_t *g,
      *   Other ECs from EL0           -> SIGILL (catch-all)
      *
      * For SIGSEGV, si_code is SEGV_MAPERR (translation fault) or SEGV_ACCERR
-     * (permission fault) based on xFSC[5:2]. For SIGILL, si_code is ILL_ILLOPC
-     * (illegal opcode). si_addr is FAR_EL1 for aborts, ELR_EL1 for SIGILL
-     * (FAR_EL1 is UNKNOWN for EC=0 per ARM ARM).
+     * (permission fault, or a translation fault in a MAP_NORESERVE region that
+     * refuses the access). For SIGILL, si_code is ILL_ILLOPC (illegal opcode).
+     * si_addr is FAR_EL1 for aborts, ELR_EL1 for SIGILL (FAR_EL1 is UNKNOWN for
+     * EC=0 per ARM ARM).
      */
     uint64_t esr, far_addr, elr_addr;
     hv_vcpu_get_sys_reg(vcpu, HV_SYS_REG_ESR_EL1, &esr);
@@ -4687,28 +4688,55 @@ static bool vcpu_handle_el0_fault(guest_t *g,
      */
     uint32_t fsc = (uint32_t) (esr & 0x3F);
     uint32_t fsc_type = (fsc >> 2) & 0xF;
-    if (fsc_type == 0x01) {
-        uint64_t fault_off = far_addr - g->ipa_base;
+    guest_lazy_t lazy = GUEST_LAZY_NONE;
+
+    /* ISS: WnR (bit 6) marks a write. Cache maintenance sets WnR too, with CM
+     * (bit 8), and needs only read permission.
+     */
+    bool is_write = (esr & (1u << 6)) && !(esr & (1u << 8));
+    int want_perm =
+        (fault_ec == 0x20) ? MEM_PERM_X : (is_write ? MEM_PERM_W : MEM_PERM_R);
+    uint64_t live_avail = 0, lazy_stamp = 0;
+    void *live_pt = NULL;
+
+    /* Retries in a row that the bounded retry below has spent. */
+    static _Thread_local int stale_count;
+
+    /* Only translation (fsc_type 0x01) and permission (0x03) faults are
+     * stale-TLB plausible. Alignment, external-abort, and access-flag classes
+     * cannot be cleared by re-issuing TLBI, so do not spend the retry budget on
+     * them.
+     */
+    if (fsc_type == 0x01 || fsc_type == 0x03) {
+        /* One mmap_lock section, so that the fill and the walk see the same
+         * mapping.
+         */
         mmap_lock_acquire();
-        int mat = guest_materialize_lazy(g, fault_off);
+        if (fsc_type == 0x01)
+            lazy = guest_materialize_lazy(g, far_addr - g->ipa_base, want_perm,
+                                          &lazy_stamp);
+        if (lazy == GUEST_LAZY_NONE)
+            live_pt = guest_ptr_avail(g, far_addr, &live_avail, want_perm);
         mmap_lock_release();
-        if (mat == 0) {
-            /* Page materialized; the helpers inside guest_materialize_lazy
-             * populated the per-vCPU TLBI accumulator with the range just
-             * installed (plus the I-cache hint if the region's prot includes
-             * PROT_EXEC). Drain it through the shared emit helper so the shim's
-             * post-HVC-11 dispatch (handle_el0_fault) actually issues the TLBI
-             * before ERET. Without this, a PE that caches translation-fault
-             * (negative) entries would re-fault on the retry, looping until the
-             * entry self-evicts.
+        if (lazy == GUEST_LAZY_FILLED) {
+            /* Page materialized; guest_materialize_lazy populated the per-vCPU
+             * TLBI accumulator with the range just installed (plus the I-cache
+             * hint if the region's prot includes PROT_EXEC). Drain it through
+             * the shared emit helper so the shim's post-HVC-11 dispatch
+             * (handle_el0_fault) actually issues the TLBI before ERET. Without
+             * this, a PE that caches translation-fault (negative) entries would
+             * re-fault on the retry, looping until the entry self-evicts.
              */
             tlbi_request_emit_to_vcpu(vcpu);
+
+            /* This vCPU made progress, so its next retry starts a new count. */
+            stale_count = 0;
             return true;
         }
     }
 
-    /* Bounded retry on a stale-TLB data / instruction abort. Re-walk the live
-     * page tables for the faulting VA before declaring SIGSEGV. guest_ptr_avail
+    /* Bounded retry on a stale-TLB data / instruction abort. The walk above
+     * looked the faulting VA up in the live page tables. guest_ptr_avail
      * consults pt_gen, which the mutating vCPU bumps under mmap_lock, so the
      * walk reflects the current mapping regardless of this vCPU's cached
      * (possibly stale) hardware TLB. A non-NULL result means the live PT is
@@ -4727,32 +4755,26 @@ static bool vcpu_handle_el0_fault(guest_t *g,
      * disagreement, or an HVF TLBI that did not take): after
      * STALE_TLB_RETRY_MAX attempts, stop retrying and deliver SIGSEGV so a
      * genuine fault is never silently swallowed. The per-vCPU slot resets when
-     * a different page or PC faults or when the cap is hit, so a cap-out cannot
-     * poison a later legitimate retry.
+     * a different page or PC faults, when this vCPU fills a page, or when the
+     * cap is hit, so a cap-out cannot poison a later legitimate retry.
+     *
+     * When another vCPU filled the page first, the count also restarts if the
+     * page was mapped again since the last retry, which its stamp shows. A loop
+     * that maps the page again on each pass can lose the race for it thousands
+     * of times in a row at one PC, and each of those retries succeeded. A stuck
+     * vCPU sees the same stamp while the page stays mapped, also when a peer
+     * keeps changing the page's permissions, so it reaches the cap.
      */
     enum { STALE_TLB_RETRY_MAX = 16 };
 
-    /* Only translation (fsc_type 0x01) and permission (0x03) faults are
-     * stale-TLB plausible. Alignment, external-abort, and access-flag classes
-     * cannot be cleared by re-issuing TLBI, so do not spend the retry budget on
-     * them. A translation fault reaches here only after the lazy-
-     * materialization branch above already declined the address, so a live PT
-     * that still grants access is a stale negative (translation-fault) entry; a
+    /* A translation fault reaches here only after guest_materialize_lazy
+     * installed nothing. Then either another vCPU filled the page first
+     * (GUEST_LAZY_PRESENT), or this one holds a stale negative
+     * (translation-fault) entry for a page that is mapped, lazy or not. A
      * permission fault is the classic stale entry left by a cross-vCPU
      * mprotect.
      */
-    bool stale_plausible = (fsc_type == 0x01 || fsc_type == 0x03);
-    int want_perm = (fault_ec == 0x20)
-                        ? MEM_PERM_X
-                        : ((esr & (1u << 6)) ? MEM_PERM_W : MEM_PERM_R);
-    uint64_t live_avail = 0;
-    void *live_pt = NULL;
-    if (stale_plausible) {
-        mmap_lock_acquire();
-        live_pt = guest_ptr_avail(g, far_addr, &live_avail, want_perm);
-        mmap_lock_release();
-    }
-    if (live_pt) {
+    if (live_pt || lazy == GUEST_LAZY_PRESENT) {
         /* Bound per vCPU and per (page, faulting PC). A genuinely stuck entry
          * re-faults on the same instruction at the same page, so keying the
          * counter on both distinguishes a non-recovering loop (cap it) from
@@ -4762,26 +4784,37 @@ static bool vcpu_handle_el0_fault(guest_t *g,
          */
         static _Thread_local uint64_t stale_page;
         static _Thread_local uint64_t stale_elr;
-        static _Thread_local int stale_count;
+        static _Thread_local uint64_t stale_stamp;
         uint64_t page = far_addr & ~(GUEST_PAGE_SIZE - 1);
-        if (page == stale_page && elr_addr == stale_elr) {
+        if (page == stale_page && elr_addr == stale_elr &&
+            lazy_stamp == stale_stamp) {
             stale_count++;
         } else {
             stale_page = page;
             stale_elr = elr_addr;
+            stale_stamp = lazy_stamp;
             stale_count = 1;
         }
         if (stale_count <= STALE_TLB_RETRY_MAX) {
+            /* GUEST_LAZY_PRESENT is the ordinary outcome of two vCPUs touching
+             * one lazy page at once, and a page mapped again keeps its stamp in
+             * 1 case of 16. So warn about it only once half the budget is gone,
+             * which such races do not reach and a stuck vCPU does.
+             */
             static _Thread_local bool stale_warned;
-            if (!stale_warned) {
+            if (!stale_warned && (lazy != GUEST_LAZY_PRESENT ||
+                                  stale_count > STALE_TLB_RETRY_MAX / 2)) {
                 stale_warned = true;
                 log_warn(
                     "%s: EL0 %s fault at 0x%llx (ESR=0x%llx) "
                     "but "
-                    "live PT grants access (stale TLB); "
+                    "%s; "
                     "re-issuing TLBI and retrying (cap %d)",
                     prefix, (fault_ec == 0x20) ? "inst" : "data",
                     (unsigned long long) far_addr, (unsigned long long) esr,
+                    lazy == GUEST_LAZY_PRESENT
+                        ? "its MAP_NORESERVE page is already mapped"
+                        : "live PT grants access (stale TLB)",
                     STALE_TLB_RETRY_MAX);
             }
             tlbi_request_clear();
@@ -4807,9 +4840,12 @@ static bool vcpu_handle_el0_fault(guest_t *g,
 
     /* Real SIGSEGV. Permission faults (xFSC[5:2] == 0x3) map to SEGV_ACCERR;
      * address size, translation, and access-flag faults map to SEGV_MAPERR for
-     * Linux.
+     * Linux. A translation fault in a lazy region that refuses the access is
+     * SEGV_ACCERR too, since the address is mapped.
      */
-    int si_code = (fsc_type == 0x03) ? LINUX_SEGV_ACCERR : LINUX_SEGV_MAPERR;
+    int si_code = (fsc_type == 0x03 || lazy == GUEST_LAZY_DENIED)
+                      ? LINUX_SEGV_ACCERR
+                      : LINUX_SEGV_MAPERR;
     signal_set_fault_info(si_code, far_addr, esr);
     int sig_ret = signal_deliver_fault(vcpu, g, LINUX_SIGSEGV, exit_code);
 

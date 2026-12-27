@@ -1556,12 +1556,29 @@ bool guest_region_range_has_ro_shared_backing(const guest_t *g,
                                               uint64_t start,
                                               uint64_t end);
 
-/* Try to materialize a lazy (MAP_NORESERVE) page at the given offset. Called
- * from the data/instruction abort handler when the faulting address falls
- * within a noreserve region. Creates page table entries for one 2MiB block
- * containing the fault address, zeros the memory, and clears the noreserve flag
- * for the materialized sub-range.
- * Returns 0 on success (caller should TLBI and retry), -1 if the offset is not
- * in a noreserve region.
+/* What guest_materialize_lazy found at the faulting address. */
+typedef enum {
+    GUEST_LAZY_NONE,    /* not a lazy region, or its page tables cannot grow */
+    GUEST_LAZY_FILLED,  /* pages installed; emit the TLBI request and retry */
+    GUEST_LAZY_PRESENT, /* the page already had a descriptor; nothing changed */
+    GUEST_LAZY_DENIED,  /* the region refuses the access; nothing changed */
+} guest_lazy_t;
+
+/* Install zeroed pages for a translation fault in a MAP_NORESERVE region, for
+ * the part of the region inside the faulting 2 MiB block. Pages that already
+ * have a descriptor keep it and their contents. Requests the TLBI for the pages
+ * it installs. want_perm is the MEM_PERM_* bit that the access needs. Caller
+ * holds mmap_lock.
+ *
+ * GUEST_LAZY_PRESENT means that the region allows the access. The descriptor
+ * can still refuse it, when a W^X toggle left the page in the other state; the
+ * retry then takes the permission fault that toggles it back. Nothing says that
+ * retrying will end, so the caller bounds it. This result stores the page's
+ * stamp in *stamp, which no other result does. The stamp stays the same while
+ * the page stays mapped, whatever happens to its permissions, and differs after
+ * the page was mapped again, except for 1 time in 16.
  */
-int guest_materialize_lazy(guest_t *g, uint64_t fault_offset);
+guest_lazy_t guest_materialize_lazy(guest_t *g,
+                                    uint64_t fault_offset,
+                                    int want_perm,
+                                    uint64_t *stamp);

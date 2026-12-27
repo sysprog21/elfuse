@@ -219,7 +219,7 @@ check-tsan:
 # It belongs on the sanitizer lane all the same -- the layer composes a dev_t
 # by shifting a major number, which is exactly the arithmetic UBSAN is there to
 # adjudicate, and nothing else on the lane builds that tree.
-SANITIZER_SECTIONS := Threading|Stress|Signal.*thread|Fork edge|CoW fork|Guard page|mremap|MAP_SHARED|madvise|futex|FD table race|Multithreaded|SysV shared|membarrier|I/O subsystem
+SANITIZER_SECTIONS := Threading|Stress|Signal.*thread|Fork edge|CoW fork|Guard page|mremap|MAP_SHARED|madvise|MAP_NORESERVE|futex|FD table race|Multithreaded|SysV shared|membarrier|I/O subsystem
 
 # One banner-plus-run pair, for a host unit binary run directly and for a
 # lane reached through its own make target. Canned recipes (make manual 5.8)

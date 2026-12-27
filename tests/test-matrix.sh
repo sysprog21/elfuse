@@ -1192,6 +1192,9 @@ run_unit_tests()
     printf "\nmadvise MADV_DONTNEED\n"
     test_rc "$runner" "test-madvise" 0 "$bindir/test-madvise"
 
+    printf "\nMAP_NORESERVE first touch\n"
+    test_rc "$runner" "test-noreserve-fault" 0 "$bindir/test-noreserve-fault"
+
     printf "\nScatter-gather I/O\n"
     test_check "$runner" "test-readv-writev" "PASS" "$bindir/test-readv-writev"
     test_check "$runner" "test-writev-huge-iovec" "0 failed" \
@@ -1860,9 +1863,13 @@ run_suite()
 # futex wake that crosses processes. No fixture, not in either skip list; on an
 # older host it skips its cross-process cases and still passes. 284 and 259,
 # observed here at 354 and 327.
+#
+# Both went up by one for test-noreserve-fault, the first touch of MAP_NORESERVE
+# memory. No fixture, not in either skip list. 285 and 260, observed here at 358
+# and 331.
 EXPECTED_BASELINES=(
-    "elfuse-aarch64|284|0"
-    "qemu-aarch64|259|0"
+    "elfuse-aarch64|285|0"
+    "qemu-aarch64|260|0"
     "elfuse-x86_64:apple-m1-m2|79|0"
     "elfuse-x86_64:apple-m3-plus|79|0"
     "elfuse-x86_64:apple-unknown|79|0"

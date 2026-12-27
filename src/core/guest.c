@@ -154,6 +154,15 @@ static const void *guest_host_memchr(const void *src,
 #define PAGE_SIZE GUEST_PAGE_SIZE
 #define BLOCK_1GIB (1ULL * 1024 * 1024 * 1024)
 
+/* Bits 58:55 of a leaf descriptor are for software use. A page that can belong
+ * to a MAP_NORESERVE region gets a pseudo-random stamp there when it becomes
+ * mapped, and keeps it when its permissions change or its block is split. So a
+ * reader can tell a page that was mapped again from one that stayed mapped,
+ * except for 1 new mapping in 16.
+ */
+#define PT_STAMP_SHIFT 55
+#define PT_STAMP_MASK (15ULL << PT_STAMP_SHIFT)
+
 /* Mask to extract the physical address from a 2MiB L2 block descriptor */
 #define L2_BLOCK_ADDR_MASK 0xFFFFFFE00000ULL
 
@@ -170,6 +179,14 @@ static pthread_mutex_t pt_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* Track whether the 80% warning has been emitted (avoid log spam) */
 static _Atomic bool pt_pool_warned = false;
+
+/* Whether this process has reported an empty pool, and a first touch of a
+ * MAP_NORESERVE page that failed because of it. A guest that handles SIGSEGV
+ * can repeat that touch without end. An execve refills the pool and clears
+ * both.
+ */
+static _Atomic bool pt_pool_empty_warned = false;
+static _Atomic bool lazy_no_table_warned = false;
 
 /* Whether a failed slab punch has warned in this process. Relaxed: it orders
  * nothing, it only keeps the warning to one line.
@@ -318,11 +335,13 @@ static uint64_t pt_alloc_page(guest_t *g)
 {
     pthread_mutex_lock(&pt_lock);
     if (g->pt_pool_next + PAGE_SIZE > g->pt_pool_end) {
-        log_error(
-            "guest: page table pool exhausted "
-            "(used %llu / %llu bytes)",
-            (unsigned long long) (g->pt_pool_next - g->pt_pool_base),
-            (unsigned long long) (g->pt_pool_end - g->pt_pool_base));
+        if (!atomic_exchange_explicit(&pt_pool_empty_warned, true,
+                                      memory_order_relaxed))
+            log_error(
+                "guest: page table pool exhausted "
+                "(used %llu / %llu bytes)",
+                (unsigned long long) (g->pt_pool_next - g->pt_pool_base),
+                (unsigned long long) (g->pt_pool_end - g->pt_pool_base));
         pthread_mutex_unlock(&pt_lock);
         return 0;
     }
@@ -355,11 +374,11 @@ static uint64_t pt_alloc_page(guest_t *g)
  * Every caller indexes a full 4 KiB table (512 descriptors) from the result, so
  * the whole table must fit inside the primary buffer, not merely its first
  * byte. The walker screens descriptors through gva_pt_table_offset before
- * getting here, but the ~20 other call sites -- find_l2_entry,
- * guest_map_va_range, guest_extend_page_tables, guest_invalidate_ptes,
- * guest_update_perms, guest_install_va_pages, and the ttbr0 roots -- derive the
- * offset with a bare "ipa - base" and no bound at all, and unlike the walker
- * they WRITE descriptors.
+ * getting here, but the ~20 other call sites (find_l2_entry,
+ * guest_map_va_range, ensure_l2_entry, guest_invalidate_ptes,
+ * guest_update_perms, guest_install_va_pages, guest_materialize_lazy, and the
+ * ttbr0 roots) derive the offset with a bare "ipa - base" and no bound at all,
+ * and unlike the walker they WRITE descriptors.
  *
  * Bounding here rather than at each of those sites keeps one check instead of
  * twenty and cannot be forgotten by the next one added. A violation is not a
@@ -2004,6 +2023,8 @@ void guest_reset(guest_t *g)
     guest_pt_gen_bump(g);
     guest_tlb_flush();
     atomic_store_explicit(&pt_pool_warned, false, memory_order_relaxed);
+    atomic_store_explicit(&pt_pool_empty_warned, false, memory_order_relaxed);
+    atomic_store_explicit(&lazy_no_table_warned, false, memory_order_relaxed);
     g->pt_pool_next = g->pt_pool_base;
     g->brk_base = BRK_BASE_DEFAULT;
     g->brk_current = BRK_BASE_DEFAULT;
@@ -2186,8 +2207,8 @@ static bool regions_mergeable_layout(const guest_region_t *a,
 
     /* Do not merge noreserve with non-noreserve: the noreserve flag controls
      * lazy page fault behavior and merging would either lose the flag
-     * (disabling lazy faults) or apply it to committed pages (causing spurious
-     * re-zeroing on faults).
+     * (disabling lazy faults) or apply it to committed pages, which a fault
+     * must not zero.
      */
     if (a->noreserve != b->noreserve)
         return false;
@@ -2975,6 +2996,19 @@ static void guest_region_clear(guest_t *g)
 
 /* Page table builder. */
 
+/* Return the stamp for pages that become mapped, already shifted into place.
+ * Hash a counter rather than use it: a guest that takes a multiple of 16 stamps
+ * per pass would get the same one on each pass.
+ */
+static uint64_t next_pt_stamp(void)
+{
+    static _Atomic uint32_t taken;
+    uint32_t x = atomic_fetch_add_explicit(&taken, 1, memory_order_relaxed);
+    x = (x ^ (x >> 16)) * 0x85ebca6bU;
+    x = (x ^ (x >> 13)) * 0xc2b2ae35U;
+    return (uint64_t) (x >> 28) << PT_STAMP_SHIFT;
+}
+
 /* Build block descriptor for a 2MiB block at the given GPA with perms. */
 static uint64_t make_block_desc(uint64_t gpa, int perms)
 {
@@ -3291,6 +3325,48 @@ uint64_t guest_build_page_tables(guest_t *g, const mem_region_t *regions, int n)
     return ttbr0;
 }
 
+/* Return the L2 entry for the 2 MiB block at offset addr, allocating the L1 and
+ * L2 tables on the way to it. The entry itself is left as found, so it may be
+ * invalid. NULL when addr is out of range or the page table pool is empty.
+ */
+static uint64_t *ensure_l2_entry(guest_t *g, uint64_t addr)
+{
+    uint64_t base = g->ipa_base, ipa = base + addr;
+    uint64_t *l0 = pt_at(g, g->ttbr0 - base);
+
+    /* L0 index: which 512GiB slot (>512GiB addresses need L0[1]+) */
+    unsigned l0_idx = (unsigned) (ipa / (512ULL * BLOCK_1GIB));
+    if (l0_idx >= 512) {
+        log_error("guest: IPA 0x%llx out of L0 range",
+                  (unsigned long long) ipa);
+        return NULL;
+    }
+
+    /* Allocate L1 table on first access to each L0 slot */
+    if (!(l0[l0_idx] & PT_VALID)) {
+        uint64_t l1_gpa = pt_alloc_page(g);
+        if (!l1_gpa)
+            return NULL;
+        pte_store_release(&l0[l0_idx], (base + l1_gpa) | PT_VALID | PT_TABLE);
+    }
+
+    uint64_t l1_ipa = l0[l0_idx] & 0xFFFFFFFFF000ULL;
+    uint64_t *l1 = pt_at(g, l1_ipa - base);
+    unsigned l1_idx = (unsigned) ((ipa % (512ULL * BLOCK_1GIB)) / BLOCK_1GIB);
+
+    /* Ensure L1 entry points to an L2 table */
+    if (!(l1[l1_idx] & PT_VALID)) {
+        uint64_t l2_gpa = pt_alloc_page(g);
+        if (!l2_gpa)
+            return NULL;
+        pte_store_release(&l1[l1_idx], (base + l2_gpa) | PT_VALID | PT_TABLE);
+    }
+
+    uint64_t l2_ipa = l1[l1_idx] & 0xFFFFFFFFF000ULL;
+    uint64_t *l2 = pt_at(g, l2_ipa - base);
+    return &l2[(ipa % BLOCK_1GIB) / BLOCK_2MIB];
+}
+
 /* Extend page tables to cover [start, end) with 2MiB block descriptors. Walks
  * the existing L0->L1 structure (from g->ttbr0) and allocates new L2 tables as
  * needed. This is safe to call while the vCPU is paused (during HVC #5
@@ -3331,10 +3407,6 @@ int guest_extend_page_tables(guest_t *g,
 
     uint64_t base = g->ipa_base;
 
-    /* Navigate to L0 table */
-    uint64_t l0_gpa_off = g->ttbr0 - base;
-    uint64_t *l0 = pt_at(g, l0_gpa_off);
-
     /* Walk 2MiB blocks in [start, end). Track the smallest sub-range whose L2
      * entry actually transitioned from unmapped to mapped; blocks that were
      * already valid get no new descriptor and need no TLBI (false-positive
@@ -3350,48 +3422,9 @@ int guest_extend_page_tables(guest_t *g,
     for (uint64_t addr = addr_start; addr < addr_end; addr += BLOCK_2MIB) {
         uint64_t ipa = base + addr;
 
-        /* L0 index: which 512GiB slot (>512GiB addresses need L0[1]+) */
-        unsigned l0_idx = (unsigned) (ipa / (512ULL * BLOCK_1GIB));
-        if (l0_idx >= 512) {
-            log_error("guest: IPA 0x%llx out of L0 range in extend",
-                      (unsigned long long) ipa);
+        uint64_t *l2_entry = ensure_l2_entry(g, addr);
+        if (!l2_entry)
             return -1;
-        }
-
-        /* Allocate L1 table on first access to each L0 slot */
-        if (!(l0[l0_idx] & PT_VALID)) {
-            uint64_t l1_gpa = pt_alloc_page(g);
-            if (!l1_gpa)
-                return -1;
-            pte_store_release(&l0[l0_idx],
-                              (base + l1_gpa) | PT_VALID | PT_TABLE);
-        }
-
-        uint64_t l1_ipa = l0[l0_idx] & 0xFFFFFFFFF000ULL;
-        uint64_t *l1 = pt_at(g, l1_ipa - base);
-
-        unsigned l1_idx =
-            (unsigned) ((ipa % (512ULL * BLOCK_1GIB)) / BLOCK_1GIB);
-        if (l1_idx >= 512) {
-            log_error("guest: IPA 0x%llx out of L1 range in extend",
-                      (unsigned long long) ipa);
-            return -1;
-        }
-
-        /* Ensure L1 entry points to an L2 table */
-        if (!(l1[l1_idx] & PT_VALID)) {
-            uint64_t l2_gpa = pt_alloc_page(g);
-            if (!l2_gpa)
-                return -1;
-            pte_store_release(&l1[l1_idx],
-                              (base + l2_gpa) | PT_VALID | PT_TABLE);
-        }
-
-        /* Navigate to L2 table */
-        uint64_t l2_ipa = l1[l1_idx] & 0xFFFFFFFFF000ULL;
-        uint64_t *l2 = pt_at(g, l2_ipa - base);
-
-        unsigned l2_idx = (unsigned) ((ipa % BLOCK_1GIB) / BLOCK_2MIB);
 
         /* Only map if not already mapped. A negative TLB entry from a prior
          * translation fault is possible only for VAs that were unmapped at the
@@ -3405,9 +3438,10 @@ int guest_extend_page_tables(guest_t *g,
          * an explicit PT_VALID test so the intent survives a future
          * descriptor-bit renumbering.
          */
-        if (l2[l2_idx] & PT_VALID)
+        if (*l2_entry & PT_VALID)
             continue;
-        pte_store_release(&l2[l2_idx], make_block_desc(ipa, perms));
+        pte_store_release(l2_entry,
+                          make_block_desc(ipa, perms) | next_pt_stamp());
         if (!bcast) {
             if (addr < changed_lo)
                 changed_lo = addr;
@@ -3584,15 +3618,18 @@ static int split_l2_block(guest_t *g, uint64_t *l2_entry)
     uint64_t *l3 = pt_at(g, l3_gpa);
 
     /* Fill 512 L3 entries with 4KiB page descriptors inheriting the block's
-     * permissions. Extract the output IPA from bits [47:21] of the existing
-     * descriptor (not from the caller's address). Plain stores are fine here:
-     * the table is unreachable until the release-flip below publishes it, and
-     * the release orders the fills before the new L2 value for any walker that
-     * acquires it (see pte_store_release).
+     * permissions and stamp. Extract the output IPA from bits [47:21] of the
+     * existing descriptor (not from the caller's address). Plain stores are
+     * fine here: the table is unreachable until the release-flip below
+     * publishes it, and the release orders the fills before the new L2 value
+     * for any walker that acquires it (see pte_store_release).
      */
     uint64_t block_ipa = *l2_entry & L2_BLOCK_ADDR_MASK;
+    uint64_t stamp = *l2_entry & PT_STAMP_MASK;
     for (int i = 0; i < 512; i++)
-        l3[i] = make_page_desc(block_ipa + (uint64_t) i * PAGE_SIZE, old_perms);
+        l3[i] =
+            make_page_desc(block_ipa + (uint64_t) i * PAGE_SIZE, old_perms) |
+            stamp;
 
     pte_store_release(l2_entry, (g->ipa_base + l3_gpa) | PT_VALID | PT_TABLE);
     return 0;
@@ -3768,7 +3805,9 @@ int guest_update_perms(guest_t *g, uint64_t start, uint64_t end, int perms)
             if (start <= block_start && end >= block_end) {
                 if (old_perms != perms) {
                     uint64_t ipa = *l2_entry & L2_BLOCK_ADDR_MASK;
-                    pte_store_release(l2_entry, make_block_desc(ipa, perms));
+                    pte_store_release(l2_entry,
+                                      make_block_desc(ipa, perms) |
+                                          (*l2_entry & PT_STAMP_MASK));
                     tlbi_request_range(base + block_start, base + block_end);
                 }
                 addr = block_end;
@@ -3819,10 +3858,12 @@ int guest_update_perms(guest_t *g, uint64_t start, uint64_t end, int perms)
              * range is non-identity mapped; otherwise fall back to the usual
              * identity IPA (base + pa).
              */
-            uint64_t page_ipa;
+            uint64_t page_ipa, stamp;
             if (l3[l3_idx] & PT_VALID) {
                 page_ipa = l3[l3_idx] & 0xFFFFFFFFF000ULL;
+                stamp = l3[l3_idx] & PT_STAMP_MASK;
             } else {
+                stamp = next_pt_stamp();
                 const guest_region_t *r = guest_region_find(g, pa);
                 if (r) {
                     uint64_t page_gpa = r->gpa_base + (pa - r->start);
@@ -3831,7 +3872,7 @@ int guest_update_perms(guest_t *g, uint64_t start, uint64_t end, int perms)
                     page_ipa = base + (pa & ~(PAGE_SIZE - 1));
                 }
             }
-            uint64_t new_desc = make_page_desc(page_ipa, perms);
+            uint64_t new_desc = make_page_desc(page_ipa, perms) | stamp;
             if (l3[l3_idx] != new_desc) {
                 pte_store_release(&l3[l3_idx], new_desc);
                 if (!bcast) {
@@ -3916,8 +3957,12 @@ int guest_install_va_pages(guest_t *g,
         if (!l3)
             return -1;
         unsigned l3_idx = (unsigned) (((base + v) % BLOCK_2MIB) / PAGE_SIZE);
-        uint64_t new_desc = make_page_desc(base + p, perms);
-        if (l3[l3_idx] != new_desc) {
+        uint64_t old = l3[l3_idx];
+        bool same_page =
+            (old & PT_VALID) && (old & 0xFFFFFFFFF000ULL) == base + p;
+        uint64_t new_desc = make_page_desc(base + p, perms) |
+                            (same_page ? old & PT_STAMP_MASK : next_pt_stamp());
+        if (old != new_desc) {
             pte_store_release(&l3[l3_idx], new_desc);
             if (!bcast) {
                 if (v < changed_lo)
@@ -3936,35 +3981,33 @@ int guest_install_va_pages(guest_t *g,
 
 /* Lazy page materialization for MAP_NORESERVE. */
 
-int guest_materialize_lazy(guest_t *g, uint64_t fault_offset)
+/* The page table pool logs that it ran out, but not for which address. Name the
+ * region, so that the SIGSEGV that follows can be traced to the pool.
+ */
+static guest_lazy_t lazy_no_page_table(const guest_t *g,
+                                       const guest_region_t *region,
+                                       uint64_t fault_offset)
 {
-    /* Find the noreserve region containing this offset */
+    if (!atomic_exchange_explicit(&lazy_no_table_warned, true,
+                                  memory_order_relaxed))
+        log_warn(
+            "guest: no page table for the first touch of 0x%llx in the "
+            "MAP_NORESERVE region 0x%llx-0x%llx; the guest gets SIGSEGV",
+            (unsigned long long) (g->ipa_base + fault_offset),
+            (unsigned long long) (g->ipa_base + region->start),
+            (unsigned long long) (g->ipa_base + region->end));
+    return GUEST_LAZY_NONE;
+}
+
+guest_lazy_t guest_materialize_lazy(guest_t *g,
+                                    uint64_t fault_offset,
+                                    int want_perm,
+                                    uint64_t *stamp_out)
+{
     const guest_region_t *region = guest_region_find(g, fault_offset);
     if (!region || !region->noreserve)
-        return -1; /* Not a noreserve region */
+        return GUEST_LAZY_NONE;
 
-    /* Materialize one 2MiB block containing the fault address. This is the
-     * smallest granule that guest_extend_page_tables works with. For the common
-     * case (sparse heap touch), materializing one block at a time is the right
-     * trade-off: it avoids over-committing the large reservation while keeping
-     * the fault rate manageable.
-     */
-    uint64_t block_start = fault_offset & ~(BLOCK_2MIB - 1);
-    uint64_t block_end = block_start + BLOCK_2MIB;
-
-    /* Clamp to guest size */
-    if (block_end > g->guest_size)
-        block_end = g->guest_size;
-
-    uint64_t materialize_start =
-        (block_start > region->start) ? block_start : region->start;
-    uint64_t materialize_end =
-        (block_end < region->end) ? block_end : region->end;
-    bool partial_block = region->start > block_start || region->end < block_end;
-    uint64_t *l2_entry = find_l2_entry(g, block_start);
-    int had_mapping = l2_entry && (*l2_entry & PT_VALID);
-
-    /* Convert prot flags to page table perms */
     int perms = 0;
     if (region->prot & LINUX_PROT_READ)
         perms |= MEM_PERM_R;
@@ -3972,49 +4015,102 @@ int guest_materialize_lazy(guest_t *g, uint64_t fault_offset)
         perms |= MEM_PERM_W;
     if (region->prot & LINUX_PROT_EXEC)
         perms |= MEM_PERM_X;
-    if (perms == 0)
-        perms = MEM_PERM_R; /* At minimum readable */
 
-    /* Create page table entries. guest_extend_page_tables creates L2 block
-     * descriptors but skips existing table descriptors (L2->L3 splits).
-     * guest_update_perms handles the L3 case: if guest_invalidate_ptes
-     * previously split the block and invalidated the L3 entries, update_perms
-     * recreates them with correct perms.
+    /* mprotect to PROT_NONE keeps a page's bytes, so a fault there must not
+     * fill it. A page with any permission can be read, so only a store or an
+     * instruction fetch needs its own.
      */
-    if (guest_extend_page_tables(g, block_start, block_end, perms) < 0)
-        return -1;
+    if (perms == 0 || (want_perm & ~perms & (MEM_PERM_W | MEM_PERM_X)))
+        return GUEST_LAZY_DENIED;
 
-    if (partial_block) {
-        if (guest_split_block(g, block_start) < 0)
-            return -1;
+    /* Fill what the region covers of one 2 MiB block. One block at a time keeps
+     * the fault rate manageable without committing a large sparse reservation.
+     */
+    uint64_t block = ALIGN_2MIB_DOWN(fault_offset);
+    uint64_t start = region->start > block ? region->start : block;
+    uint64_t end =
+        region->end < block + BLOCK_2MIB ? region->end : block + BLOCK_2MIB;
+    if (end > g->guest_size)
+        end = g->guest_size;
+    if (start >= end)
+        return GUEST_LAZY_NONE;
 
-        /* If this block had no page-table entry before the lazy fault,
-         * guest_extend_page_tables() necessarily created a full 2MiB block.
-         * Split it and remove pages outside this noreserve region so holes and
-         * guards in the same 2MiB block remain faults. Existing split blocks
-         * already encode neighboring mappings, so leave them intact.
-         */
-        if (!had_mapping) {
-            if (block_start < materialize_start &&
-                guest_invalidate_ptes(g, block_start, materialize_start) < 0)
-                return -1;
-            if (materialize_end < block_end &&
-                guest_invalidate_ptes(g, materialize_end, block_end) < 0)
-                return -1;
+    uint64_t *l2_entry = ensure_l2_entry(g, block);
+    if (!l2_entry)
+        return lazy_no_page_table(g, region, fault_offset);
+
+    /* A page without a descriptor is taken as not touched since it was mapped,
+     * so it has to read as zeros. That is wrong in two cases, where the fill
+     * discards stored bytes. In a MAP_SHARED region after a fork, the other
+     * process can have stored to the page. And an mmap, munmap or mprotect that
+     * fails, or that finds the region table full, can clear the descriptor of a
+     * touched page and leave its region as it was.
+     *
+     * A page with a descriptor holds the guest's data: another vCPU filled it
+     * while this one waited for mmap_lock, or it belongs to an older mapping
+     * that this region merged with. Zero before publishing the descriptor,
+     * since another vCPU can store through it at once.
+     */
+    uint64_t base = g->ipa_base, stamp = next_pt_stamp();
+    uint8_t *host = (uint8_t *) g->host_base;
+    if (!(*l2_entry & PT_VALID)) {
+        uint64_t desc;
+        if (end - start == BLOCK_2MIB) {
+            desc = make_block_desc(base + block, perms) | stamp;
+        } else {
+            /* Leave the pages outside the region invalid from the start, so no
+             * vCPU can reach a hole or a guard in this block.
+             */
+            uint64_t l3_gpa = pt_alloc_page(g);
+            if (!l3_gpa)
+                return lazy_no_page_table(g, region, fault_offset);
+            uint64_t *l3 = pt_at(g, l3_gpa);
+            for (uint64_t pg = start; pg < end; pg += PAGE_SIZE)
+                l3[(pg - block) / PAGE_SIZE] =
+                    make_page_desc(base + pg, perms) | stamp;
+            desc = (base + l3_gpa) | PT_VALID | PT_TABLE;
         }
+        memset(host + start, 0, end - start);
+        pte_store_release(l2_entry, desc);
+    } else {
+        if (!(*l2_entry & PT_TABLE)) {
+            *stamp_out = *l2_entry & PT_STAMP_MASK;
+            return GUEST_LAZY_PRESENT;
+        }
+        uint64_t *l3 = pt_at(g, (*l2_entry & 0xFFFFFFFFF000ULL) - base);
+        uint64_t present = l3[(fault_offset - block) / PAGE_SIZE];
+        if (present & PT_VALID) {
+            *stamp_out = present & PT_STAMP_MASK;
+            return GUEST_LAZY_PRESENT;
+        }
+        uint64_t changed_lo = UINT64_MAX, changed_hi = 0;
+        uint64_t run_end;
+        for (uint64_t pg = start; pg < end; pg = run_end + PAGE_SIZE) {
+            run_end = pg;
+            while (run_end < end &&
+                   !(l3[(run_end - block) / PAGE_SIZE] & PT_VALID))
+                run_end += PAGE_SIZE;
+            if (run_end == pg)
+                continue;
+
+            /* One memset for the run: a call for each page takes more than
+             * twice as long.
+             */
+            memset(host + pg, 0, run_end - pg);
+            if (pg < changed_lo)
+                changed_lo = pg;
+            changed_hi = run_end;
+            for (; pg < run_end; pg += PAGE_SIZE)
+                pte_store_release(&l3[(pg - block) / PAGE_SIZE],
+                                  make_page_desc(base + pg, perms) | stamp);
+        }
+        start = changed_lo;
+        end = changed_hi;
     }
 
-    guest_update_perms(g, materialize_start, materialize_end, perms);
-
-    /* Zero the materialized memory. Only zero within the region boundaries to
-     * avoid clobbering adjacent data.
-     */
-    if (materialize_end > materialize_start)
-        memset((uint8_t *) g->host_base + materialize_start, 0,
-               materialize_end - materialize_start);
-
-    /* The page-table helpers above already requested the matching TLBI; no
-     * additional flush is needed here.
-     */
-    return 0;
+    if (perms & MEM_PERM_X)
+        tlbi_request_mark_icache();
+    tlbi_request_range(base + start, base + end);
+    guest_pt_gen_bump(g);
+    return GUEST_LAZY_FILLED;
 }

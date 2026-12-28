@@ -27,6 +27,7 @@
 #include "syscall/usbdev.h"
 #include "syscall/path.h"
 #include "syscall/proc.h"
+#include "syscall/render.h"
 #include "syscall/synth-dev.h"
 #include "utils.h"
 
@@ -154,16 +155,15 @@ static int write_linux_statx(guest_t *g,
 }
 
 /* Whether a descriptor's identity comes from the stamp rather than from the
- * host object underneath it: O_PATH, /sys and /dev/bus do, /proc does not. See
- * docs/internals.md, "Filesystem Identity Of A Descriptor", for why.
+ * host object underneath it: O_PATH and the names path_in_scratch_tree lists
+ * do, /proc does not. See docs/internals.md, "Filesystem Identity Of A
+ * Descriptor", for why.
  */
 static bool fd_stat_answers_from_stamp(const fd_entry_t *snap)
 {
     if (snap->proc_path[0] == '\0')
         return false;
-    return snap->type == FD_PATH ||
-           path_prefix_match(snap->proc_path, "/sys", 4) ||
-           path_prefix_match(snap->proc_path, "/dev/bus", 8);
+    return snap->type == FD_PATH || path_in_scratch_tree(snap->proc_path);
 }
 
 /* What stat says of the name can change after the open: a directory of the
@@ -295,6 +295,11 @@ static int64_t stat_empty_path_fd(int dirfd, struct stat *mac_st)
      */
     if (snap.type == FD_USBDEV) {
         rc = usbdev_fstat(dirfd, mac_st);
+        goto done;
+    }
+
+    if (render_fstat(&snap, mac_st)) {
+        rc = 0;
         goto done;
     }
 
@@ -634,9 +639,10 @@ static bool statfs_path_is_sysfs(const char *path, char *abs, size_t abssz)
     return n > 0 && (size_t) n < abssz;
 }
 
-/* What the synthetic USB tree answers for a /dev/bus name: 0 when it serves the
- * name, -1 with errno set when it owns the name and the lookup failed, and
- * PROC_NOT_INTERCEPTED when the name is not ours at all.
+/* What the synthetic USB tree answers for a /dev/bus name, and the render node
+ * for a /dev/dri one: 0 when it serves the name, -1 with errno set when it owns
+ * the name and the lookup failed, and PROC_NOT_INTERCEPTED when the name is not
+ * ours at all.
  *
  * The tree has no host backing, so the pass-through statfs reported ENOENT for
  * a node stat() and open() both answer for, while fstatfs on the descriptor
@@ -644,7 +650,7 @@ static bool statfs_path_is_sysfs(const char *path, char *abs, size_t abssz)
  * serves usbfs nodes from the devtmpfs that carries the rest of /dev and
  * reports TMPFS_MAGIC for them (0x01021994, measured on 6.x alongside /dev and
  * /dev/null, which report the same). Both entry points ask this one question so
- * they agree on every /dev/bus name either can reach.
+ * they agree on every such name either can reach.
  *
  * The last two answers stay distinct because collapsing them is the bug
  * sys_faccessat had: a sysroot carrying a name inside /dev/bus/usb -- on a bus
@@ -652,9 +658,11 @@ static bool statfs_path_is_sysfs(const char *path, char *abs, size_t abssz)
  * open, stat and access all report ENOENT for the same path. Only
  * PROC_NOT_INTERCEPTED means "ask the backing".
  */
-static int statfs_dev_bus_class(const char *path)
+static int statfs_dev_tree_class(const char *path)
 {
-    if (!path || !path_prefix_match(path, "/dev/bus", 8))
+    if (!path ||
+        (!path_prefix_match(path, "/dev/bus", 8) &&
+         !path_prefix_match(path, RENDER_DEV_DIR, sizeof(RENDER_DEV_DIR) - 1)))
         return PROC_NOT_INTERCEPTED;
     struct stat st;
     return proc_intercept_stat_at(path, &st, true);
@@ -746,10 +754,10 @@ static int64_t sys_statfs_impl(guest_t *g,
     /* /dev/bus is asked first: a '..' after a usbfs node is ENOTDIR, before the
      * lexical fold below can carry the name to /sys.
      */
-    int dev_bus = statfs_dev_bus_class(name);
-    if (dev_bus == -1)
+    int dev_tree = statfs_dev_tree_class(name);
+    if (dev_tree == -1)
         return linux_errno();
-    if (dev_bus == 0) {
+    if (dev_tree == 0) {
         linux_statfs_t lin_st;
         fill_dev_statfs(&lin_st);
         if (guest_write_small(g, buf_gva, &lin_st, sizeof(lin_st)) < 0)
@@ -950,10 +958,13 @@ int64_t sys_fstatfs(guest_t *g, int fd, uint64_t buf_gva)
      * valid one whatever became of its name, so a claimed-and-failed lookup is
      * no reason to fail fstatfs, and the host answers as it did before.
      */
-    if (fd_name && statfs_dev_bus_class(fd_name) == 0) {
+    uint32_t render_magic = render_statfs_magic(render_fd_type(&snap));
+    if (render_magic || (fd_name && statfs_dev_tree_class(fd_name) == 0)) {
         host_fd_ref_close(&host_ref);
         linux_statfs_t dev_st;
         fill_dev_statfs(&dev_st);
+        if (render_magic)
+            dev_st.f_type = render_magic;
         if (guest_write_small(g, buf_gva, &dev_st, sizeof(dev_st)) < 0)
             return -LINUX_EFAULT;
         return 0;

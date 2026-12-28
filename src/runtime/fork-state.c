@@ -30,6 +30,7 @@
 #include "syscall/io.h"
 #include "syscall/mem.h"
 #include "syscall/proc.h"
+#include "syscall/render.h"
 
 int fork_ipc_write_all(int fd, const void *buf, size_t len)
 {
@@ -330,6 +331,8 @@ int fork_ipc_send_fd_table(int ipc_sock)
         }
         int host_fd = fd_table[i].host_fd;
 
+        /* The struct goes over the socket whole, padding included. */
+        memset(&fd_entries[num_fds], 0, sizeof(fd_entries[num_fds]));
         fd_entries[num_fds].guest_fd = i;
         fd_entries[num_fds].type = fd_table[i].type;
         fd_entries[num_fds].linux_flags = fd_table[i].linux_flags;
@@ -339,6 +342,8 @@ int fork_ipc_send_fd_table(int ipc_sock)
         fd_entries[num_fds].path_poll_capable = fd_table[i].path_poll_capable;
         fd_entries[num_fds].image_copy = fd_table[i].image_copy;
         fd_entries[num_fds].proc_identity = fd_proc_identity(&fd_table[i]);
+        fd_entries[num_fds].unmappable = fd_table[i].unmappable;
+        fd_entries[num_fds].dmabuf_size = fd_table[i].dmabuf_size;
         fd_entries[num_fds].seals = fd_table[i].seals;
         fd_entries[num_fds].ofd_id = fd_table[i].ofd_id;
         fd_entries[num_fds].fasync_owner_type = fd_table[i].fasync_owner_type;
@@ -525,6 +530,8 @@ int fork_ipc_recv_fd_table(int ipc_fd, guest_t *g)
                 fd_entries[i].path_poll_capable != 0;
             fd_table[gfd].image_copy = fd_entries[i].image_copy != 0;
             fd_table[gfd].proc_identity = fd_entries[i].proc_identity;
+            fd_table[gfd].unmappable = fd_entries[i].unmappable != 0;
+            fd_table[gfd].dmabuf_size = fd_entries[i].dmabuf_size;
             fd_table[gfd].seals = fd_entries[i].seals;
         } else if (fd_entries[i].type == FD_PIDFD) {
             /* The descriptor that arrived is the parent's pipe, whose write end
@@ -584,6 +591,8 @@ int fork_ipc_recv_fd_table(int ipc_fd, guest_t *g)
              * which tests/test-dir-fd-budget-union asserts.
              */
             int host_fd = host_fds[i];
+            if (fd_entries[i].type == FD_RENDER)
+                render_fork_restore(host_fd);
             if (fd_entries[i].type == FD_DIR && shared_dir) {
                 close(host_fds[i]);
                 host_fd = shared_dir_host;
@@ -607,6 +616,8 @@ int fork_ipc_recv_fd_table(int ipc_fd, guest_t *g)
                 fd_entries[i].path_poll_capable != 0;
             fd_table[gfd].image_copy = fd_entries[i].image_copy != 0;
             fd_table[gfd].proc_identity = fd_entries[i].proc_identity;
+            fd_table[gfd].unmappable = fd_entries[i].unmappable != 0;
+            fd_table[gfd].dmabuf_size = fd_entries[i].dmabuf_size;
             fd_table[gfd].seals = fd_entries[i].seals;
             if (fd_entries[i].type == FD_URANDOM)
                 urandom_fd_reset_cache(gfd);

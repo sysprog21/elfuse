@@ -14,11 +14,18 @@
 
 #include <stdint.h>
 #include <errno.h>
+#include <string.h>
 #include <unistd.h>
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
 #include <sys/syscall.h>
 #include <time.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <sys/socket.h>
 
 #include "test-harness.h"
 
@@ -548,6 +555,235 @@ static void test_wait_basics(void)
     }
 }
 
+enum { NPIPES = 5 };
+
+/* An epoll instance with the read ends of NPIPES readable pipes, whose index is
+ * their data. Those whose bit is in @special are registered with @flags too.
+ */
+static int epoll_of_pipes(int ends[NPIPES][2], uint32_t special, uint32_t flags)
+{
+    int epfd = epoll_create1(0);
+    bool ok = epfd >= 0;
+    for (uint32_t i = 0; i < NPIPES; i++) {
+        struct epoll_event ev = {
+            .events = EPOLLIN | (special & 1U << i ? flags : 0), .data.u32 = i};
+        if (pipe(ends[i]) < 0) {
+            ends[i][0] = ends[i][1] = -1;
+            ok = false;
+        }
+        ok = ok && write(ends[i][1], "x", 1) == 1 &&
+             epoll_ctl(epfd, EPOLL_CTL_ADD, ends[i][0], &ev) == 0;
+    }
+    return ok ? epfd : -1;
+}
+
+/* Take one event at a time, @n of them, and count each pipe's in @seen. Writes
+ * to pipe @busy each time it was reported, which is a new edge.
+ */
+static bool take_events(int epfd,
+                        int ends[NPIPES][2],
+                        int n,
+                        int busy,
+                        int seen[NPIPES])
+{
+    memset(seen, 0, NPIPES * sizeof(seen[0]));
+    for (int i = 0; i < n; i++) {
+        struct epoll_event out = {0};
+        if (epoll_wait(epfd, &out, 1, 1000) != 1 || out.data.u32 >= NPIPES)
+            return false;
+        seen[out.data.u32]++;
+        if ((int) out.data.u32 == busy && write(ends[busy][1], "x", 1) != 1)
+            return false;
+    }
+    return true;
+}
+
+static void close_pipes(int epfd, int ends[NPIPES][2])
+{
+    for (int i = 0; i < NPIPES; i++) {
+        close(ends[i][0]);
+        close(ends[i][1]);
+    }
+    close(epfd);
+}
+
+/* More pipes are ready than the wait has room for. Those in @special are
+ * reported once each, and the others take turns.
+ */
+static bool pipes_take_turns(uint32_t special, uint32_t flags)
+{
+    enum { ROUNDS = 3 };
+    int ends[NPIPES][2], seen[NPIPES];
+    int epfd = epoll_of_pipes(ends, special, flags);
+    bool ok = epfd >= 0 && take_events(epfd, ends, NPIPES, -1, seen);
+    int nplain = 0;
+    for (int i = 0; i < NPIPES; i++) {
+        ok = ok && seen[i] == 1;
+        nplain += !(special & 1U << i);
+    }
+    ok = ok && take_events(epfd, ends, ROUNDS * nplain, -1, seen);
+    for (int i = 0; i < NPIPES; i++)
+        ok = ok && seen[i] == (special & 1U << i ? 0 : ROUNDS);
+    struct epoll_event out;
+    ok = ok && (nplain || epoll_wait(epfd, &out, 1, 50) == 0);
+    close_pipes(epfd, ends);
+    return ok;
+}
+
+static void test_turns(void)
+{
+    TEST("ready fds take turns, and an EPOLLET one is not lost");
+    EXPECT_TRUE(pipes_take_turns(1U << 3, EPOLLET), "a pipe was left out");
+    TEST("ready fds take turns, and an EPOLLONESHOT one is not lost");
+    EXPECT_TRUE(pipes_take_turns(1U << 3, EPOLLONESHOT), "a pipe was left out");
+    TEST("each of several EPOLLET fds is reported once");
+    EXPECT_TRUE(pipes_take_turns(0x1f, EPOLLET), "one was lost or came twice");
+    TEST("each of several EPOLLONESHOT fds is reported once");
+    EXPECT_TRUE(pipes_take_turns(0x1f, EPOLLONESHOT),
+                "one was lost or came twice");
+
+    /* Linux reports each of them every fifth time. Here the busy one can come
+     * up to twice as often, but none is left out.
+     */
+    TEST("a busy EPOLLET fd does not keep the others waiting");
+    int ends[NPIPES][2], seen[NPIPES];
+    int epfd = epoll_of_pipes(ends, 1, EPOLLET);
+    bool ok = epfd >= 0 && take_events(epfd, ends, 24, 0, seen);
+    for (int i = 0; i < NPIPES; i++)
+        ok = ok && seen[i] >= 4;
+    EXPECT_TRUE(ok, "they did not take turns");
+    close_pipes(epfd, ends);
+
+    /* The event that did not fit is looked at again before it is reported. */
+    TEST("an event that did not fit and is over is not reported");
+    epfd = epoll_of_pipes(ends, 0x1f, EPOLLET);
+    ok = epfd >= 0 && take_events(epfd, ends, 1, -1, seen);
+    char byte;
+    for (int i = 0; i < NPIPES; i++)
+        ok = ok && (seen[i] || read(ends[i][0], &byte, 1) == 1);
+    struct epoll_event out;
+    EXPECT_TRUE(ok && epoll_wait(epfd, &out, 1, 50) == 0, "it was reported");
+    close_pipes(epfd, ends);
+}
+
+static int hung_up_master(void)
+{
+    int master = posix_openpt(O_RDWR | O_NOCTTY);
+    if (master < 0 || grantpt(master) < 0 || unlockpt(master) < 0)
+        return -1;
+    int slave = open(ptsname(master), O_RDWR | O_NOCTTY);
+    return close(slave) == 0 ? master : -1;
+}
+
+/* What kqueue does not report takes turns too: a terminal whose other side is
+ * closed, and /dev/random. With @npipes ready pipes in the way, wait until each
+ * of the @nmore others was reported twice.
+ */
+static bool others_take_turns(int npipes, int room, int waits)
+{
+    enum { NMORE = 4, MAX_PIPES = 300, MAX_ROOM = 128 };
+    static struct epoll_event out[MAX_ROOM];
+    static int ends[MAX_PIPES][2];
+    int more[NMORE] = {hung_up_master(), hung_up_master(), hung_up_master(),
+                       open("/dev/random", O_RDONLY)};
+    int seen[NMORE] = {0}, epfd = epoll_create1(0), made = 0;
+    bool ok = epfd >= 0;
+    for (; ok && made < npipes; made++) {
+        struct epoll_event ev = {.events = EPOLLIN, .data.u32 = NMORE};
+        ok = pipe(ends[made]) == 0 && write(ends[made][1], "x", 1) == 1 &&
+             epoll_ctl(epfd, EPOLL_CTL_ADD, ends[made][0], &ev) == 0;
+    }
+    for (uint32_t i = 0; i < NMORE; i++) {
+        struct epoll_event ev = {.events = EPOLLIN, .data.u32 = i};
+        ok = ok && epoll_ctl(epfd, EPOLL_CTL_ADD, more[i], &ev) == 0;
+    }
+    for (int i = 0; ok && i < waits; i++) {
+        int n = epoll_wait(epfd, out, room, 1000);
+        ok = n > 0;
+        for (int k = 0; k < n; k++)
+            if (out[k].data.u32 < NMORE)
+                seen[out[k].data.u32]++;
+    }
+    for (int i = 0; i < NMORE; i++) {
+        ok = ok && seen[i] >= 2;
+        close(more[i]);
+    }
+    for (int i = 0; i < made; i++) {
+        close(ends[i][0]);
+        close(ends[i][1]);
+    }
+    close(epfd);
+    return ok;
+}
+
+/* Another thread drops EPOLLOUT from a socket's registration while a wait that
+ * has no room for the event looks at it.
+ */
+static atomic_bool mod_stop;
+
+static void *wait_loop(void *arg)
+{
+    struct epoll_event out[5];
+    while (!atomic_load(&mod_stop))
+        epoll_wait(*(int *) arg, out, 5, 1);
+    return NULL;
+}
+
+static void test_mod_during_wait(void)
+{
+    enum { NREADY = 6, WRITES = 5 };
+    int epfd = epoll_create1(0), pair[2], ends[NREADY][2], stray = 0;
+    bool ok = socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, pair) == 0;
+    TEST("EPOLL_CTL_MOD during a wait drops a direction for good");
+    for (int i = 0; i < NREADY; i++) {
+        struct epoll_event ev = {.events = EPOLLIN, .data.fd = -1};
+        ok = ok && pipe(ends[i]) == 0 && write(ends[i][1], "x", 1) == 1 &&
+             epoll_ctl(epfd, EPOLL_CTL_ADD, ends[i][0], &ev) == 0;
+    }
+    time_t end = time(NULL) + 4;
+    while (ok && !stray && time(NULL) < end) {
+        struct epoll_event both = {.events = EPOLLIN | EPOLLOUT | EPOLLET,
+                                   .data.fd = pair[0]};
+        struct epoll_event in = {.events = EPOLLIN | EPOLLET,
+                                 .data.fd = pair[0]};
+        pthread_t thread;
+        atomic_store(&mod_stop, false);
+        ok = epoll_ctl(epfd, EPOLL_CTL_ADD, pair[0], &in) == 0 &&
+             pthread_create(&thread, NULL, wait_loop, &epfd) == 0;
+        for (int i = 0; ok && i < 100; i++)
+            ok = epoll_ctl(epfd, EPOLL_CTL_MOD, pair[0], &both) == 0 &&
+                 epoll_ctl(epfd, EPOLL_CTL_MOD, pair[0], &in) == 0;
+        atomic_store(&mod_stop, true);
+        if (ok)
+            pthread_join(thread, NULL);
+        for (int i = 0; ok && i < WRITES; i++) {
+            struct epoll_event out[NREADY + 1];
+            char byte;
+            ok = write(pair[0], "x", 1) == 1 && read(pair[1], &byte, 1) == 1;
+            int n = epoll_wait(epfd, out, NREADY + 1, 0);
+            for (int k = 0; k < n; k++)
+                stray += out[k].data.fd == pair[0] && out[k].events & EPOLLOUT;
+        }
+        ok = ok && epoll_ctl(epfd, EPOLL_CTL_DEL, pair[0], NULL) == 0;
+    }
+    EXPECT_TRUE(ok && !stray, "it still reports EPOLLOUT, or a call failed");
+    for (int i = 0; i < NREADY; i++) {
+        close(ends[i][0]);
+        close(ends[i][1]);
+    }
+    close(pair[0]);
+    close(pair[1]);
+    close(epfd);
+}
+
+static void test_other_turns(void)
+{
+    TEST("hung-up terminals and /dev/random take turns");
+    EXPECT_TRUE(others_take_turns(1, 1, 20), "one was left out");
+    TEST("300 ready pipes do not keep them waiting");
+    EXPECT_TRUE(others_take_turns(300, 128, 20), "one was left out");
+}
+
 static void test_oneshot_rearm(void)
 {
     /* Test EPOLLONESHOT + EPOLL_CTL_MOD re-arm This is the critical test: after
@@ -696,6 +932,9 @@ int main(void)
     test_write_masks();
     test_ctl_mod_del();
     test_wait_basics();
+    test_turns();
+    test_other_turns();
+    test_mod_during_wait();
     test_oneshot_rearm();
     test_ctl_validation();
 

@@ -902,6 +902,7 @@ int64_t sys_connect(guest_t *g, int fd, uint64_t addr_gva, uint32_t addrlen)
          * installed rather than the source.
          */
         fd_alias_spec_t spec = fd_alias_of(-1, &snap);
+        spec.linux_flags |= snap.linux_flags & LINUX_O_CLOEXEC;
         int alloc_rc = fd_alloc_alias_at(&spec, fd, FD_SOCKET, pair[0],
                                          absock_unregister_fd, NULL);
         if (alloc_rc < 0) {
@@ -910,7 +911,6 @@ int64_t sys_connect(guest_t *g, int fd, uint64_t addr_gva, uint32_t addrlen)
             host_fd_ref_close(&host_ref);
             return -LINUX_EMFILE;
         }
-        fd_table[fd].linux_flags = snap.linux_flags;
         net_socket_cache_init_defaults(fd, LINUX_AF_UNIX, cached_type);
 
         if (rosettad_start_handler(pair[1], pair[0]) < 0) {

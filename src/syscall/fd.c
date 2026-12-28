@@ -758,12 +758,12 @@ int eventfd_dup_fd(int src_fd,
         &spec, fixed_slot ? fixed_guest_fd : -1, min_guest_fd, FD_EVENTFD,
         new_host_fd, eventfd_close, NULL);
     if (new_guest_fd < 0) {
+        int saved_errno = errno;
         close(new_host_fd);
         pthread_mutex_lock(&sfd_lock);
         eventfd_release_ref_locked(slot);
         pthread_mutex_unlock(&sfd_lock);
-        if (fixed_slot)
-            errno = EBADF;
+        errno = saved_errno;
         return -1;
     }
 

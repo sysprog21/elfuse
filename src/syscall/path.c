@@ -28,6 +28,7 @@
 #include "syscall/internal.h" /* host_dirfd_ref_open */
 #include "syscall/path.h"
 #include "syscall/proc.h"
+#include "syscall/render.h"
 
 #define PROC_PATH_COMPONENTS_MAX (LINUX_PATH_MAX / 2)
 
@@ -46,6 +47,16 @@ bool path_prefix_match(const char *path, const char *prefix, size_t plen)
  */
 #define SYSFS_PREFIX "/sys"
 #define DEV_USB_PREFIX "/dev/bus"
+
+bool path_in_scratch_tree(const char *path)
+{
+    return path_prefix_match(path, SYSFS_PREFIX, sizeof(SYSFS_PREFIX) - 1) ||
+           path_prefix_match(path, DEV_USB_PREFIX,
+                             sizeof(DEV_USB_PREFIX) - 1) ||
+           (render_available() &&
+            path_prefix_match(path, RENDER_DEV_DIR,
+                              sizeof(RENDER_DEV_DIR) - 1));
+}
 
 static size_t bare_len(const char *path)
 {
@@ -241,9 +252,7 @@ bool path_might_use_stat_intercept(const char *path)
         return true;
     if (fuse_path_matches_mount(path))
         return true;
-    if (path_prefix_match(path, SYSFS_PREFIX, sizeof(SYSFS_PREFIX) - 1))
-        return true;
-    if (path_prefix_match(path, DEV_USB_PREFIX, sizeof(DEV_USB_PREFIX) - 1))
+    if (path_in_scratch_tree(path))
         return true;
 
     /* Synthesized on open, so it has to exist for stat too. */
@@ -462,8 +471,11 @@ int path_fd_magiclink_guest_fd(const char *path)
  * the host file behind it, so those keep the path form and the intercepts that
  * go with it.
  */
-static inline bool magiclink_type_acts_on_host_fd(int type)
+static inline bool magiclink_acts_on_host_fd(const fd_entry_t *snap)
 {
+    int type = snap->type;
+    if (render_fd_type(snap) != FD_CLOSED)
+        return false;
     return type == FD_REGULAR || type == FD_DIR || type == FD_PATH ||
            type == FD_STDIO;
 }
@@ -497,7 +509,7 @@ int path_fd_magiclink_open(const char *path,
     if (thread_is_single_active()) {
         if (!fd_snapshot(fd, &snap) || snap.host_fd < 0)
             return -1;
-        if (!magiclink_type_acts_on_host_fd(snap.type))
+        if (!magiclink_acts_on_host_fd(&snap))
             return -1;
         ref->fd = snap.host_fd;
         if (snap_out)
@@ -508,7 +520,7 @@ int path_fd_magiclink_open(const char *path,
     int host_fd = fd_host_ref_acquire(fd, &snap, &ref->lifetime);
     if (host_fd < 0)
         return -1;
-    if (!magiclink_type_acts_on_host_fd(snap.type)) {
+    if (!magiclink_acts_on_host_fd(&snap)) {
         host_fd_ref_close(ref);
         return -1;
     }
@@ -809,10 +821,33 @@ static int path_rewrite_dev_climb(path_translation_t *tx,
     return 0;
 }
 
-/* Rewrite a /dev/bus or /sys/bus/usb path into the canonical guest spelling of
- * where it lands, in tx->guest_buf, before anything decides whose name it is.
- * The /dev/bus climb runs first because a climb can land in /sys. @flags and
- * @walk are as for path_rewrite_dev_climb.
+/* Rewrite a name that leaves /dev/dri by its first component. That directory
+ * exists only here, so no other layer can apply the '..'. One after the node or
+ * an absent name stays, and fails the walk there.
+ *
+ * Returns whether the name changed.
+ */
+static bool path_rewrite_dri_climb(path_translation_t *tx)
+{
+    static const char climb[] = RENDER_DEV_DIR "/..";
+    if (!render_available() ||
+        !path_prefix_match(tx->guest_path, climb, sizeof(climb) - 1))
+        return false;
+    const char *rest = tx->guest_path + sizeof(climb) - 1;
+    rest += strspn(rest, "/");
+    char resolved[LINUX_PATH_MAX];
+    snprintf(resolved, sizeof(resolved), "/dev/%s", *rest ? rest : ".");
+    str_copy_trunc(tx->guest_buf, resolved, sizeof(tx->guest_buf));
+    tx->guest_path = tx->guest_buf;
+    tx->intercept_path = tx->guest_buf;
+    return true;
+}
+
+/* Rewrite a /dev/bus, /dev/dri or /sys/bus/usb path into the canonical guest
+ * spelling of where it lands, in tx->guest_buf, before anything decides whose
+ * name it is. The /dev climbs run first because a climb can land in /sys, and
+ * again after each other because one can land in the other's directory. @flags
+ * and @walk are as for path_rewrite_dev_climb.
  *
  * Returns 0, or -1 with errno set.
  */
@@ -820,8 +855,10 @@ static int path_rewrite_usb_aliases(path_translation_t *tx,
                                     unsigned int flags,
                                     path_walk_t *walk)
 {
-    if (path_rewrite_dev_climb(tx, flags, walk) < 0)
-        return -1;
+    do {
+        if (path_rewrite_dev_climb(tx, flags, walk) < 0)
+            return -1;
+    } while (path_rewrite_dri_climb(tx));
 
     /* A /sys walk that passes through one of the synthetic USB `subsystem`
      * symlinks is rewritten to the canonical guest spelling of where it lands,
@@ -1744,7 +1781,7 @@ static int resolve_proc_cwd_path(const char *path, char *out, size_t outsz)
      */
     int rc = 0;
     if (!strncmp(view.path, "/proc", 5) || !strncmp(view.path, "/dev/pts", 8) ||
-        !strncmp(view.path, "/sys", 4) || !strncmp(view.path, "/dev/bus", 8))
+        path_in_scratch_tree(view.path))
         rc = path_rebuild_under(view.path, path, out, outsz) < 0 ? -1 : 1;
 
     proc_release_cwd_view(&view);

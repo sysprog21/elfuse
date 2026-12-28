@@ -20,7 +20,7 @@
 /* Fork IPC protocol identity. Bump this whenever the header layout or ordered
  * fork payload changes incompatibly.
  */
-#define FORK_IPC_PROTOCOL_MAGIC 0x454C4659U /* "ELFY" */
+#define FORK_IPC_PROTOCOL_MAGIC 0x454C4743U /* "ELGC" */
 
 #define IPC_MAGIC_HEADER FORK_IPC_PROTOCOL_MAGIC
 #define IPC_MAGIC_SENTINEL 0x454C4F4BU /* "ELOK" */
@@ -123,10 +123,14 @@ typedef struct {
      * on the far side: the child holds the descriptor, not the guest path the
      * parent classified it from. image_copy likewise: the child cannot tell the
      * copy from a file the guest named the same. So does proc_identity, which
-     * holds the parent's ids.
+     * holds the parent's ids. Nor can the child ask the render node whether a
+     * dma-buf is unmappable, because it does not inherit the node's open and
+     * its list of blobs.
      */
     int32_t foreign_description, nonblock_owned, path_poll_capable, image_copy;
     proc_identity_t proc_identity;
+    int32_t unmappable;
+    uint64_t dmabuf_size;
     char proc_path[FD_VIRTUAL_PATH_MAX];
 
     /* FD_PIDFD only: the target a pidfd names lives in the parent's registry,

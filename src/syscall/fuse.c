@@ -247,6 +247,14 @@ typedef struct {
 #define FUSE_MAX_OPEN_FILES 128
 #define FUSE_MAX_PENDING 128
 
+/* Each live /dev/fuse session keeps one host descriptor outside the guest fd
+ * table: the write end of its notify pipe (the read end backs the guest fd).
+ * Cap live sessions at half of HOST_FD_RESERVE so a guest cannot consume the
+ * plumbing reserve and starve internal pipes and fork IPC with EMFILE. A dead
+ * session closes notify_wr in fuse_fd_cleanup and stops counting at once.
+ */
+#define FUSE_MAX_SESSIONS (HOST_FD_RESERVE / 2)
+
 /* Per-session capacity for held lookup references. Sized for recursive
  * directory walks (ls -R style) without pushing the per-session struct into
  * multi-page territory; node_refs at this cap is ~96 KiB, kept off the stack.
@@ -417,6 +425,7 @@ static fuse_file_t fuse_files[FUSE_MAX_OPEN_FILES];
 static fuse_dev_binding_t fuse_dev_bindings[FD_TABLE_SIZE];
 static fuse_file_binding_t fuse_file_bindings[FD_TABLE_SIZE];
 static int fuse_next_mount_id = 100;
+static int fuse_live_sessions; /* sessions holding notify_wr, under fuse_lock */
 
 static const char *skip_slashes(const char *s)
 {
@@ -589,6 +598,20 @@ static void fuse_session_get_locked(fuse_session_t *session)
     session->refcount++;
 }
 
+/* Close the notify pipe write end, dropping the session's one host descriptor
+ * outside the guest fd table. Caller holds fuse_lock (and, when called from a
+ * teardown path, session->lock so a concurrent queue cannot write).
+ */
+static void fuse_session_close_notify_locked(fuse_session_t *session)
+{
+    if (session->notify_wr < 0)
+        return;
+    close(session->notify_wr);
+    session->notify_wr = -1;
+    if (fuse_live_sessions > 0)
+        fuse_live_sessions--;
+}
+
 /* Drop a session reference under fuse_lock. The last one destroys the
  * synchronization primitives and frees the session. Callers must not hold
  * session->lock.
@@ -609,8 +632,7 @@ static void fuse_session_put_locked(fuse_session_t *session)
 {
     if (--session->refcount > 0)
         return;
-    if (session->notify_wr >= 0)
-        close(session->notify_wr);
+    fuse_session_close_notify_locked(session);
     free(session->refs);
     pthread_mutex_destroy(&session->lock);
     pthread_cond_destroy(&session->queue_cond);
@@ -1511,6 +1533,12 @@ static void fuse_fd_cleanup(int guest_fd)
      */
     free(session->refs);
     session->refs = NULL;
+
+    /* Nothing can queue against a dead daemon, so drop its notify pipe write
+     * end now instead of charging a host descriptor for every held file until
+     * the session core is freed.
+     */
+    fuse_session_close_notify_locked(session);
     pthread_mutex_unlock(&session->lock);
 
     /* Wake any file slots blocked on io_in_progress; their owners will see the
@@ -1551,6 +1579,7 @@ void fuse_init(void)
     memset(fuse_dev_bindings, 0, sizeof(fuse_dev_bindings));
     memset(fuse_file_bindings, 0, sizeof(fuse_file_bindings));
     fuse_next_mount_id = 100;
+    fuse_live_sessions = 0;
     pthread_mutex_unlock(&fuse_lock);
     fd_register_cleanup(FD_FUSE_DEV, fuse_fd_cleanup);
     fd_register_cleanup(FD_FUSE_FILE, fuse_fd_cleanup);
@@ -1601,6 +1630,19 @@ int fuse_proc_open(int linux_flags)
     fcntl(notify_pipe[1], F_SETFL, O_NONBLOCK);
     fcntl(notify_pipe[0], F_SETFD, FD_CLOEXEC);
     fcntl(notify_pipe[1], F_SETFD, FD_CLOEXEC);
+    pthread_mutex_lock(&fuse_lock);
+    if (fuse_live_sessions >= FUSE_MAX_SESSIONS) {
+        pthread_mutex_unlock(&fuse_lock);
+        close(notify_pipe[0]);
+        close(notify_pipe[1]);
+        pthread_mutex_lock(&fuse_lock);
+        fuse_session_put_locked(session);
+        pthread_mutex_unlock(&fuse_lock);
+        errno = ENFILE;
+        return -1;
+    }
+    fuse_live_sessions++;
+    pthread_mutex_unlock(&fuse_lock);
     session->notify_wr = notify_pipe[1];
 
     int guest_fd = fd_alloc(FD_FUSE_DEV, notify_pipe[0], fuse_fd_cleanup);
@@ -1792,8 +1834,13 @@ int64_t sys_mount(guest_t *g,
     int init_rc = fuse_send_init_locked(session);
     pthread_mutex_unlock(&session->lock);
     pthread_mutex_lock(&fuse_lock);
-    if (init_rc < 0 && mount->used && mount->session == session &&
-        mount->mount_id == mount_id)
+
+    /* A concurrent close of /dev/fuse tombstones mount->session to NULL before
+     * the INIT wait returns -ENOTCONN. mount_id only increases, so it alone
+     * proves the slot is still this mount; fuse_uninstall_mount_locked copes
+     * with the NULL session.
+     */
+    if (init_rc < 0 && mount->used && mount->mount_id == mount_id)
         fuse_uninstall_mount_locked(mount);
     fuse_session_put_locked(session);
     pthread_mutex_unlock(&fuse_lock);

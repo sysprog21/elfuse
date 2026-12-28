@@ -12,6 +12,9 @@
  *           mount and keep that fd, then close /dev/fuse to simulate the
  *           daemon exiting. Every round has to succeed, and a read on the old
  *           file has to report ENOTCONN instead of reaching the dead daemon.
+ *           Mount directories are created under ELFUSE_FUSE_SESSION_SCRATCH
+ *           (the make recipe removes that tree); they cannot be rmdir'd from
+ *           the guest because a closed mount path stays a tombstone.
  *   fdtable The guest descriptor table is full, so opening /dev/fuse has to
  *           fail with EMFILE, the errno the descriptor allocator set, not
  * EPERM.
@@ -38,8 +41,8 @@ static int failures;
 
 struct round_ctx {
     int fusefd;
-    char mount_dir[64];
-    char good_path[96];
+    char mount_dir[256];
+    char good_path[288];
 };
 
 static void die(const char *msg)
@@ -245,14 +248,15 @@ static void run_rounds(void)
     int held[ROUNDS];
     int lookup_fd[ROUNDS];
     struct round_ctx ctx[ROUNDS];
-    int made = 0;
     int done = 0;
+    const char *scratch = getenv("ELFUSE_FUSE_SESSION_SCRATCH");
+    if (!scratch || !scratch[0])
+        scratch = "/tmp";
     for (int r = 0; r < ROUNDS; r++) {
         snprintf(ctx[r].mount_dir, sizeof(ctx[r].mount_dir),
-                 "/tmp/elfuse-fuse-session-%d-XXXXXX", r + 1);
+                 "%s/elfuse-fuse-session-%d-XXXXXX", scratch, r + 1);
         if (!mkdtemp(ctx[r].mount_dir))
             die("mkdtemp");
-        made++;
         snprintf(ctx[r].good_path, sizeof(ctx[r].good_path), "%s/%s",
                  ctx[r].mount_dir, good_name);
         pthread_t daemon;
@@ -277,7 +281,6 @@ static void run_rounds(void)
             close(fusefd);
             pthread_join(daemon, NULL);
             close(file_fd);
-            rmdir(ctx[r].mount_dir);
             break;
         }
         char buf[64];
@@ -304,18 +307,11 @@ static void run_rounds(void)
                     r + 1, nr, errno);
             failures++;
         }
-        if (rmdir(ctx[r].mount_dir) < 0) {
-            fprintf(stderr, "round %d: rmdir failed errno=%d (%s)\n", r + 1,
-                    errno, strerror(errno));
-            failures++;
-        }
     }
     for (int r = 0; r < done; r++) {
         close(held[r]);
         close(lookup_fd[r]);
     }
-    for (int r = 0; r < made; r++)
-        rmdir(ctx[r].mount_dir);
 }
 
 int main(void)

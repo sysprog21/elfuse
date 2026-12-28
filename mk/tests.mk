@@ -2497,7 +2497,10 @@ test-fuse-open-lock: $(ELFUSE_BIN) $(TEST_DIR)/test-fuse-open-lock
 # fills the guest descriptor table and checks the open(/dev/fuse) failure is
 # the EMFILE from the descriptor allocator, not the EPERM a bare -1 gave.
 test-fuse-session-reuse: $(ELFUSE_BIN) $(TEST_DIR)/test-fuse-session-reuse
-	$(ELFUSE_BIN) $(TEST_DIR)/test-fuse-session-reuse
+	@tmpdir=$$(mktemp -d); \
+	trap 'rm -rf "$$tmpdir"' EXIT; \
+	ELFUSE_FUSE_SESSION_SCRATCH="$$tmpdir" \
+		$(ELFUSE_BIN) $(TEST_DIR)/test-fuse-session-reuse
 ## A SIGCHLD decided at the child's exit or at a kill survives a late drain, and
 ## a reaped child stays reaped
 # ELFUSE_SIGNAL_DRAIN_DELAY_US keeps the record undrained until the test, 100

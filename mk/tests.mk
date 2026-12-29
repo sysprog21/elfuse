@@ -1492,7 +1492,9 @@ test-gdbstub: $(ELFUSE_BIN) $(TEST_DIR)/test-hello $(BUILD_DIR)/test-gdbstub-hos
 
 ## Run Rosetta CLI gating regressions without requiring Rosetta runtime support
 test-rosetta-cli: $(ELFUSE_BIN)
-	@bash tests/test-rosetta-cli.sh $(ELFUSE_BIN)
+	@CROSS_COMPILE="$(CROSS_COMPILE)" \
+		MATRIX_ROSETTA_TRANSLATOR="$(MATRIX_ROSETTA_TRANSLATOR)" \
+		bash tests/test-rosetta-cli.sh $(ELFUSE_BIN)
 
 ## Smoke test x86_64 statics through Rosetta. Requires Rosetta-for-Linux
 ## installed on the host and the Alpine x86_64 fixture tree staged via

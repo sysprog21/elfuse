@@ -489,6 +489,13 @@ Run a single mode with `bash tests/test-matrix.sh elfuse-aarch64`,
 `bash tests/test-matrix.sh qemu-aarch64`, or
 `bash tests/test-matrix.sh elfuse-x86_64`; `all` runs all three back-to-back.
 
+For `test-tier-a`, the `elfuse-aarch64` lane uses `xcrun clang` and
+`codesign` to build a host probe in its temporary directory, even with
+prebuilt guests. The probe reads ACTLR_EL1 on a fresh HVF vCPU. Exit 0
+requires `SET DEFAULT` to succeed. Exit 2 means the read failed, so the
+matrix passes `--actlr-unreadable` to require `EINVAL`. Any other status
+or timeout fails the case.
+
 Fixture handling is self-contained:
 
 - On first use, `tests/fetch-fixtures.sh` downloads the required Alpine
@@ -521,10 +528,20 @@ Eight sub-suites contribute to the 79-pass floor for the
 that floor. The runner also counts newer cases and the execfd, madvise,
 msync and mremap suites in its final result.
 
-- `tests/test-rosetta-cli.sh` (4): `rosetta-disabled-flag`,
+- `tests/test-rosetta-cli.sh` (4 baseline, 7 total): `rosetta-disabled-flag`,
   `rosetta-disabled-env`, `rosetta-gdb`, `rosetta-default` --
   command-line gating of the translator path (opt-out flag, env
   override, `--gdb` rejection, install-hint surface).
+  The three TSO cases run outside the shared floor. They skip for a missing
+  translator, exit 1 with a known Rosetta error or an allocator abort in
+  `VMAllocationTracker`. `disabled-tso` checks the default memory model and
+  `required-tso` checks TSO readback. An unreadable ACTLR_EL1 at entry skips
+  `required-tso` and `tso-exec`. A failed write or readback fails the test.
+  `tso-exec` checks `prctl` on the main thread, a worker and a fork child
+  across architecture changes. It uses the vendored x86-64 fixture and
+  skips if the AArch64 Linux compiler (`CROSS_COMPILE` prefix) is absent
+  or cannot link a static pthread program. Once that check passes, a
+  failure to build the probe fails the test.
 
 - `tests/test-rosetta-failure-modes.sh` (3): `no-rosetta-flag`,
   `no-rosetta-env`, `gdb-x86_64` -- command-line rejection paths.
@@ -621,7 +638,8 @@ msync and mremap suites in its final result.
   empty, so without the mark the test passes even when `guest_reset` does not
   clear the kbuf.
 
-The baseline requires at least 79 passes and zero failures.
+With the Rosetta Linux translator and x86_64 fixtures installed, the
+baseline requires at least 79 passes and zero failures.
 
 ### Per-Host Baseline Capture
 
@@ -637,9 +655,8 @@ different paths under different IPA widths:
   on M5. An Apple M5 with the x86-64 fixtures and an AArch64 cross-compiler
   passed all 87 cases. This class uses the same 79-pass floor.
 
-- `apple-unknown`: fallback for SoC brand strings the detector does
-  not recognise. Inherits the M1/M2 numbers and triggers a one-line
-  warning so a new SoC does not silently graft onto an existing row.
+- `apple-unknown` inherits the M1/M2 numbers. The runner warns when
+  it encounters a SoC brand string it does not recognize.
 
 Class detection reads `sysctl -n machdep.cpu.brand_string` and matches
 against `Apple M1`/`Apple M2` (M1/M2) and `Apple M3`/`Apple M4`/`Apple

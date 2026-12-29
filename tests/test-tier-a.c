@@ -10,6 +10,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -253,6 +254,37 @@ static void test_munlockall(void)
 #define PR_SET_VMA 0x53564d41
 #define PR_SET_VMA_ANON_NAME 0
 #endif
+
+/* Asahi Linux extensions are absent from the mainline headers. */
+#ifndef PR_SET_MEM_MODEL
+#define PR_SET_MEM_MODEL 0x4d4d444c
+#define PR_GET_MEM_MODEL 0x6d4d444c
+#define PR_SET_MEM_MODEL_DEFAULT 0UL
+#define PR_SET_MEM_MODEL_TSO 1UL
+#endif
+
+static void test_prctl_mem_model(bool actlr_unreadable)
+{
+    TEST("prctl native SET DEFAULT");
+    int rc = prctl(PR_SET_MEM_MODEL, PR_SET_MEM_MODEL_DEFAULT, 0UL, 0UL, 0UL);
+    if (actlr_unreadable)
+        EXPECT_ERRNO(rc, EINVAL, "cannot verify an unreadable register");
+    else
+        EXPECT_EQ(rc, 0, "cannot select default ordering");
+    TEST("prctl native SET TSO");
+    EXPECT_ERRNO(prctl(PR_SET_MEM_MODEL, PR_SET_MEM_MODEL_TSO, 0UL, 0UL, 0UL),
+                 EINVAL, "unexpected native TSO support");
+    TEST("prctl SET extra argument");
+    EXPECT_ERRNO(
+        prctl(PR_SET_MEM_MODEL, PR_SET_MEM_MODEL_DEFAULT, 1UL, 0UL, 0UL),
+        EINVAL, "SET accepted a nonzero argument");
+    TEST("prctl GET extra argument");
+    EXPECT_ERRNO(prctl(PR_GET_MEM_MODEL, 1UL, 0UL, 0UL, 0UL), EINVAL,
+                 "GET accepted a nonzero argument");
+    TEST("prctl native GET");
+    EXPECT_EQ(prctl(PR_GET_MEM_MODEL, 0UL, 0UL, 0UL, 0UL),
+              PR_SET_MEM_MODEL_DEFAULT, "expected default ordering");
+}
 
 static void test_prctl_child_subreaper(void)
 {
@@ -517,7 +549,7 @@ static void test_at_secure_present(void)
     }
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
     printf("test-tier-a: Tier A compatibility tests\n\n");
 
@@ -537,6 +569,7 @@ int main(void)
     test_munlockall();
 
     /* prctl extensions */
+    test_prctl_mem_model(argc == 2 && !strcmp(argv[1], "--actlr-unreadable"));
     test_prctl_child_subreaper();
     test_prctl_capbset_read();
     test_prctl_capbset_read_invalid();

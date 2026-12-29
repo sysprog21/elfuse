@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# Shared test limits derived from the runtime's capacity header.
+# Shared test configuration and limits derived from the runtime's header.
 #
 # Copyright 2026 elfuse contributors
 # SPDX-License-Identifier: Apache-2.0
@@ -36,6 +36,17 @@ _test_config_default_host_nofile=$((ELFUSE_FD_TABLE_SIZE + ELFUSE_HOST_FD_RESERV
 : "${ELFUSE_HOST_NOFILE_MIN:=$_test_config_default_host_nofile}"
 
 export ELFUSE_FD_TABLE_SIZE ELFUSE_HOST_FD_RESERVE ELFUSE_HOST_NOFILE_MIN
+
+# Older guest bundles predate test-exec-simd. Match only the selected bundle or
+# the build/bin tree detected by make. A source build stays strict even when its
+# path is spelled differently.
+elfuse_prebuilt_tests()
+{
+    local dir="$1" bundle="${GUEST_TEST_BINARIES:-}"
+    [[ -f "$dir/test-hello" && ! "$dir" -ef "$_test_config_root/build" ]] || return 1
+    [[ "$dir" -ef "$_test_config_root/build/bin" ||
+        (-n "$bundle" && ("$dir" -ef "$bundle" || "$dir" -ef "$bundle/bin")) ]]
+}
 
 # Resolve a manifest annotation such as host_nofile=elfuse-minimum. Numeric
 # values are accepted for future tests that need a different explicit limit.

@@ -64,7 +64,7 @@ NATIVE_TESTS := tests/test-multi-vcpu.c tests/test-rwx.c \
                 tests/test-casefold-host.c \
                 tests/test-casefold-walk-host.c \
                 tests/test-absock-names-host.c \
-                tests/probe-volume-naming.c \
+                tests/probe-afp.c tests/probe-volume-naming.c \
                 tests/bench-calib.c \
                 tests/test-dynamic-array-host.c \
                 tests/test-string-builder-host.c \
@@ -88,6 +88,8 @@ ROSETTA_X86_64_SRCS := $(wildcard tests/x86_64-glibc-*.c tests/x86_64-rosetta-*.
 
 ifdef GUEST_TEST_BINARIES
   TEST_DIR  := $(GUEST_TEST_BINARIES)/bin
+  # The matrix takes the binary directory itself, while make takes its parent.
+  MATRIX_TEST_ENV := GUEST_TEST_BINARIES="$(abspath $(TEST_DIR))"
   TEST_DEPS :=
   TEST_HELLO_DEP :=
   # A prebuilt tree predates test-env-dump, so the environment lanes of
@@ -97,7 +99,8 @@ else
   TEST_DIR  := $(BUILD_DIR)
   TEST_C_SRCS := $(filter-out $(NATIVE_TESTS) $(SPECIAL_TEST_SRCS) $(ROSETTA_X86_64_SRCS),$(wildcard tests/*.c))
   TEST_C_BINS := $(patsubst tests/%.c,$(BUILD_DIR)/%,$(TEST_C_SRCS))
-  TEST_DEPS := $(BUILD_DIR)/test-hello $(TEST_C_BINS) $(SPECIAL_TEST_BINS)
+  TEST_DEPS := $(BUILD_DIR)/test-hello $(BUILD_DIR)/test-exec-simd \
+               $(TEST_C_BINS) $(SPECIAL_TEST_BINS)
   TEST_HELLO_DEP := $(BUILD_DIR)/test-hello
   TEST_ENV_DEPS := $(BUILD_DIR)/test-env-dump $(BUILD_DIR)/test-cat
 endif

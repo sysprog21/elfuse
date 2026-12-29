@@ -64,6 +64,7 @@
 #include "runtime/procemu.h"
 #include "runtime/procemu-internal.h"
 #include "runtime/usb-sysfs.h"
+#include "core/afp.h"
 #include "core/rosetta.h"
 #include "runtime/thread.h"
 
@@ -2421,19 +2422,20 @@ static int proc_open_cpuinfo(void)
     char *buf = (bufsz <= sizeof(stackbuf)) ? stackbuf : malloc(bufsz);
     if (!buf)
         return -1;
+    const char *afp = guest_cpu_has_afp() ? " afp" : "";
     int off = 0;
     for (int i = 0; i < ncpu && off < (int) bufsz - 256; i++) {
-        off +=
-            snprintf(buf + off, bufsz - off,
-                     "processor\t: %d\n"
-                     "BogoMIPS\t: 48.00\n"
-                     "Features\t: fp asimd aes pmull sha1 sha2 crc32 atomics\n"
-                     "CPU implementer\t: 0x61\n"
-                     "CPU architecture: 8\n"
-                     "CPU variant\t: 0x1\n"
-                     "CPU part\t: 0x022\n"
-                     "CPU revision\t: 1\n\n",
-                     i);
+        off += snprintf(
+            buf + off, bufsz - off,
+            "processor\t: %d\n"
+            "BogoMIPS\t: 48.00\n"
+            "Features\t: fp asimd aes pmull sha1 sha2 crc32 atomics%s\n"
+            "CPU implementer\t: 0x61\n"
+            "CPU architecture: 8\n"
+            "CPU variant\t: 0x1\n"
+            "CPU part\t: 0x022\n"
+            "CPU revision\t: 1\n\n",
+            i, afp);
     }
     int fd = proc_synthetic_fd(buf, off);
     if (buf != stackbuf)

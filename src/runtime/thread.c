@@ -138,6 +138,24 @@ void thread_init(void)
     pthread_mutex_unlock(&thread_lock);
 }
 
+void thread_set_vcpu(thread_entry_t *t, hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit)
+{
+    t->vcpu = vcpu;
+    t->vcpu_valid = true;
+    t->vexit = vexit;
+
+    /* Without the offset, time.c cannot make a vDSO anchor on this vCPU. Log it
+     * here, once per vCPU, and not at each clock call that traps because of it.
+     */
+    hv_return_t r = hv_vcpu_get_vtimer_offset(vcpu, &t->vtimer_offset);
+    t->vtimer_offset_valid = r == HV_SUCCESS;
+    if (!t->vtimer_offset_valid)
+        log_debug(
+            "thread tid=%lld: hv_vcpu_get_vtimer_offset failed: %d, its clock "
+            "calls make no vDSO anchor",
+            (long long) thread_tid(t), (int) r);
+}
+
 void thread_register_main(hv_vcpu_t vcpu,
                           hv_vcpu_exit_t *vexit,
                           int64_t tid,
@@ -147,9 +165,7 @@ void thread_register_main(hv_vcpu_t vcpu,
 
     thread_entry_t *t = &thread_table[0];
     atomic_store_explicit(&t->guest_tid, tid, memory_order_relaxed);
-    t->vcpu = vcpu;
-    t->vcpu_valid = true;
-    t->vexit = vexit;
+    thread_set_vcpu(t, vcpu, vexit);
     t->host_thread = pthread_self();
     t->host_thread_needs_join = false; /* Never join the process main thread */
     t->clear_child_tid = 0;

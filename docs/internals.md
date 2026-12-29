@@ -184,7 +184,7 @@ Guest memory is identity-mapped (guest VA == guest IPA). Large areas use 2 MiB
 block descriptors by default; mappings that need mixed permissions are split
 to 4 KiB L3 pages (see [Page Table Splitting](#page-table-splitting)).
 
-Low, fixed addresses:
+Default low addresses for small images:
 
 ```
 0x00400000   - varies:       ELF LOAD segments (PIE_LOAD_BASE for ET_DYN)
@@ -201,7 +201,17 @@ Within-32-bit values are rendered with 8-digit padding; values that
 extend above 32 bits use 12-digit padding so a reader can tell the
 range class at a glance.
 
-An ET_EXEC that lies between `MMAP_RX_INITIAL_END` and `MMAP_BASE` (box64
+Rosetta reserves the full span of a fixed x86-64 executable, including
+holes between segments. If it overlaps the heap, stack or either mmap seed,
+the heap starts at the next 2 MiB boundary at or above the image end.
+The stack and RX floor move by the same amount. RW stays at 8 GiB when
+the RX seed fits below it. Otherwise RW shifts too, or splits the remaining
+space with RX when the usual spacing would exceed the slab. A fixed image
+wholly above the slab keeps the default layout. Fork restores the resulting
+floors. The region-copy fallback uses each mapping's backing address and
+skips untouched anonymous reservations in both layouts.
+
+A native ET_EXEC that lies between `MMAP_RX_INITIAL_END` and `MMAP_BASE` (box64
 links at `0x34800000`) gets a second layout, so the range below it stays free
 for the fixed-address images it maps there: the heap starts on the page after
 the image, and the 8 MiB stack ends at `MMAP_BASE`. Linux without address
@@ -273,8 +283,8 @@ entries. Whole-block permission changes are done in place without splitting.
 
 `mmap` itself uses a gap-finding allocator that walks the sorted region array
 to find free address space. `PROT_EXEC` requests go to the RX region
-(`MMAP_RX_BASE = 0x10000000`); other requests go to the RW region
-(`MMAP_BASE = 0x200000000`). Address hints are honored when possible. This
+(default `MMAP_RX_BASE = 0x10000000`); other requests go to the RW region
+(default `MMAP_BASE = 0x200000000`). Address hints are honored when possible. This
 arrangement makes `.text` and `.data` land in different 2 MiB blocks where
 practical, and L3 splitting handles the residual cases where they share a
 block.

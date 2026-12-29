@@ -32,6 +32,8 @@
 #include <sys/wait.h>
 #include <sys/resource.h> /* struct rusage, for wait4 rusage population */
 #include <libproc.h>
+#include <dispatch/dispatch.h>
+#include <poll.h>
 
 #include "debug/log.h"
 #include "hvutil.h"
@@ -5581,6 +5583,115 @@ static vcpu_action_t vcpu_handle_canceled_exit(guest_t *g,
     return VCPU_RESUME;
 }
 
+/* A worker must finish its teardown even if stderr is a full pipe. A serial
+ * queue owns the writes, with room for a full set of vCPUs to finish at once.
+ * Bound both the backlog and the final wait if the reader never catches up.
+ */
+typedef struct {
+    int64_t pid, tid;
+    hv_vcpu_t vcpu;
+    uint64_t start_ns, vm_ns, host_ns, runs;
+} vm_profile_t;
+
+static int vm_profile_fd = -1;
+static dispatch_queue_t vm_profile_queue;
+static dispatch_group_t vm_profile_reports;
+static dispatch_semaphore_t vm_profile_slots;
+
+bool vm_profile_init(void)
+{
+    const char *v = getenv("ELFUSE_VM_PROFILE");
+    if (!v || !v[0] || strcmp(v, "0") == 0)
+        return true;
+
+    /* The launcher's soft descriptor limit still applies here. */
+    vm_profile_fd = fcntl(STDERR_FILENO, F_DUPFD_CLOEXEC, 3);
+    if (vm_profile_fd < 0)
+        return false;
+
+    vm_profile_queue =
+        dispatch_queue_create("elfuse.vm-profile", DISPATCH_QUEUE_SERIAL);
+    vm_profile_reports = dispatch_group_create();
+    vm_profile_slots = dispatch_semaphore_create(MAX_THREADS);
+    return true;
+}
+
+void vm_profile_flush(void)
+{
+    if (vm_profile_reports)
+        dispatch_group_wait(vm_profile_reports,
+                            dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC));
+}
+
+static vm_profile_t *vm_profile_begin(hv_vcpu_t vcpu)
+{
+    if (vm_profile_fd < 0)
+        return NULL;
+
+    vm_profile_t *p = calloc(1, sizeof(*p));
+    if (!p)
+        return NULL;
+
+    p->vcpu = vcpu;
+    p->tid = current_thread ? thread_tid(current_thread) : proc_get_pid();
+    p->pid =
+        current_thread && current_thread->is_vm_clone ? p->tid : proc_get_pid();
+    p->start_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    return p;
+}
+
+/* A guest may set O_NONBLOCK on the shared open file description. Keep that
+ * flag intact and retry the unwritten suffix once the reader makes room.
+ */
+static void vm_profile_write(void *context)
+{
+    vm_profile_t *p = context;
+    char line[256];
+    int len = snprintf(
+        line, sizeof(line),
+        "elfuse: vcpu-profile pid=%lld tid=%lld host_pid=%d vcpu=%llu "
+        "runs=%llu vm_ns=%llu host_ns=%llu\n",
+        (long long) p->pid, (long long) p->tid, getpid(),
+        (unsigned long long) p->vcpu, (unsigned long long) p->runs,
+        (unsigned long long) p->vm_ns, (unsigned long long) p->host_ns);
+    free(p);
+
+    int sent = 0;
+    while (sent < len && len < (int) sizeof(line)) {
+        ssize_t n = write(vm_profile_fd, line + sent, (size_t) (len - sent));
+        if (n > 0) {
+            sent += (int) n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n < 0 && errno == EAGAIN) {
+            struct pollfd fd = {.fd = vm_profile_fd, .events = POLLOUT};
+            int rc = poll(&fd, 1, -1);
+            if ((rc > 0 && (fd.revents & POLLOUT)) ||
+                (rc < 0 && errno == EINTR))
+                continue;
+        }
+        break;
+    }
+    dispatch_semaphore_signal(vm_profile_slots);
+}
+
+static void vm_profile_end(vm_profile_t *p, uint64_t runs)
+{
+    if (!p)
+        return;
+    p->host_ns =
+        clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - p->start_ns - p->vm_ns;
+    p->runs = runs;
+    if (dispatch_semaphore_wait(vm_profile_slots, DISPATCH_TIME_NOW) != 0) {
+        free(p);
+        return;
+    }
+    dispatch_group_async_f(vm_profile_reports, vm_profile_queue, p,
+                           vm_profile_write);
+}
+
 /* Unified vCPU execution loop for both main and worker threads.
  *
  * When timeout_sec > 0 (main thread): arms the repeating watchdog timer and
@@ -5650,6 +5761,8 @@ int vcpu_run_loop_with_hooks(hv_vcpu_t vcpu,
         setitimer(ITIMER_REAL, &every, NULL);
     }
 
+    vm_profile_t *profile = vm_profile_begin(vcpu);
+
     while (running) {
         /* Check if another thread called exit_group */
         if (proc_exit_group_requested()) {
@@ -5715,7 +5828,11 @@ int vcpu_run_loop_with_hooks(hv_vcpu_t vcpu,
          */
         signal_forget_sigreturn_x8();
 
+        uint64_t entered =
+            profile ? clock_gettime_nsec_np(CLOCK_UPTIME_RAW) : 0;
         HV_CHECK_CTX(hv_vcpu_run(vcpu), vcpu, g);
+        if (profile)
+            profile->vm_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - entered;
         vcpu_exit_seq++;
 
         if (is_main)
@@ -5786,6 +5903,8 @@ int vcpu_run_loop_with_hooks(hv_vcpu_t vcpu,
             running = false;
         }
     }
+
+    vm_profile_end(profile, iter);
 
     /* Clean up the timeout the run loop armed. Clearing it_interval as well as
      * it_value is what makes the disarm final: the timer repeats on its own

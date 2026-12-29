@@ -536,6 +536,31 @@ Off by default, and useful when a guest misbehaves rather than in normal use:
 - `ELFUSE_DISABLE_TLBI_RANGE=1`: refuse `FEAT_TLBIRANGE` and fall back to
   per-page and broadcast invalidation, which separates a stale-TLB bug from
   the range-encoding path.
+- `ELFUSE_VM_PROFILE=1`: report elapsed time for each vCPU loop that
+  returns normally. Any nonempty value except `0` enables profiling.
+  Each host process saves a private copy of stderr at startup. Guest
+  redirection leaves it in place, including across fork. Using
+  `elfuse prog 2>file` collects both profiles and guest stderr in the
+  same file. If the copy fails, profiling stays off for that process
+  and its descendants. The guest still inherits the variable unless
+  `--env` or `--clear-env` changes it.
+
+  Guest `pid` and `tid` identify the thread. A waitable `CLONE_VM` child
+  has its own `pid` (the ID returned by `clone`) and shares its parent's
+  macOS `host_pid`. The `vcpu` handle can be reused. `runs` counts
+  completed `hv_vcpu_run` calls, including timer and cancellation exits.
+  `vm_ns` measures time inside those calls, including hypervisor handling.
+  `host_ns` measures the rest of the loop, including syscall waits. Both
+  use `CLOCK_UPTIME_RAW` and count scheduling delays but exclude system
+  sleep.
+
+  The leader's record spans successful execs, including an exec handed
+  to it by a worker. The worker submits its own record when it stops.
+  A failed hypervisor call (exit 1), a fatal exec failure after teardown
+  (exit 128) or a worker still running at process exit can skip reporting.
+  Each process queues up to 64 records and waits up to one second at
+  shutdown for writes to finish. A slow reader can cause new records to
+  be dropped while the queue is full or pending output to be lost at exit.
 
 ## OCI Images
 

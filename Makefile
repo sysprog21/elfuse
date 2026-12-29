@@ -220,6 +220,12 @@ $(BUILD_DIR)/test-chown-overlay-host: \
 	@echo "  LD      $@"
 	$(Q)$(CC) $(CFLAGS) -o $@ $^
 
+# Stop the real run loop at its first tick, before entering the hypervisor.
+$(BUILD_DIR)/test-vcpu-profile-host: $(BUILD_DIR)/test-vcpu-profile-host.o \
+		$(filter-out $(BUILD_DIR)/main.o,$(OBJS)) | $(BUILD_DIR)
+	@echo "  LD      $@"
+	$(Q)$(CC) $(CFLAGS) -o $@ $^ $(HVF_LDFLAGS)
+
 ## Build the vCPU run-loop hook API compile test (native macOS binary).
 $(BUILD_DIR)/test-vcpu-run-hooks-host: \
 		$(BUILD_DIR)/test-vcpu-run-hooks-host.o | $(BUILD_DIR)
@@ -429,6 +435,10 @@ CROSS_TEST_CFLAGS = -D_GNU_SOURCE -static -O2 -MMD -MP
 $(BUILD_DIR)/%: tests/%.c | $(BUILD_DIR)
 	@echo "  CROSS   $<"
 	$(Q)$(CROSS_COMPILE)gcc $(CROSS_TEST_CFLAGS) -o $@ $<
+
+$(BUILD_DIR)/test-vcpu-profile: tests/test-vcpu-profile.c | $(BUILD_DIR)
+	@echo "  CROSS   $< (with -lpthread)"
+	$(Q)$(CROSS_COMPILE)gcc $(CROSS_TEST_CFLAGS) -o $@ $< -lpthread
 
 # Static glibc timer functions need librt and its pthread dependency.
 $(BUILD_DIR)/test-posix-timers: tests/test-posix-timers.c | $(BUILD_DIR)

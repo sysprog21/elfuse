@@ -1102,6 +1102,18 @@ run_unit_tests()
     test_rc "$runner" "test-netstat" 0 "$bindir/test-netstat"
     test_rc "$runner" "test-netlink" 0 "$bindir/test-netlink"
     test_rc "$runner" "test-uevent-socket" 0 "$bindir/test-uevent-socket"
+    # Only the VM's own "no such file" is a skip: ssh fails with 255.
+    local card_rc=0
+    if [ "$runner" = "run_qemu" ]; then
+        run_qemu test -e /dev/snd/pcmC0D0p > /dev/null 2>&1 || card_rc=$?
+    fi
+    if [ "$card_rc" -eq 1 ]; then
+        skip_suite "test-sound" "qemu: no sound card"
+    else
+        ELFUSE_SOUND=null \
+            test_check "$runner" "test-sound" \
+            "^test-sound: [0-9]+ passed, 0 failed - PASS\$" "$bindir/test-sound"
+    fi
 
     printf "\nThreading\n"
     test_check "$runner" "test-thread" "0 failed" "$bindir/test-thread"
@@ -1914,8 +1926,12 @@ run_suite()
 # elfuse-aarch64 went up by eight for test-render-node: the default model, its
 # slow cases in two runs, its four other modes and no server. All are in
 # QEMU_SKIP. No fixture. 293, observed here at 368.
+#
+# elfuse-aarch64 went up by one for test-sound, the ALSA card, which plays to a
+# clocked null output. The VM plays to a virtio card with no host audio behind
+# it, and skips the test when it has no card, so that row stays. 294.
 EXPECTED_BASELINES=(
-    "elfuse-aarch64|293|0"
+    "elfuse-aarch64|294|0"
     "qemu-aarch64|260|0"
     "elfuse-x86_64:apple-m1-m2|79|0"
     "elfuse-x86_64:apple-m3-plus|79|0"

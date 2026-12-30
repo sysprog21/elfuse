@@ -55,6 +55,10 @@ static bool host_socket_is_unix(int host_fd)
  * so the peer cannot tell the difference. Every entry gets its own dup, even a
  * repeated guest fd, so close_scm_rights_dups can close each one exactly once.
  *
+ * A sound node is refused with EINVAL, as Linux refuses an io_uring descriptor:
+ * behind it is the socketpair elfuse signals readiness with, and a receiver
+ * would read and write those bytes.
+ *
  * On failure every dup made so far is closed and fds is left unusable.
  */
 static int translate_scm_rights_fds(int *fds, size_t nfds)
@@ -63,10 +67,15 @@ static int translate_scm_rights_fds(int *fds, size_t nfds)
         return -LINUX_EINVAL;
 
     for (size_t i = 0; i < nfds; i++) {
+        fd_entry_t snap;
         errno = EBADF;
-        int host_fd = fd_to_host_dup(fds[i]);
-        if (host_fd < 0) {
-            int err = errno == EBADF ? -LINUX_EBADF : -LINUX_ENOMEM;
+        int host_fd = fd_snapshot_and_dup(fds[i], &snap);
+        if (host_fd < 0 || snap.type == FD_SOUND) {
+            int err = snap.type == FD_SOUND ? -LINUX_EINVAL
+                      : errno == EBADF      ? -LINUX_EBADF
+                                            : -LINUX_ENOMEM;
+            if (host_fd >= 0)
+                close(host_fd);
             for (size_t j = 0; j < i; j++)
                 close(fds[j]);
             return err;
@@ -392,7 +401,7 @@ int64_t sys_sendmsg(guest_t *g, int fd, uint64_t msg_gva, int linux_flags)
 
     host_fd_ref_t host_ref;
     fd_block_state_t sock_st;
-    int64_t ref_err = host_fd_ref_open_state(fd, &host_ref, &sock_st);
+    int64_t ref_err = host_sock_ref_open(fd, &host_ref, &sock_st);
     if (ref_err < 0)
         return ref_err;
 
@@ -940,7 +949,7 @@ int64_t sys_recvmsg(guest_t *g, int fd, uint64_t msg_gva, int flags)
 
     host_fd_ref_t host_ref;
     fd_block_state_t sock_st;
-    int64_t ref_err = host_fd_ref_open_state(fd, &host_ref, &sock_st);
+    int64_t ref_err = host_sock_ref_open(fd, &host_ref, &sock_st);
     if (ref_err < 0)
         return ref_err;
 
@@ -1171,7 +1180,7 @@ int64_t sys_sendmmsg(guest_t *g,
         host_fd_ref_t host_ref;
 
         fd_block_state_t sock_st;
-        int64_t ref_err = host_fd_ref_open_state(fd, &host_ref, &sock_st);
+        int64_t ref_err = host_sock_ref_open(fd, &host_ref, &sock_st);
         if (ref_err < 0)
             return ref_err;
         if (guest_read_small(g, msg_gva, &lmsg, sizeof(lmsg)) < 0) {
@@ -1232,7 +1241,7 @@ int64_t sys_recvmmsg(guest_t *g,
         host_fd_ref_t host_ref;
 
         fd_block_state_t sock_st;
-        int64_t ref_err = host_fd_ref_open_state(fd, &host_ref, &sock_st);
+        int64_t ref_err = host_sock_ref_open(fd, &host_ref, &sock_st);
         if (ref_err < 0)
             return ref_err;
         if (guest_read_small(g, msg_gva, &lmsg, sizeof(lmsg)) < 0) {
@@ -1358,7 +1367,7 @@ int64_t sys_recvmmsg(guest_t *g,
         linux_timespec_t ts;
         if (guest_read_small(g, timeout_gva, &ts, sizeof(ts)) == 0) {
             host_fd_ref_t host_ref;
-            int64_t ref_err = host_fd_ref_open(fd, &host_ref);
+            int64_t ref_err = host_sock_ref_open(fd, &host_ref, NULL);
             if (ref_err < 0)
                 return ref_err;
             if (ts.tv_sec < 0 || !RANGE_CHECK(ts.tv_nsec, 0, 1000000000LL)) {

@@ -29,6 +29,7 @@
 #include "syscall/path.h"
 #include "syscall/proc.h"
 #include "syscall/render.h"
+#include "syscall/sound.h"
 
 #define PROC_PATH_COMPONENTS_MAX (LINUX_PATH_MAX / 2)
 
@@ -53,6 +54,7 @@ bool path_in_scratch_tree(const char *path)
     return path_prefix_match(path, SYSFS_PREFIX, sizeof(SYSFS_PREFIX) - 1) ||
            path_prefix_match(path, DEV_USB_PREFIX,
                              sizeof(DEV_USB_PREFIX) - 1) ||
+           path_prefix_match(path, SOUND_DEV_DIR, sizeof(SOUND_DEV_DIR) - 1) ||
            (render_available() &&
             path_prefix_match(path, RENDER_DEV_DIR,
                               sizeof(RENDER_DEV_DIR) - 1));
@@ -843,11 +845,11 @@ static bool path_rewrite_flat_climb(path_translation_t *tx, const char *climb)
     return true;
 }
 
-/* Rewrite a /dev/bus, /dev/dri or /sys/bus/usb path into the canonical guest
- * spelling of where it lands, in tx->guest_buf, before anything decides whose
- * name it is. The /dev climbs run first because a climb can land in /sys, and
- * again after each other because one can land in the other's directory. @flags
- * and @walk are as for path_rewrite_dev_climb.
+/* Rewrite a /dev/bus, /dev/dri, /dev/snd or /sys/bus/usb path into the
+ * canonical guest spelling of where it lands, in tx->guest_buf, before anything
+ * decides whose name it is. The /dev climbs run first because a climb can land
+ * in /sys, and again after each other because one can land in the other's
+ * directory. @flags and @walk are as for path_rewrite_dev_climb.
  *
  * Returns 0, or -1 with errno set.
  */
@@ -858,8 +860,9 @@ static int path_rewrite_usb_aliases(path_translation_t *tx,
     do {
         if (path_rewrite_dev_climb(tx, flags, walk) < 0)
             return -1;
-    } while (render_available() &&
-             path_rewrite_flat_climb(tx, RENDER_DEV_DIR "/.."));
+    } while ((render_available() &&
+              path_rewrite_flat_climb(tx, RENDER_DEV_DIR "/..")) ||
+             path_rewrite_flat_climb(tx, SOUND_DEV_DIR "/.."));
 
     /* A /sys walk that passes through one of the synthetic USB `subsystem`
      * symlinks is rewritten to the canonical guest spelling of where it lands,

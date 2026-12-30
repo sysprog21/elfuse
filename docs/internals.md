@@ -1821,6 +1821,54 @@ listings refresh only when a new directory is opened. The synthetic
 cpumask files, and `cpuN` directories are captured on first access and then
 remain fixed.
 
+### Sound Card
+
+`src/syscall/sound.c` answers for `/dev/snd/controlC0` and `/dev/snd/pcmC0D0p`,
+the two nodes alsa-lib needs to play. `src/runtime/sound-output.c` is what they
+play through: the Core Audio default output unit, or a clocked thread.
+
+```
+guest write -> ring -> render callback -> Core Audio
+```
+
+- **Position.** A guest write moves `appl_ptr`, and the render callback moves
+  `hw_ptr` by the frames it took. An underrun is a callback that finds fewer
+  frames than it asks for while the stream runs; a stream that drains ends that
+  way. The callback runs on a real-time thread, so it takes one short lock
+  (`pos`) and never the one held while guest memory is read.
+- **Readiness.** The guest's descriptor is one end of a socketpair with room for
+  one byte. The device puts the byte in while the buffer has less than
+  `avail_min` free, so `poll`, `select` and `epoll` see `POLLOUT` come and go on
+  a real host descriptor. While a write of fewer frames is blocked, the byte
+  leaves as soon as that write has room. An `EPOLLET` watch needs more than the
+  change: Linux wakes it after each write and each period played that leave
+  room, so the device puts the byte in and takes it out again at those points. A
+  byte the other way makes the descriptor readable while the stream is not set
+  up or has underrun. Linux reports `POLLERR` then: `poll` and `epoll` translate,
+  and `select` calls such a stream readable on Linux too.
+- **Signals.** `FIOASYNC` answers `ENOTTY`, and `F_SETFL` leaves `O_ASYNC` clear:
+  the device sends no `SIGIO`. Linux sends it as periods pass.
+- **Waits.** A blocked write to a stream that has not started gives up with
+  `EIO` after 1.1 times the buffer and at least 100 ms, and one to a paused
+  stream waits without a limit, both as on Linux. A stream that plays, or
+  drains, gets at least 5 s, because a host device that sleeps can take seconds
+  to ask for its first frames. A blocking `open` waits while all 8 streams are
+  in use.
+- **Start.** `PREPARE` starts the output (the unit, or the thread of
+  `ELFUSE_SOUND=null`), which plays silence until the stream does, because
+  starting the unit takes longer than a period.
+- **What it offers.** Interleaved writes of S16, S32 or float samples, 1 or 2
+  channels, 8 to 192 kHz. No mmap of the buffer: alsa-lib's `plug` layer
+  converts for programs that ask for anything else. The card says `NO_REWINDS`,
+  as Linux's virtio card does.
+- **Shortest buffer.** 20 ms, and at least twice what Core Audio takes at a
+  time, which `HW_REFINE` and `HW_PARAMS` read from the default device: 21 ms
+  for 512 frames at 48 kHz, 171 ms for 4096 frames. A stream that is set up
+  keeps its buffer when the device changes.
+- **Fork.** An open stream stays with the process that opened it. Sending its
+  descriptor over a socket gives `EINVAL`, because the receiver would share the
+  socketpair. Linux passes the stream on in both cases.
+
 ### Synthetic USB Device Tree
 
 `src/runtime/usb-sysfs.c` materializes two more scratch-directory trees,
@@ -2072,7 +2120,7 @@ The rules:
   covers the scratch-dir backed names, where the host `fstatfs` would leak the
   `/tmp` filesystem's magic, and the ones that fell through to a sysroot's own
   `/sys`, where it would leak the sysroot's.
-- `/dev/bus` reports devtmpfs, on both entry points.
+- `/dev/bus` and `/dev/snd` report devtmpfs, on both entry points.
 - `..` is folded and a relative name is resolved against the cwd before either
   entry point decides, so the two cannot be handed different spellings of one
   object. A `..` after a usbfs node is the exception, and `statfs` asks
@@ -2087,7 +2135,7 @@ report `SYSFS_MAGIC` while `fstatfs` on the fd it had just opened reported the
 sysroot's filesystem.
 
 `fstat` answers from the stamp for `O_PATH` descriptors and for `/sys`,
-`/dev/bus` and (with a render node) `/dev/dri` names, because the object behind a `/dev/bus/usb/BBB/DDD` node is a
+`/dev/bus`, `/dev/snd` and (with a render node) `/dev/dri` names, because the object behind a `/dev/bus/usb/BBB/DDD` node is a
 placeholder file: libusb `fstat`s the node it just opened and refuses anything
 that is not a character device, so the descriptor has to report the character
 device the path side described. `/proc` stays `O_PATH`-only there: its

@@ -522,6 +522,23 @@ That has a few direct implications:
   [internals.md](internals.md), section "USB Device Passthrough", for the
   per-ioctl gaps.
 
+## Sound
+
+Guests see one ALSA card with one playback device, `hw:0,0`, and its sound goes
+to the Mac's default output through Core Audio (see [internals.md](internals.md),
+section "Sound Card"). A guest needs alsa-lib and nothing else:
+
+```sh
+build/elfuse --sysroot ROOT /usr/bin/aplay -vv tone.wav
+```
+
+Up to 8 streams can be open at once. There is no capture and no mixer.
+`ELFUSE_SOUND` changes the output:
+
+- unset: the Mac's default output, audible.
+- `mute`: Core Audio runs as before and gets silence.
+- `null`: no host device; a thread keeps the pace. For a machine without one.
+
 ## Diagnostic Environment Variables
 
 Off by default, and useful when a guest misbehaves rather than in normal use:
@@ -536,6 +553,12 @@ Off by default, and useful when a guest misbehaves rather than in normal use:
 - `ELFUSE_DISABLE_TLBI_RANGE=1`: refuse `FEAT_TLBIRANGE` and fall back to
   per-page and broadcast invalidation, which separates a stale-TLB bug from
   the range-encoding path.
+- `ELFUSE_SOUND_LOG=PATH`: when a stream closes, write one row for each time its
+  frames turned to sound after 0.1 s or more of silence, up to 1024 rows: the
+  host `CLOCK_MONOTONIC` time at which the guest's write arrived, and the time at
+  which the render callback took the frame. Latency measurements need both. The
+  file holds the rows of the last closed stream that had any, and a guest that
+  exits without closing its stream writes none.
 
 ## OCI Images
 

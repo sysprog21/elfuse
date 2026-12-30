@@ -55,6 +55,7 @@ ELFUSE_HOST_NOFILE_MIN ?= $(shell bash "$(CURDIR)/tests/test-config.sh" --host-n
         test-usbdev-ioctl-loopback \
         test-usbdev-ioctl-departed \
         test-render-node \
+        test-sound \
         test-dir-fd-budget-union \
         test-dir-backing-drain-error test-dir-union-fd-reuse \
         test-fstatfs-fd-identity test-fork-live-fd-exec test-fork-live-fd-ack \
@@ -324,6 +325,7 @@ $(call run-lane,test-usbdev-sync-clamp,synchronous usbdevfs IN counts bounded by
 $(call run-lane,test-usbdev-ioctl-loopback,the usbdevfs fd contract with a service behind one node)
 $(call run-lane,test-usbdev-ioctl-departed,the usbdevfs ioctls this layer names on a device that has gone)
 $(call run-lane,test-render-node,the DRM render node over a modelled renderer)
+$(call run-lane,test-sound,the ALSA sound card without a host device)
 $(call run-lane,test-dir-fd-budget-union,a union directory fd costs one host descriptor)
 $(call run-lane,test-dir-backing-drain-error,a lost union listing is reported not truncated)
 $(call run-lane,test-dir-union-fd-reuse,a union walk answers for the directory it pinned)
@@ -2206,6 +2208,10 @@ test-render-node: $(ELFUSE_BIN) $(TEST_DIR)/test-render-node
 	@$(SYSROOT_SCRATCH); mkdir -p "$$tmpdir/dev/dri"; \
 	env -u ELFUSE_RENDER_SOCKET $(ELFUSE_BIN) --sysroot "$$tmpdir" \
 	    $(TEST_DIR)/test-render-node none
+
+## The /dev/snd card, paced by a thread instead of the host's sound output
+test-sound: $(ELFUSE_BIN) $(TEST_DIR)/test-sound
+	ELFUSE_SOUND=null $(ELFUSE_BIN) $(TEST_DIR)/test-sound
 
 ## The usbdevfs fd's failures, one forced condition per run
 # Seven things this descriptor has to get right cannot be provoked from a guest

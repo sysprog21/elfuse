@@ -36,6 +36,7 @@
 #include "syscall/internal.h"
 #include "syscall/mem.h"
 #include "syscall/render.h"
+#include "syscall/sound.h"
 #include "syscall/sys.h"
 
 /* Protects mmap/brk bump allocators and page table extension. Multiple threads
@@ -3522,8 +3523,9 @@ typedef struct {
     host_fd_ref_t backing_ref;
     uint64_t render_ofd;  /* the open of the render node being mapped, or 0 */
     int owned_backing_fd; /* what backing_ref borrows for a render blob */
-    /* The mode of a render node's or a dma-buf's description, which the host fd
-     * does not have: opened only for reading, or not for reading.
+    /* The mode of a render node's, a sound node's or a dma-buf's description,
+     * which the host fd does not have: opened only for reading, or not for
+     * reading.
      */
     bool guest_ro, guest_unreadable;
     bool is_dmabuf;
@@ -4221,7 +4223,7 @@ static int mmap_extend_fresh(guest_t *g,
 /* Pin the file behind @fd as the mapping's backing, and learn from the same
  * lookup whether it is the render node.
  */
-static int64_t mmap_open_backing(mmap_fresh_t *fresh, int fd)
+static int64_t mmap_open_backing(mmap_fresh_t *fresh, int fd, int64_t offset)
 {
     fd_entry_t entry;
     int64_t err = host_fd_ref_open_entry(fd, &fresh->backing_ref, &entry);
@@ -4232,14 +4234,17 @@ static int64_t mmap_open_backing(mmap_fresh_t *fresh, int fd)
         return -LINUX_EBADF;
     }
     int accmode = entry.linux_flags & LINUX_O_ACCMODE;
-    if (entry.type == FD_RENDER) {
+    if (entry.type == FD_RENDER)
         fresh->render_ofd = entry.ofd_id;
+    if (entry.type == FD_SOUND)
+        fresh->refusal = sound_mmap_refused(entry.ofd_id, offset);
+    if (entry.type == FD_RENDER || entry.type == FD_SOUND)
         fresh->guest_unreadable =
             accmode != LINUX_O_RDONLY && accmode != LINUX_O_RDWR;
-    }
     fresh->is_dmabuf = entry.type == FD_DMABUF;
     fresh->dmabuf_size = entry.dmabuf_size;
-    fresh->guest_ro = (entry.type == FD_RENDER || fresh->is_dmabuf) &&
+    fresh->guest_ro = (entry.type == FD_RENDER || entry.type == FD_SOUND ||
+                       fresh->is_dmabuf) &&
                       accmode == LINUX_O_RDONLY;
     if (entry.unmappable)
         fresh->refusal = -LINUX_EINVAL;
@@ -4351,7 +4356,7 @@ static int64_t mmap_tagged(guest_t *g,
      */
     bool is_fuse = !is_anon && fuse_fd_refuse_mmap(fd);
     if (!is_anon && !is_fuse) {
-        int64_t ref_err = mmap_open_backing(&fresh, fd);
+        int64_t ref_err = mmap_open_backing(&fresh, fd, offset);
         if (ref_err < 0)
             return ref_err;
         host_backing_fd = fresh.backing_ref.fd;

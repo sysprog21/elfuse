@@ -57,6 +57,7 @@
 #include "syscall/proc.h"
 #include "syscall/render.h"
 #include "syscall/signal.h"
+#include "syscall/sound.h"
 #include "syscall/sys.h"
 #include "syscall/wakeup-pipe.h"
 
@@ -1401,6 +1402,19 @@ static int64_t host_fd_ref_open_checked(int guest_fd,
     return 0;
 }
 
+/* True, with @ref dropped, when the pinned descriptor is a sound node's. Such a
+ * transfer chose its path by an earlier look at the type, and a sibling has put
+ * a node at the number since. The host descriptor carries elfuse's own bytes,
+ * so the caller starts over in the sound code.
+ */
+static bool pinned_sound(host_fd_ref_t *ref, const fd_block_state_t *st)
+{
+    if (st->type != FD_SOUND)
+        return false;
+    host_fd_ref_close(ref);
+    return true;
+}
+
 /* True when a read on this pty master must fail with EIO.
  *
  * Linux fails every read variant once the master has hung up, not just read(2).
@@ -1670,6 +1684,8 @@ int64_t sys_write(guest_t *g, int fd, uint64_t buf_gva, uint64_t count)
      */
     if (type == FD_USBDEV)
         return usbdev_write_refused(fd);
+    if (type == FD_SOUND)
+        return sound_write(g, fd, buf_gva, count);
     int64_t refused = render_write_refused(fd, type);
     if (refused < 0)
         return refused;
@@ -1679,6 +1695,8 @@ int64_t sys_write(guest_t *g, int fd, uint64_t buf_gva, uint64_t count)
     int64_t err = host_fd_ref_open_checked(fd, &host_ref, &write_st);
     if (err < 0)
         return err;
+    if (pinned_sound(&host_ref, &write_st))
+        return sound_write(g, fd, buf_gva, count);
 
     /* Linux: write(fd, NULL, 0) returns 0, not EFAULT */
     if (count == 0)
@@ -1761,6 +1779,8 @@ int64_t sys_read(guest_t *g, int fd, uint64_t buf_gva, uint64_t count)
         return urandom_read(g, fd, buf_gva, count);
     case FD_USBDEV:
         return usbdev_read(fd, g, buf_gva, count);
+    case FD_SOUND:
+        return sound_read(fd, count);
     }
     int64_t refused =
         type == FD_RENDER ? render_read(fd) : render_read_refused(fd, type);
@@ -1777,6 +1797,8 @@ int64_t sys_read(guest_t *g, int fd, uint64_t buf_gva, uint64_t count)
     int64_t err = host_fd_ref_open_io_state(fd, &host_ref, &read_gen, &read_st);
     if (err < 0)
         return err;
+    if (pinned_sound(&host_ref, &read_st))
+        return sound_read(fd, count);
 
     /* Linux: read(fd, NULL, 0) returns 0, not EFAULT */
     if (count == 0)
@@ -2210,6 +2232,12 @@ static int64_t vec_zero_iovcnt(int fd, bool op_is_write, bool positional)
         if (ret == 0)
             ret = op_is_write ? render_write_refused(fd, snap.type)
                               : render_read_refused(fd, snap.type);
+    } else if (snap.type == FD_SOUND) {
+        sound_vec_t vec;
+        ret =
+            positional ? -LINUX_ESPIPE : sound_vec_begin(fd, op_is_write, &vec);
+        if (ret == 0)
+            ret = sound_vec_end(&vec, 0, 0);
     } else if (vec_host_mode_mirrors_guest(snap.type)) {
         ret = ref_err;
         if (ret == 0 && positional && lseek(host_ref.fd, 0, SEEK_CUR) < 0 &&
@@ -2312,12 +2340,33 @@ static int64_t render_readv(guest_t *g, int fd, uint64_t iov_gva, int iovcnt)
     return ret > 0 ? render_read(fd) : ret;
 }
 
+/* readv and writev on a sound node, which answer without reading a buffer. */
+static int64_t sound_vec(guest_t *g,
+                         int fd,
+                         uint64_t iov_gva,
+                         int iovcnt,
+                         bool op_is_write)
+{
+    sound_vec_t vec;
+    int64_t ret = sound_vec_begin(fd, op_is_write, &vec);
+    if (ret < 0)
+        return ret;
+    linux_iovec_t iov = {0};
+    if (iovcnt != 0)
+        ret = guest_iov_total(g, iov_gva, iovcnt);
+    if (ret > 0 && guest_read_small(g, iov_gva, &iov, sizeof(iov)) < 0)
+        ret = -LINUX_EFAULT;
+    return sound_vec_end(&vec, ret, iov.iov_len);
+}
+
 int64_t sys_readv(guest_t *g, int fd, uint64_t iov_gva, int iovcnt)
 {
     if (iovcnt == 0)
         return vec_zero_iovcnt(fd, false, false);
     if (fd_get_type(fd) == FD_RENDER)
         return render_readv(g, fd, iov_gva, iovcnt);
+    if (fd_get_type(fd) == FD_SOUND)
+        return sound_vec(g, fd, iov_gva, iovcnt, false);
     if (fd_get_type(fd) == FD_NETLINK)
         return netlink_readv(fd, g, iov_gva, iovcnt);
     if (iovcnt == 1) {
@@ -2424,6 +2473,8 @@ int64_t sys_readv(guest_t *g, int fd, uint64_t iov_gva, int iovcnt)
         host_fd_ref_open_io_state(fd, &host_ref, &readv_gen, &readv_st);
     if (err < 0)
         return err;
+    if (pinned_sound(&host_ref, &readv_st))
+        return sound_vec(g, fd, iov_gva, iovcnt, false);
 
     host_iov_buf_t host_iov;
     err = host_iov_prepare(g, iov_gva, iovcnt, MEM_PERM_W, &host_iov);
@@ -2485,6 +2536,8 @@ int64_t sys_writev(guest_t *g, int fd, uint64_t iov_gva, int iovcnt)
     int type = fd_get_type(fd);
     if (type == FD_USBDEV)
         return usbdev_write_refused(fd);
+    if (type == FD_SOUND)
+        return sound_vec(g, fd, iov_gva, iovcnt, true);
     int64_t refused = render_write_refused(fd, type);
     if (refused < 0)
         return refused;
@@ -2524,6 +2577,8 @@ int64_t sys_writev(guest_t *g, int fd, uint64_t iov_gva, int iovcnt)
     int64_t err = host_fd_ref_open_checked(fd, &host_ref, &writev_st);
     if (err < 0)
         return err;
+    if (pinned_sound(&host_ref, &writev_st))
+        return sound_vec(g, fd, iov_gva, iovcnt, true);
 
     host_iov_buf_t host_iov;
     err = host_iov_prepare(g, iov_gva, iovcnt, MEM_PERM_R, &host_iov);
@@ -3068,8 +3123,9 @@ int64_t sys_ioctl(guest_t *g, int fd, uint64_t request, uint64_t arg)
      * other fd type's path changes.
      */
     int file_type = fd_get_type(fd);
-    if (file_type == FD_USBDEV || file_type == FD_RENDER ||
-        file_type == FD_DMABUF || file_type == FD_SYNC_FILE) {
+    if (file_type == FD_USBDEV || file_type == FD_SOUND ||
+        file_type == FD_RENDER || file_type == FD_DMABUF ||
+        file_type == FD_SYNC_FILE) {
         if (request == LINUX_FIONBIO || request == LINUX_FIOASYNC) {
             /* get_user runs first in both kernel helpers, so a bad argument
              * pointer outranks everything else, the access mode included.
@@ -3112,6 +3168,8 @@ int64_t sys_ioctl(guest_t *g, int fd, uint64_t request, uint64_t arg)
             return render_dmabuf_ioctl(g, request, arg);
         case FD_SYNC_FILE:
             return -LINUX_ENOTTY; /* no SYNC_IOC request is served */
+        case FD_SOUND:
+            return sound_ioctl(g, fd, request, arg);
         default:
             return usbdev_ioctl(g, fd, request, arg);
         }
@@ -4295,8 +4353,9 @@ int64_t sys_sendfile(guest_t *g,
     err = splice_render_refused(in_fd, in_st.type, in_ref.fd, out_fd,
                                 out_st.type, out_ref.fd);
     if (err == -LINUX_EINVAL && offset_gva != 0 &&
-        (in_st.type == FD_DMABUF || in_st.type == FD_SYNC_FILE))
-        err = -LINUX_ESPIPE; /* neither file has a position */
+        (in_st.type == FD_DMABUF || in_st.type == FD_SYNC_FILE ||
+         in_st.type == FD_SOUND))
+        err = -LINUX_ESPIPE; /* none of these files has a position */
     /* Into anything but a pipe, an input that cannot seek is refused before the
      * count is looked at.
      */
@@ -4304,7 +4363,7 @@ int64_t sys_sendfile(guest_t *g,
         (offset_gva == 0 || offset >= 0) &&
         (out_st.type == FD_PIPE ||
          (fd_type_no_splice(in_st.type)
-              ? in_st.type != FD_SYNC_FILE
+              ? in_st.type != FD_SYNC_FILE && in_st.type != FD_SOUND
               : lseek(in_ref.fd, 0, SEEK_CUR) >= 0))) {
         err = 0;
         goto out_sendfile;

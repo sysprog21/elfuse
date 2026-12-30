@@ -67,6 +67,7 @@
 #include "syscall/proc-pidfd.h"
 #include "syscall/signal.h"
 #include "syscall/sys.h"
+#include "syscall/sound.h"
 #include "syscall/usbdev.h"
 #include "syscall/render.h"
 #include "syscall/sysvipc.h"
@@ -119,6 +120,7 @@ void syscall_init(void)
     netlink_init();
     fuse_init();
     usbdev_init();
+    sound_init();
     pidfd_init();
     render_init();
     io_init();
@@ -2692,6 +2694,14 @@ static bool syscall_fast_rw(guest_t *g,
     fd_block_state_t fast_st;
     if (host_fd_ref_open_state(fd, &host_ref, &fast_st) != 0)
         return false;
+
+    /* The number became a sound node, whose host descriptor carries elfuse's
+     * own bytes.
+     */
+    if (fast_st.type == FD_SOUND) {
+        host_fd_ref_close(&host_ref);
+        return false;
+    }
 
     /* Both of the decisions below come from fast_st, the state taken with the
      * descriptor, and not from a second look at the table. The pre-filter above

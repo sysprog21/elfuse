@@ -73,8 +73,10 @@ SRCS := \
     syscall/net-sockopt.c \
     syscall/netlink.c \
     syscall/render.c \
+    syscall/sound.c \
     syscall/usbdev.c \
     syscall/sysvipc.c \
+    runtime/sound-output.c \
     debug/crashreport.c \
     debug/gdbstub.c \
     debug/gdbstub-reg.c \
@@ -116,7 +118,8 @@ DISPATCH_HEADER := $(BUILD_DIR)/dispatch.h
 DEPARTED_MANIFEST := tests/usbdev-ioctl-departed.tbl
 DEPARTED_GENERATOR := scripts/gen-usbdev-ioctl-departed.py
 DEPARTED_HEADER := $(BUILD_DIR)/usbdev-ioctl-departed-vectors.h
-HVF_LDFLAGS := -framework Hypervisor -framework IOKit -framework CoreFoundation -arch arm64
+HVF_LDFLAGS := -framework Hypervisor -framework IOKit -framework CoreFoundation \
+	-framework AudioToolbox -framework CoreAudio -arch arm64
 
 # Generated headers under build/ that must exist before compiling sources that
 # include them.
@@ -468,6 +471,11 @@ $(BUILD_DIR)/test-rlimit-cpu: tests/test-rlimit-cpu.c | $(BUILD_DIR)
 
 # test-epoll changes a registration while a second thread waits.
 $(BUILD_DIR)/test-epoll: tests/test-epoll.c | $(BUILD_DIR)
+	@echo "  CROSS   $< (with -lpthread)"
+	$(Q)$(CROSS_COMPILE)gcc $(CROSS_TEST_CFLAGS) -o $@ $< -lpthread
+
+# test-sound has second threads that make calls on a stream in use.
+$(BUILD_DIR)/test-sound: tests/test-sound.c | $(BUILD_DIR)
 	@echo "  CROSS   $< (with -lpthread)"
 	$(Q)$(CROSS_COMPILE)gcc $(CROSS_TEST_CFLAGS) -o $@ $< -lpthread
 

@@ -302,6 +302,25 @@ INVENTORY = {
         "The loop can reap an exited child before its backoff reports EINTR, "
         "so re-execution would observe different process state.",
     ),
+    "syscall/sound.c::sound_file_read": (
+        "restartable",
+        "Waits for a control event that never comes; nothing was read.",
+    ),
+    "syscall/sound.c::sound_enlist": (
+        "restartable",
+        "Waits for a free stream before the open is in any table.",
+    ),
+    "syscall/sound.c::pcm_wait": (
+        "restartable",
+        "A blocked write reports EINTR only before a frame is queued, and a "
+        "second DRAIN waits for the same end. The limit is for a stream that "
+        "stands still, so it may start again.",
+    ),
+    "syscall/sound.c::pcm_write": (
+        "restartable",
+        "Reports EINTR only from pcm_wait before the first frame; its own look "
+        "for a signal comes after a buffer of frames and returns their count.",
+    ),
     "syscall/syscall.c::sc_flock": (
         "restartable",
         "The nonblocking flock probe changes nothing before the backoff waits.",

@@ -425,7 +425,7 @@ static fuse_file_t fuse_files[FUSE_MAX_OPEN_FILES];
 static fuse_dev_binding_t fuse_dev_bindings[FD_TABLE_SIZE];
 static fuse_file_binding_t fuse_file_bindings[FD_TABLE_SIZE];
 static int fuse_next_mount_id = 100;
-static int fuse_live_sessions; /* sessions holding notify_wr, under fuse_lock */
+static int fuse_live_sessions; /* reserved or live sessions, under fuse_lock */
 
 static const char *skip_slashes(const char *s)
 {

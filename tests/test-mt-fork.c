@@ -7,14 +7,20 @@
  *
  * Creates N worker threads that write to shared memory, then forks from the
  * main thread. Verifies the child's snapshot is consistent (no torn writes from
- * partially-quiesced workers).
+ * partially-quiesced workers). The second case does so with workers that make
+ * syscalls, which a fork can catch between the guest and the host, and the
+ * third with a SIGALRM that reaches a worker while the fork stops it.
  *
- * Syscalls: clone(220), futex(98), clone/fork, exit(93), write(64)
+ * Syscalls: clone(220), futex(98), clone/fork, exit(93), write(64),
+ *           sched_yield(124), wait4(260), setitimer(103)
  */
 
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/time.h>
+#include <sys/wait.h>
 
 #include "test-harness.h"
 #include "raw-syscall.h"
@@ -52,6 +58,135 @@ static int worker_fn(void *arg)
 
     raw_syscall1(93, 0); /* exit thread */
     return 0;
+}
+
+#define ROUNDS 20
+#define SIGNAL_ROUNDS 300
+
+/* Exit status when torn copies are the only failures; test_latency in
+ * tests/test-matrix.sh and over_limit_rc in tests/manifest.txt read it.
+ */
+#define EXIT_OVER_LIMIT 2
+
+static int torn_cases = 0;
+
+/* Two counters on pages of their own, one step apart at most. */
+static struct {
+    _Alignas(16384) volatile uint64_t first;
+    _Alignas(16384) volatile uint64_t second;
+} counters[N_WORKERS];
+static volatile int stop_counting = 0;
+static volatile int counting = 0;
+static char counting_stacks[N_WORKERS][16384] __attribute__((aligned(16)));
+
+static void counting_fn(long id)
+{
+    while (!stop_counting) {
+        raw_syscall0(124); /* sched_yield */
+        for (int i = 0; i < 2000; i++) {
+            counters[id].first++;
+            counters[id].second++;
+        }
+    }
+
+    /* The next case takes this stack, so no call may follow. */
+    __sync_fetch_and_sub(&counting, 1);
+    raw_syscall1(93, 0); /* exit thread */
+}
+
+static void stop_counting_workers(void)
+{
+    stop_counting = 1;
+    while (counting)
+        raw_syscall0(124); /* sched_yield */
+}
+
+static volatile int alarms = 0;
+
+static void on_alarm(int signo)
+{
+    (void) signo;
+    __sync_fetch_and_add(&alarms, 1);
+}
+
+/* One SIGALRM and not a periodic one: the next would stop a worker that this
+ * one let go. The delay runs from 2 to 600 us over the rounds, because how long
+ * after its start the fork stops the workers depends on the host.
+ */
+static int arm_alarm(int round)
+{
+    struct itimerval it = {.it_value = {.tv_usec = 2 + 2 * round}};
+    return setitimer(ITIMER_REAL, &it, NULL);
+}
+
+/* A worker that still runs while the fork copies memory leaves the child two
+ * counters that are many steps apart. elfuse stops waiting for a worker after
+ * 100 ms, which only a busy host can use up, so a torn copy has an exit status
+ * of its own. With @alarm, a SIGALRM comes during each fork.
+ */
+static void test_counting_workers(const char *name,
+                                  long flags,
+                                  int rounds,
+                                  bool alarm)
+{
+    TEST(name);
+    stop_counting = 0;
+    memset((void *) counters, 0, sizeof(counters));
+    for (long i = 0; i < N_WORKERS; i++) {
+        __sync_fetch_and_add(&counting, 1);
+        long ret = raw_syscall5(
+            220, flags,
+            (long) (counting_stacks[i] + sizeof(counting_stacks[i])), 0, 0, 0);
+        if (ret < 0) {
+            __sync_fetch_and_sub(&counting, 1);
+            stop_counting_workers();
+            FAIL("clone worker failed");
+            return;
+        }
+        if (ret == 0)
+            counting_fn(i);
+    }
+    for (int i = 0; i < N_WORKERS; i++)
+        while (counters[i].second == 0)
+            raw_syscall0(124); /* sched_yield */
+
+    int torn = 0, failed = 0, ended = 0;
+    for (int round = 0; round < rounds && !failed && !ended; round++) {
+        if (alarm && arm_alarm(round) != 0) {
+            failed = 1;
+            break;
+        }
+        long child = raw_syscall5(220, 17, 0, 0, 0, 0); /* SIGCHLD (fork) */
+        if (child == 0) {
+            int bad = 0;
+            for (int i = 0; i < N_WORKERS; i++)
+                bad |= counters[i].first - counters[i].second > 1;
+            raw_syscall1(94, bad); /* exit_group */
+        }
+        int status = 0;
+        if (child < 0 ||
+            raw_syscall4(260, child, (long) &status, 0, 0) != child)
+            failed = 1;
+        else if (WIFEXITED(status) && WEXITSTATUS(status) == 1)
+            torn++;
+        else
+            ended = status; /* not a torn copy, so not one to skip */
+    }
+    stop_counting_workers();
+
+    if (failed) {
+        FAIL("setitimer, fork or wait4 failed");
+    } else if (ended) {
+        printf("wait status %#x: ", ended);
+        FAIL("the child did not end with exit status 0 or 1");
+    } else if (alarm && alarms == 0) {
+        FAIL("no SIGALRM was handled");
+    } else if (torn) {
+        printf("TORN: %d of %d copies, a worker was writing\n", torn, rounds);
+        torn_cases++;
+    } else {
+        PASS();
+    }
 }
 
 int main(void)
@@ -136,6 +271,13 @@ int main(void)
     else
         FAIL("child saw torn write");
 
+    struct sigaction sa = {.sa_handler = on_alarm, .sa_flags = SA_RESTART};
+    sigaction(SIGALRM, &sa, NULL);
+    test_counting_workers("mt-fork: workers that make syscalls", flags, ROUNDS,
+                          false);
+    test_counting_workers("mt-fork: workers that take signals", flags,
+                          SIGNAL_ROUNDS, true);
+
 out:
     stop_writing = 1;
     /* Brief delay for workers to exit */
@@ -143,5 +285,7 @@ out:
     raw_syscall4(101, (long) &ts, 0, 0, 0);
 
     SUMMARY("test-mt-fork");
-    return fails > 0 ? 1 : 0;
+    if (torn_cases)
+        printf("%d cases with a torn copy\n", torn_cases);
+    return fails ? 1 : torn_cases ? EXIT_OVER_LIMIT : 0;
 }

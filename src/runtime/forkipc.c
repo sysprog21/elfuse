@@ -1634,10 +1634,10 @@ static int clone_open_channels(bool is_vfork,
 
     /* A fork-child that dies mid-handshake makes every send on this socket
      * raise SIGPIPE, which elfuse leaves at its default terminate disposition
-     * (only SIGUSR2 and SIGALRM are masked at bring-up), so the whole host
-     * process would die instead of the clone failing. Suppress it per-socket
-     * the way syscall/net.c does for guest sockets; the option rides on the
-     * file description, so the spawned child inherits it.
+     * (only SIGUSR1, SIGUSR2 and SIGALRM are masked at bring-up), so the whole
+     * host process would die instead of the clone failing. Suppress it
+     * per-socket the way syscall/net.c does for guest sockets; the option rides
+     * on the file description, so the spawned child inherits it.
      *
      * Failing the clone beats continuing without it: proceeding would leave the
      * host one dead child away from being killed by a signal it never handles,

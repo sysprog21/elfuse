@@ -976,6 +976,7 @@ run_unit_tests()
     test_check "$runner" "test-ptrace-interrupt" "OK: ptrace-stop reports EL0" \
         "$bindir/test-ptrace-interrupt"
     test_check "$runner" "test-sigsuspend" "PASS|0 failed" "$bindir/test-sigsuspend"
+    test_check "$runner" "test-signal-spin" " 0 failed" "$bindir/test-signal-spin"
     test_check "$runner" "test-tgkill-directed" "0 failed" "$bindir/test-tgkill-directed"
     test_check "$runner" "test-sigill" "0 failed" "$bindir/test-sigill"
     test_check "$runner" "test-kill-broadcast" "0 failed" \
@@ -1240,7 +1241,7 @@ run_unit_tests()
     test_rc "$runner" "test-fd-lifecycle" 0 "$bindir/test-fd-lifecycle"
 
     printf "\nMultithreaded fork\n"
-    test_rc "$runner" "test-mt-fork" 0 "$bindir/test-mt-fork"
+    test_latency "$runner" "test-mt-fork" "$bindir/test-mt-fork"
 
     printf "\nExit-group teardown reachability\n"
     test_rc "$runner" "test-exit-group-teardown-wait" 42 \

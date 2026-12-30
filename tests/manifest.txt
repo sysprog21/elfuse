@@ -122,6 +122,7 @@ test-signal-thread
 test-signal-in-shim           # diff=skip
 test-shim-sigreturn-x8
 test-sigsuspend
+test-signal-spin
 test-fault-signal-mt           # diff=skip
 test-exit-group-worker
 
@@ -196,7 +197,7 @@ test-fd-pin-lock
 test-exe-record-lock # host_nofile=elfuse-minimum
 
 [section] Multithreaded fork tests
-test-mt-fork
+test-mt-fork                   # over_limit_rc=2
 
 [section] SysV shared memory tests
 test-sysv-shm

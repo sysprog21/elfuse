@@ -842,7 +842,8 @@ bool thread_destroy_all_vcpus(hv_vcpu_t main_vcpu,
     return main_destroyed;
 }
 
-void thread_interrupt_all(void)
+/* Kick every active vCPU, or only those whose thread asked for it. */
+static void interrupt_vcpus(bool requested_only)
 {
     /* Collect active vCPUs and kick them out of hv_vcpu_run() in one critical
      * section. hv_vcpus_exit must run under thread_lock, not after releasing
@@ -860,15 +861,37 @@ void thread_interrupt_all(void)
     int count = 0;
 
     pthread_mutex_lock(&thread_lock);
-    THREAD_FOR_EACH_ACTIVE (t)
-        if (t->vcpu_valid) /* skip bring-up/torn-down slots */
-            vcpus[count++] = t->vcpu;
+    THREAD_FOR_EACH_ACTIVE (t) {
+        if (!t->vcpu_valid) /* skip bring-up/torn-down slots */
+            continue;
+        if (requested_only && !t->kick_requested)
+            continue;
+        t->kick_requested = false;
+        vcpus[count++] = t->vcpu;
+    }
 
     /* Each kicked vCPU sees HV_EXIT_REASON_CANCELED and checks pending signals
      * / teardown.
      */
     if (count > 0)
         hv_vcpus_exit(vcpus, (uint32_t) count);
+    pthread_mutex_unlock(&thread_lock);
+}
+
+void thread_interrupt_all(void)
+{
+    interrupt_vcpus(false);
+}
+
+void thread_interrupt_requested(void)
+{
+    interrupt_vcpus(true);
+}
+
+void thread_request_kick(void)
+{
+    pthread_mutex_lock(&thread_lock);
+    current_thread->kick_requested = true;
     pthread_mutex_unlock(&thread_lock);
 }
 
@@ -1020,6 +1043,14 @@ void thread_resume_siblings(void)
      */
     pthread_cond_broadcast(&fork_window_closed_cond);
     pthread_mutex_unlock(&thread_lock);
+}
+
+bool thread_fork_barrier_armed(void)
+{
+    pthread_mutex_lock(&thread_lock);
+    bool armed = fork_quiesce_active;
+    pthread_mutex_unlock(&thread_lock);
+    return armed;
 }
 
 bool thread_fork_barrier_check(void)

@@ -659,10 +659,10 @@ int proc_send_guest_signal(pid_t host_pid,
                            int64_t target_guest_pid,
                            int signum);
 
-/* Block the vCPU-preemption signals (SIGUSR2 doorbell, SIGALRM timeout) on the
- * calling thread and start the dedicated sigwait thread that consumes them.
- * Call once from the main thread before any vCPU thread is created; the
- * posix_spawn fork-child re-runs it in its own process.
+/* Block the vCPU-preemption signals (SIGUSR1 kick request, SIGUSR2 doorbell,
+ * SIGALRM timeout) on the calling thread and start the dedicated sigwait thread
+ * that consumes them. Call once from the main thread before any vCPU thread is
+ * created; the posix_spawn fork-child re-runs it in its own process.
  *
  * Returns 0 on success, -1 if the sigwait thread cannot be started (fatal for
  * this process).

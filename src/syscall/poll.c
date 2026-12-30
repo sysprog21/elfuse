@@ -639,6 +639,9 @@ int64_t sys_ppoll(guest_t *g,
      */
     int poll_timeout_ms = s->invalid_count > 0 ? 0 : timeout_ms;
 
+    /* The SIGALRM of a timer that is due makes a signalfd ready. */
+    itimer_real_settle();
+
     /* A finite wait runs to this deadline in slices; an unbounded one has none
      * and re-arms forever. A zero timeout is a poll, not a wait, and keeps its
      * single non-blocking call.
@@ -1383,6 +1386,9 @@ int64_t sys_pselect6(guest_t *g,
         goto pselect_fault;
     if (mask_rc < 0)
         goto pselect_inval;
+
+    /* The SIGALRM of a timer that is due makes a signalfd ready. */
+    itimer_real_settle();
 
     /* Add the wakeup pipe so exit_group/futex/signal requests interrupt the
      * wait at once. A finite wait needs it as much as an indefinite one:
@@ -3097,6 +3103,9 @@ int64_t sys_epoll_pwait(guest_t *g,
      */
     bool has_timeout = (timeout_ms >= 0);
     int64_t deadline_ms = has_timeout ? poll_now_ms() + timeout_ms : -1;
+
+    /* The SIGALRM of a timer that is due makes a signalfd ready. */
+    itimer_real_settle();
 
     /* A hangup that is already pending must not wait out the caller's timeout.
      * kqueue will never report it, so a finite epoll_wait would otherwise block

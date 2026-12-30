@@ -1167,6 +1167,7 @@ retry:
      * parked, and the block-or-report decision below is made fresh each round.
      */
     nonblock = fd_guest_nonblock(guest_fd);
+    itimer_real_settle();
 
     pthread_mutex_lock(&sfd_lock);
     int slot = signalfd_find(guest_fd);

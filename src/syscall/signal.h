@@ -426,11 +426,13 @@ bool signal_pending_fatal(void);
 bool signal_claim_interruption(void);
 
 /* True if anything that would normally be drained by signal_check_timer is
- * currently live: an unblocked pending signal, OR any of the three guest
- * itimers is armed. The shim's identity fast path consults this (indirectly via
- * shim_globals attention flag) to decide whether to skip the HVC #5 round-trip.
- * Whenever this returns true, the shim must take the slow path so the
- * epilogue's signal_check_timer + queue drain runs.
+ * currently live: an unblocked pending signal, or an armed guest timer that no
+ * thread fires. ITIMER_REAL is one only while the host timer thread, one for
+ * the process and started by the first arm, has not started yet or could not.
+ * The shim's identity fast path consults this (indirectly via shim_globals
+ * attention flag) to decide whether to skip the HVC #5 round-trip. Whenever
+ * this returns true, the shim must take the slow path so the epilogue's
+ * signal_check_timer + queue drain runs.
  */
 bool signal_attention_needed(void);
 
@@ -690,11 +692,19 @@ void signal_get_itimer_virt(int which,
  */
 void signal_check_timer(void);
 
-/* ITIMER_REAL only. A blocking wait must not advance ITIMER_VIRTUAL or
- * ITIMER_PROF: those are charged to guest CPU time, and a thread parked in a
- * host call spends none.
+/* The same for a blocking wait: always advances the POSIX timers, and
+ * ITIMER_REAL while the process's one host timer thread has not started yet, or
+ * could not. It must not advance ITIMER_VIRTUAL or ITIMER_PROF: those are
+ * charged to guest CPU time, and a thread parked in a host call spends none.
  */
 void signal_check_timer_real(void);
+
+/* Queue the SIGALRM of an ITIMER_REAL that is due, also while its host thread
+ * runs, which may not have woken yet. For a call that shows the pending signals
+ * or unblocks them: on Linux an expiry that has passed is pending by then.
+ * Takes sig_lock.
+ */
+void itimer_real_settle(void);
 
 /* Process-wide POSIX timers with REALTIME/MONOTONIC clocks and
  * SIGEV_SIGNAL/SIGEV_NONE notification. BOOTTIME uses monotonic time, as in

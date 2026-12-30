@@ -17,10 +17,10 @@
  *           the guest because a closed mount path stays a tombstone.
  *   fdtable The guest descriptor table is full, so opening /dev/fuse has to
  *           fail with EMFILE, the errno the descriptor allocator set, not
- * EPERM.
- *   limit    The guest holds FUSE_MAX_SESSIONS (HOST_FD_RESERVE / 2) /dev/fuse
- *           fds, so the next open must fail with ENFILE without consuming a
- *           descriptor pair; after closing one held fd, the next open succeeds.
+ *           EPERM.
+ *   limit   The guest holds FUSE_MAX_SESSIONS /dev/fuse fds, so the next open
+ *           must fail with ENFILE without consuming a descriptor pair; after
+ *           closing one held fd, the next open succeeds.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -225,7 +225,7 @@ static void run_fd_table_full(void)
             break;
         fillers[n++] = fd;
     }
-    if (errno != EMFILE) {
+    if (n == 64 || errno != EMFILE) {
         fprintf(stderr, "filling the fd table stopped with errno=%d\n", errno);
         failures++;
     } else {
@@ -254,8 +254,10 @@ static void run_rounds(void)
     struct round_ctx ctx[ROUNDS];
     int done = 0;
     const char *scratch = getenv("ELFUSE_FUSE_SESSION_SCRATCH");
-    if (!scratch || !scratch[0])
-        scratch = "/tmp";
+    if (!scratch || !scratch[0]) {
+        fprintf(stderr, "ELFUSE_FUSE_SESSION_SCRATCH unset; run via make\n");
+        exit(1);
+    }
     for (int r = 0; r < ROUNDS; r++) {
         snprintf(ctx[r].mount_dir, sizeof(ctx[r].mount_dir),
                  "%s/elfuse-fuse-session-%d-XXXXXX", scratch, r + 1);
@@ -320,7 +322,7 @@ static void run_rounds(void)
 
 static void run_session_limit(void)
 {
-    enum { MAX_SESSIONS = HOST_FD_RESERVE / 2 };
+    enum { MAX_SESSIONS = FUSE_MAX_SESSIONS };
     int held[MAX_SESSIONS];
     int opened = 0;
     for (int i = 0; i < MAX_SESSIONS; i++) {

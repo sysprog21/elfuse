@@ -43,6 +43,7 @@
  * file takes are placed in the order at the top of syscall/internal.h.
  */
 
+#include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -247,19 +248,12 @@ typedef struct {
 #define FUSE_MAX_OPEN_FILES 128
 #define FUSE_MAX_PENDING 128
 
-/* Each live /dev/fuse session keeps one host descriptor outside the guest fd
- * table: the write end of its notify pipe (the read end backs the guest fd).
- * Cap live sessions at half of HOST_FD_RESERVE so a guest cannot consume the
- * plumbing reserve and starve internal pipes and fork IPC with EMFILE. A dead
- * session closes notify_wr in fuse_fd_cleanup and stops counting at once.
- */
-#define FUSE_MAX_SESSIONS (HOST_FD_RESERVE / 2)
-
 /* Per-session capacity for held lookup references. Sized for recursive
  * directory walks (ls -R style) without pushing the per-session struct into
- * multi-page territory; node_refs at this cap is ~96 KiB, kept off the stack.
- * Beyond this, fuse_lookup_locked() emits a compensating FORGET to keep the
- * daemon balanced instead of leaking a reference.
+ * multi-page territory. The table lives in fuse_node_refs_t, a separate
+ * ~144 KiB allocation freed when the daemon closes /dev/fuse. Beyond this,
+ * fuse_lookup_locked() emits a compensating FORGET to keep the daemon balanced
+ * instead of leaking a reference.
  */
 #define FUSE_MAX_NODE_REFS 4096
 
@@ -598,16 +592,18 @@ static void fuse_session_get_locked(fuse_session_t *session)
     session->refcount++;
 }
 
+/* Uncount one live session. Caller holds fuse_lock.
+ */
+static void fuse_session_drop_live_slot_locked(void)
+{
+    assert(fuse_live_sessions > 0);
+    fuse_live_sessions--;
+}
+
 /* Close the notify pipe write end, dropping the session's one host descriptor
  * outside the guest fd table. Caller holds fuse_lock (and, when called from a
  * teardown path, session->lock so a concurrent queue cannot write).
  */
-static void fuse_session_drop_live_slot_locked(void)
-{
-    if (fuse_live_sessions > 0)
-        fuse_live_sessions--;
-}
-
 static void fuse_session_close_notify_locked(fuse_session_t *session)
 {
     if (session->notify_wr < 0)
@@ -624,14 +620,8 @@ static void fuse_session_close_notify_locked(fuse_session_t *session)
  * The /dev/fuse fd is itself one of the session's refs (taken when the fd is
  * allocated, dropped in fuse_fd_cleanup), so the only path that can drive
  * refcount to zero runs through fuse_fd_cleanup setting session->closed = true
- * and session->daemon_dead = true before its matching put. Any residual
- * node_refs entries at this point therefore cannot reach the daemon --
- * fuse_emit_forget_multi_locked short- circuits on daemon_dead -- so no
- * terminal FUSE_FORGET sweep is emitted here. The compensating FORGET paths
- * elsewhere in this file (fuse_lookup_locked overflow, fuse_walk_path_locked
- * mid-walk drop failure, fuse_open_path error exits) keep the daemon's nlookup
- * view balanced while the daemon is still alive; teardown after the daemon's
- * exit needs no further reconciliation.
+ * and session->daemon_dead = true before its matching put. `refs` is NULL here
+ * except on the fuse_proc_open error path, where no daemon ever existed.
  */
 static void fuse_session_put_locked(fuse_session_t *session)
 {
@@ -1606,15 +1596,8 @@ int fuse_proc_open(int linux_flags)
     pthread_mutex_unlock(&fuse_lock);
 
     fuse_session_t *session = calloc(1, sizeof(*session));
-    if (!session) {
-        pthread_mutex_lock(&fuse_lock);
-        fuse_session_drop_live_slot_locked();
-        pthread_mutex_unlock(&fuse_lock);
-        errno = ENOMEM;
-        return -1;
-    }
-    session->refs = calloc(1, sizeof(*session->refs));
-    if (!session->refs) {
+    fuse_node_refs_t *refs = session ? calloc(1, sizeof(*refs)) : NULL;
+    if (!refs) {
         free(session);
         pthread_mutex_lock(&fuse_lock);
         fuse_session_drop_live_slot_locked();
@@ -1622,6 +1605,7 @@ int fuse_proc_open(int linux_flags)
         errno = ENOMEM;
         return -1;
     }
+    session->refs = refs;
     session->refcount = 1; /* held by the /dev/fuse fd itself */
     pthread_mutex_init(&session->lock, NULL);
     pthread_cond_init(&session->queue_cond, NULL);
@@ -1832,14 +1816,13 @@ int64_t sys_mount(guest_t *g,
         mount->mount_id = fuse_next_mount_id++;
         atomic_store_explicit(&fuse_any_mount, true, memory_order_release);
     }
-    int mount_id = mount ? mount->mount_id : 0;
-    pthread_mutex_unlock(&fuse_lock);
     if (!mount) {
-        pthread_mutex_lock(&fuse_lock);
         fuse_session_put_locked(session);
         pthread_mutex_unlock(&fuse_lock);
         return -LINUX_ENOMEM;
     }
+    int mount_id = mount->mount_id;
+    pthread_mutex_unlock(&fuse_lock);
 
     pthread_mutex_lock(&session->lock);
     int init_rc = fuse_send_init_locked(session);

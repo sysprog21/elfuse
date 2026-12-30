@@ -18,6 +18,9 @@
  *   fdtable The guest descriptor table is full, so opening /dev/fuse has to
  *           fail with EMFILE, the errno the descriptor allocator set, not
  * EPERM.
+ *   limit    The guest holds FUSE_MAX_SESSIONS (HOST_FD_RESERVE / 2) /dev/fuse
+ *           fds, so the next open must fail with ENFILE without consuming a
+ *           descriptor pair; after closing one held fd, the next open succeeds.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -32,6 +35,7 @@
 #include <unistd.h>
 
 #include "linux-fuse.h"
+#include "../src/elfuse-limits.h"
 
 #define ROUNDS 12
 
@@ -314,8 +318,55 @@ static void run_rounds(void)
     }
 }
 
+static void run_session_limit(void)
+{
+    enum { MAX_SESSIONS = HOST_FD_RESERVE / 2 };
+    int held[MAX_SESSIONS];
+    int opened = 0;
+    for (int i = 0; i < MAX_SESSIONS; i++) {
+        held[i] = open("/dev/fuse", O_RDWR);
+        if (held[i] < 0) {
+            fprintf(stderr,
+                    "session limit: open %d of %d failed errno=%d (%s)\n",
+                    i + 1, MAX_SESSIONS, errno, strerror(errno));
+            failures++;
+            break;
+        }
+        opened++;
+    }
+    if (opened == MAX_SESSIONS) {
+        errno = 0;
+        int extra = open("/dev/fuse", O_RDWR);
+        if (extra >= 0 || errno != ENFILE) {
+            fprintf(stderr,
+                    "session limit: open past cap returned %d errno=%d, want ENFILE\n",
+                    extra, errno);
+            failures++;
+            if (extra >= 0)
+                close(extra);
+        }
+        close(held[0]);
+        held[0] = -1;
+        errno = 0;
+        int again = open("/dev/fuse", O_RDWR);
+        if (again < 0) {
+            fprintf(stderr,
+                    "session limit: open after close failed errno=%d (%s)\n",
+                    errno, strerror(errno));
+            failures++;
+        } else {
+            close(again);
+        }
+    }
+    for (int i = 0; i < opened; i++) {
+        if (held[i] >= 0)
+            close(held[i]);
+    }
+}
+
 int main(void)
 {
+    run_session_limit();
     run_fd_table_full();
     run_rounds();
     if (failures) {

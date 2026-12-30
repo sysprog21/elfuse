@@ -602,14 +602,19 @@ static void fuse_session_get_locked(fuse_session_t *session)
  * outside the guest fd table. Caller holds fuse_lock (and, when called from a
  * teardown path, session->lock so a concurrent queue cannot write).
  */
+static void fuse_session_drop_live_slot_locked(void)
+{
+    if (fuse_live_sessions > 0)
+        fuse_live_sessions--;
+}
+
 static void fuse_session_close_notify_locked(fuse_session_t *session)
 {
     if (session->notify_wr < 0)
         return;
     close(session->notify_wr);
     session->notify_wr = -1;
-    if (fuse_live_sessions > 0)
-        fuse_live_sessions--;
+    fuse_session_drop_live_slot_locked();
 }
 
 /* Drop a session reference under fuse_lock. The last one destroys the
@@ -1588,14 +1593,32 @@ void fuse_init(void)
 
 int fuse_proc_open(int linux_flags)
 {
+    /* Reserve a live-session slot before allocating anything or creating a
+     * pipe: a guest at the cap must not pay for a refused open.
+     */
+    pthread_mutex_lock(&fuse_lock);
+    if (fuse_live_sessions >= FUSE_MAX_SESSIONS) {
+        pthread_mutex_unlock(&fuse_lock);
+        errno = ENFILE;
+        return -1;
+    }
+    fuse_live_sessions++;
+    pthread_mutex_unlock(&fuse_lock);
+
     fuse_session_t *session = calloc(1, sizeof(*session));
     if (!session) {
+        pthread_mutex_lock(&fuse_lock);
+        fuse_session_drop_live_slot_locked();
+        pthread_mutex_unlock(&fuse_lock);
         errno = ENOMEM;
         return -1;
     }
     session->refs = calloc(1, sizeof(*session->refs));
     if (!session->refs) {
         free(session);
+        pthread_mutex_lock(&fuse_lock);
+        fuse_session_drop_live_slot_locked();
+        pthread_mutex_unlock(&fuse_lock);
         errno = ENOMEM;
         return -1;
     }
@@ -1621,6 +1644,7 @@ int fuse_proc_open(int linux_flags)
     if (pipe(notify_pipe) < 0) {
         int e = errno;
         pthread_mutex_lock(&fuse_lock);
+        fuse_session_drop_live_slot_locked();
         fuse_session_put_locked(session);
         pthread_mutex_unlock(&fuse_lock);
         errno = e;
@@ -1630,19 +1654,6 @@ int fuse_proc_open(int linux_flags)
     fcntl(notify_pipe[1], F_SETFL, O_NONBLOCK);
     fcntl(notify_pipe[0], F_SETFD, FD_CLOEXEC);
     fcntl(notify_pipe[1], F_SETFD, FD_CLOEXEC);
-    pthread_mutex_lock(&fuse_lock);
-    if (fuse_live_sessions >= FUSE_MAX_SESSIONS) {
-        pthread_mutex_unlock(&fuse_lock);
-        close(notify_pipe[0]);
-        close(notify_pipe[1]);
-        pthread_mutex_lock(&fuse_lock);
-        fuse_session_put_locked(session);
-        pthread_mutex_unlock(&fuse_lock);
-        errno = ENFILE;
-        return -1;
-    }
-    fuse_live_sessions++;
-    pthread_mutex_unlock(&fuse_lock);
     session->notify_wr = notify_pipe[1];
 
     int guest_fd = fd_alloc(FD_FUSE_DEV, notify_pipe[0], fuse_fd_cleanup);

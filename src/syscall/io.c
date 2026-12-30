@@ -2281,14 +2281,11 @@ static int64_t usbdev_vec_read(guest_t *g,
     return ret;
 }
 
-/* readv on the render node. Linux checks the vector itself, but drm_read looks
- * for an event before it touches a buffer, so a bad buffer is no error here.
+/* The bytes a guest vector describes, or -LINUX_* for a bad one. No buffer is
+ * looked at.
  */
-static int64_t render_readv(guest_t *g, int fd, uint64_t iov_gva, int iovcnt)
+static int64_t guest_iov_total(guest_t *g, uint64_t iov_gva, int iovcnt)
 {
-    int64_t refused = render_read_refused(fd, FD_RENDER);
-    if (refused < 0)
-        return refused;
     if (!iov_count_ok(iovcnt))
         return -LINUX_EINVAL;
     uint64_t total = 0;
@@ -2301,7 +2298,18 @@ static int64_t render_readv(guest_t *g, int fd, uint64_t iov_gva, int iovcnt)
         if (!iov_total_add(total, iov.iov_len, &total))
             return -LINUX_EINVAL;
     }
-    return total ? render_read(fd) : 0;
+    return (int64_t) total;
+}
+
+/* readv on the render node. Linux checks the vector itself, but drm_read looks
+ * for an event before it touches a buffer, so a bad buffer is no error here.
+ */
+static int64_t render_readv(guest_t *g, int fd, uint64_t iov_gva, int iovcnt)
+{
+    int64_t ret = render_read_refused(fd, FD_RENDER);
+    if (ret == 0)
+        ret = guest_iov_total(g, iov_gva, iovcnt);
+    return ret > 0 ? render_read(fd) : ret;
 }
 
 int64_t sys_readv(guest_t *g, int fd, uint64_t iov_gva, int iovcnt)
@@ -4235,9 +4243,9 @@ static int64_t splice_out_check(int out_hfd)
     return 0;
 }
 
-/* What splice and sendfile owe when an end is the node, a dma-buf or a fence,
- * which have neither operation: EBADF for the mode of either end first, then
- * EINVAL. 0 when neither end is one.
+/* What splice and sendfile owe when an end is of a type with neither operation:
+ * EBADF for the mode of either end first, then EINVAL. 0 when neither end is
+ * one.
  */
 static int64_t splice_render_refused(int in_fd,
                                      int in_type,
@@ -4249,8 +4257,8 @@ static int64_t splice_render_refused(int in_fd,
     int64_t err = render_splice_refused(in_fd, in_type, out_fd, out_type);
     if (err != -LINUX_EINVAL)
         return err;
-    if ((!render_owns_type(in_type) && splice_in_check(in_hfd) < 0) ||
-        (!render_owns_type(out_type) &&
+    if ((!fd_type_no_splice(in_type) && splice_in_check(in_hfd) < 0) ||
+        (!fd_type_no_splice(out_type) &&
          splice_out_check(out_hfd) == -LINUX_EBADF))
         return -LINUX_EBADF;
     return err;
@@ -4295,8 +4303,9 @@ int64_t sys_sendfile(guest_t *g,
     if (err == -LINUX_EINVAL && count == 0 &&
         (offset_gva == 0 || offset >= 0) &&
         (out_st.type == FD_PIPE ||
-         (render_owns_type(in_st.type) ? in_st.type != FD_SYNC_FILE
-                                       : lseek(in_ref.fd, 0, SEEK_CUR) >= 0))) {
+         (fd_type_no_splice(in_st.type)
+              ? in_st.type != FD_SYNC_FILE
+              : lseek(in_ref.fd, 0, SEEK_CUR) >= 0))) {
         err = 0;
         goto out_sendfile;
     }
@@ -4877,7 +4886,7 @@ int64_t sys_vmsplice(guest_t *g,
         host_fd_ref_close(&host_ref);
         return -LINUX_EINVAL; /* UIO_MAXIOV */
     }
-    const bool no_pipe = render_owns_type(vm_st.type);
+    const bool no_pipe = fd_type_no_splice(vm_st.type);
 
     size_t total = 0;
     for (unsigned long i = 0; i < nr_segs; i++) {

@@ -821,19 +821,19 @@ static int path_rewrite_dev_climb(path_translation_t *tx,
     return 0;
 }
 
-/* Rewrite a name that leaves /dev/dri by its first component. That directory
- * exists only here, so no other layer can apply the '..'. One after the node or
- * an absent name stays, and fails the walk there.
+/* Rewrite a name that leaves a directory of /dev by its first component, which
+ * @climb spells: the directory and "/..". The directory exists only here, so no
+ * other layer can apply the '..'. One after a node or an absent name stays, and
+ * fails the walk there.
  *
  * Returns whether the name changed.
  */
-static bool path_rewrite_dri_climb(path_translation_t *tx)
+static bool path_rewrite_flat_climb(path_translation_t *tx, const char *climb)
 {
-    static const char climb[] = RENDER_DEV_DIR "/..";
-    if (!render_available() ||
-        !path_prefix_match(tx->guest_path, climb, sizeof(climb) - 1))
+    const size_t len = strlen(climb);
+    if (!path_prefix_match(tx->guest_path, climb, len))
         return false;
-    const char *rest = tx->guest_path + sizeof(climb) - 1;
+    const char *rest = tx->guest_path + len;
     rest += strspn(rest, "/");
     char resolved[LINUX_PATH_MAX];
     snprintf(resolved, sizeof(resolved), "/dev/%s", *rest ? rest : ".");
@@ -858,7 +858,8 @@ static int path_rewrite_usb_aliases(path_translation_t *tx,
     do {
         if (path_rewrite_dev_climb(tx, flags, walk) < 0)
             return -1;
-    } while (path_rewrite_dri_climb(tx));
+    } while (render_available() &&
+             path_rewrite_flat_climb(tx, RENDER_DEV_DIR "/.."));
 
     /* A /sys walk that passes through one of the synthetic USB `subsystem`
      * symlinks is rewritten to the canonical guest spelling of where it lands,

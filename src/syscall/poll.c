@@ -2293,13 +2293,14 @@ static void epoll_delete_filters(int kq, int host_fd, const epoll_reg_t *reg)
 }
 
 /* Fill @change with the knote that watches one direction of @host_fd for a
- * registration of @events.
+ * registration of @events. With @any_byte a readable byte fires it even when
+ * @events does not ask to read.
  */
 static void epoll_build_filter(struct kevent *change,
                                int host_fd,
                                int16_t filter,
                                uint32_t events,
-                               bool usbdev,
+                               bool any_byte,
                                int gfd)
 {
     /* EPOLLET maps to EV_CLEAR. Idle re-poll, full drain, and post-drain
@@ -2334,7 +2335,7 @@ static void epoll_build_filter(struct kevent *change,
      * see no case they did not see before.
      */
     bool eof_only =
-        filter == EVFILT_READ && !usbdev && !(events & LINUX_EPOLL_READABLE);
+        filter == EVFILT_READ && !any_byte && !(events & LINUX_EPOLL_READABLE);
 
     /* The udata identifies the guest fd. */
     EV_SET(change, host_fd, filter, kflags, eof_only ? NOTE_LOWAT : 0,

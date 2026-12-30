@@ -739,6 +739,14 @@ static inline bool fd_type_is_synthetic(int type)
            type == FD_EPOLL || type == FD_USBDEV;
 }
 
+/* The render node, its dma-bufs and fences: files with neither splice nor
+ * fallocate, whose host descriptor holds no guest data.
+ */
+static inline bool fd_type_no_splice(int type)
+{
+    return type == FD_RENDER || type == FD_DMABUF || type == FD_SYNC_FILE;
+}
+
 /* The status bits the host description is authoritative for. Everything outside
  * this mask is answered from the shadow, which is the inversion of how F_GETFL
  * used to read: it asked the host and then overrode the answer bit by bit,

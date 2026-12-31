@@ -19,12 +19,16 @@
  *           fail with EMFILE, the errno the descriptor allocator set, not
  *           EPERM.
  *   limit   The guest holds FUSE_MAX_SESSIONS /dev/fuse fds, so the next open
- *           must fail with ENFILE without consuming a descriptor pair; after
+ *           must fail with ENFILE without consuming a guest descriptor; after
  *           closing one held fd, the next open succeeds.
+ *   closeopen The daemon closes /dev/fuse instead of answering FUSE_OPEN, so
+ *           the open fails with ENOTCONN and its node-ref drop runs after the
+ *           held-lookup table is already freed.
  */
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,6 +49,7 @@ static int failures;
 
 struct round_ctx {
     int fusefd;
+    bool close_on_open;
     char mount_dir[256];
     char good_path[288];
 };
@@ -136,6 +141,10 @@ static void *daemon_main(void *arg)
             break;
         }
         case FUSE_OPEN: {
+            if (ctx->close_on_open) {
+                close(ctx->fusefd);
+                return NULL;
+            }
             struct fuse_open_out out = {.fh = 7};
             reply(ctx->fusefd, in->unique, 0, &out, sizeof(out));
             break;
@@ -194,6 +203,10 @@ static int start_session(pthread_t *daemon, struct round_ctx *ctx, int *file_fd)
         close(fusefd);
         pthread_join(*daemon, NULL);
         return -1;
+    }
+    if (ctx->close_on_open) {
+        *file_fd = -1;
+        return fusefd;
     }
     int fd = open(ctx->good_path, O_RDONLY);
     if (fd < 0) {
@@ -274,10 +287,14 @@ static void run_rounds(void)
             break;
         }
 
-        /* Keep an O_PATH lookup open across the daemon exit: its node ref is
-         * left in the session's held-lookup table when /dev/fuse closes, so
-         * closing it after the ENOTCONN check drives the session free path with
-         * the table already released.
+        /* Keep the file and an O_PATH lookup open across the daemon exit so
+         * the session core stays pinned until both close.
+         * fuse_release_common_locked returns at daemon_dead before
+         * fuse_node_ref_drop_locked, so closing
+         * them after the ENOTCONN check exercises the final session put; the
+         * drop paths that run with the lookup table already freed are the walk
+         * and open exits when the daemon dies during a request wait, covered by
+         * run_daemon_close_on_open below.
          */
         int probe = open(ctx[r].good_path, O_PATH);
         if (probe < 0) {
@@ -320,6 +337,48 @@ static void run_rounds(void)
     }
 }
 
+/* The daemon closes /dev/fuse instead of answering FUSE_OPEN. The open waits
+ * on that request, wakes with ENOTCONN, and its error path drops the retained
+ * node lookup after fuse_fd_cleanup has already freed the lookup table. The
+ * drop must tolerate the NULL table instead of dereferencing it.
+ */
+static void run_daemon_close_on_open(void)
+{
+    const char *scratch = getenv("ELFUSE_FUSE_SESSION_SCRATCH");
+    if (!scratch || !scratch[0]) {
+        fprintf(stderr, "ELFUSE_FUSE_SESSION_SCRATCH unset; run via make\n");
+        exit(1);
+    }
+    struct round_ctx ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.close_on_open = true;
+    snprintf(ctx.mount_dir, sizeof(ctx.mount_dir),
+             "%s/elfuse-fuse-close-open-XXXXXX", scratch);
+    if (!mkdtemp(ctx.mount_dir))
+        die("mkdtemp");
+    snprintf(ctx.good_path, sizeof(ctx.good_path), "%s/%s", ctx.mount_dir,
+             good_name);
+    pthread_t daemon;
+    int file_fd = -1;
+    int fusefd = start_session(&daemon, &ctx, &file_fd);
+    if (fusefd < 0) {
+        fprintf(stderr, "close-on-open: session did not start\n");
+        failures++;
+        return;
+    }
+    errno = 0;
+    int fd = open(ctx.good_path, O_RDONLY);
+    if (fd >= 0 || errno != ENOTCONN) {
+        fprintf(stderr,
+                "close-on-open: open returned %d errno=%d, want ENOTCONN\n", fd,
+                errno);
+        failures++;
+        if (fd >= 0)
+            close(fd);
+    }
+    pthread_join(daemon, NULL); /* the daemon closed /dev/fuse */
+}
+
 static void run_session_limit(void)
 {
     enum { MAX_SESSIONS = FUSE_MAX_SESSIONS };
@@ -337,16 +396,31 @@ static void run_session_limit(void)
         opened++;
     }
     if (opened == MAX_SESSIONS) {
+        int probe = open("/dev/null", O_RDONLY);
+        if (probe < 0)
+            die("session limit: open(/dev/null)");
+        close(probe);
         errno = 0;
         int extra = open("/dev/fuse", O_RDWR);
         if (extra >= 0 || errno != ENFILE) {
             fprintf(stderr,
-                    "session limit: open past cap returned %d errno=%d, want ENFILE\n",
+                    "session limit: open past cap returned %d errno=%d, want "
+                    "ENFILE\n",
                     extra, errno);
             failures++;
             if (extra >= 0)
                 close(extra);
         }
+        int after = open("/dev/null", O_RDONLY);
+        if (after != probe) {
+            fprintf(stderr,
+                    "session limit: refused open consumed a descriptor "
+                    "(next fd %d, want %d)\n",
+                    after, probe);
+            failures++;
+        }
+        if (after >= 0)
+            close(after);
         close(held[0]);
         held[0] = -1;
         errno = 0;
@@ -370,6 +444,7 @@ int main(void)
 {
     run_session_limit();
     run_fd_table_full();
+    run_daemon_close_on_open();
     run_rounds();
     if (failures) {
         fprintf(stderr, "%d check(s) failed\n", failures);

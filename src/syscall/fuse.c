@@ -326,6 +326,7 @@ typedef struct {
     bool closed;
     bool daemon_dead;
     bool init_done;
+    bool counted; /* holds one fuse_live_sessions slot, under fuse_lock */
     int notify_wr;
     uint32_t max_write;
     uint64_t next_unique;
@@ -592,25 +593,35 @@ static void fuse_session_get_locked(fuse_session_t *session)
     session->refcount++;
 }
 
-/* Uncount one live session. Caller holds fuse_lock.
+/* Uncount one live session. Caller holds fuse_lock. Pass NULL only when the
+ * session object was never allocated (allocation failure after reservation);
+ * a session's slot is released once because the counted flag is cleared here.
  */
-static void fuse_session_drop_live_slot_locked(void)
+static void fuse_session_drop_live_slot_locked(fuse_session_t *session)
 {
+    if (session) {
+        if (!session->counted)
+            return;
+        session->counted = false;
+    }
     assert(fuse_live_sessions > 0);
     fuse_live_sessions--;
 }
 
 /* Close the notify pipe write end, dropping the session's one host descriptor
- * outside the guest fd table. Caller holds fuse_lock (and, when called from a
- * teardown path, session->lock so a concurrent queue cannot write).
+ * outside the guest fd table, and release its live-session slot. The slot is
+ * released even when notify_wr is still -1 (pipe creation failed), and a
+ * second call is a no-op through the counted flag. Caller holds fuse_lock
+ * (and, when called from a teardown path, session->lock so a concurrent queue
+ * cannot write).
  */
 static void fuse_session_close_notify_locked(fuse_session_t *session)
 {
-    if (session->notify_wr < 0)
-        return;
-    close(session->notify_wr);
-    session->notify_wr = -1;
-    fuse_session_drop_live_slot_locked();
+    if (session->notify_wr >= 0) {
+        close(session->notify_wr);
+        session->notify_wr = -1;
+    }
+    fuse_session_drop_live_slot_locked(session);
 }
 
 /* Drop a session reference under fuse_lock. The last one destroys the
@@ -1600,13 +1611,14 @@ int fuse_proc_open(int linux_flags)
     if (!refs) {
         free(session);
         pthread_mutex_lock(&fuse_lock);
-        fuse_session_drop_live_slot_locked();
+        fuse_session_drop_live_slot_locked(NULL);
         pthread_mutex_unlock(&fuse_lock);
         errno = ENOMEM;
         return -1;
     }
     session->refs = refs;
-    session->refcount = 1; /* held by the /dev/fuse fd itself */
+    session->counted = true; /* owns the slot reserved above */
+    session->refcount = 1;   /* held by the /dev/fuse fd itself */
     pthread_mutex_init(&session->lock, NULL);
     pthread_cond_init(&session->queue_cond, NULL);
     pthread_cond_init(&session->init_cond, NULL);
@@ -1628,7 +1640,6 @@ int fuse_proc_open(int linux_flags)
     if (pipe(notify_pipe) < 0) {
         int e = errno;
         pthread_mutex_lock(&fuse_lock);
-        fuse_session_drop_live_slot_locked();
         fuse_session_put_locked(session);
         pthread_mutex_unlock(&fuse_lock);
         errno = e;

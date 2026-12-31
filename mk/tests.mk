@@ -2497,8 +2497,10 @@ test-fuse-open-lock: $(ELFUSE_BIN) $(TEST_DIR)/test-fuse-open-lock
 # fills the guest descriptor table and checks the open(/dev/fuse) failure is
 # the EMFILE from the descriptor allocator, not the EPERM a bare -1 gave.
 # limit holds FUSE_MAX_SESSIONS /dev/fuse fds, expects the next open to fail
-# with ENFILE without consuming a descriptor pair, then closes one held fd and
-# checks the next open succeeds.
+# with ENFILE without consuming a guest descriptor, then closes one held fd and
+# checks the next open succeeds. closeopen has the daemon close /dev/fuse
+# instead of answering FUSE_OPEN, so the waking open drops its node lookup
+# after the held-lookup table is already freed.
 test-fuse-session-reuse: $(ELFUSE_BIN) $(if $(GUEST_TEST_BINARIES),,$(TEST_DIR)/test-fuse-session-reuse)
 	@if [ ! -x "$(TEST_DIR)/test-fuse-session-reuse" ]; then \
 		printf "$(YELLOW)SKIP$(RESET) test-fuse-session-reuse (binary not built)\n"; \

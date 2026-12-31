@@ -264,7 +264,7 @@ static void run_rounds(void)
 {
     int held[ROUNDS];
     int lookup_fd[ROUNDS];
-    struct round_ctx ctx[ROUNDS];
+    struct round_ctx ctx[ROUNDS] = {0};
     int done = 0;
     const char *scratch = getenv("ELFUSE_FUSE_SESSION_SCRATCH");
     if (!scratch || !scratch[0]) {

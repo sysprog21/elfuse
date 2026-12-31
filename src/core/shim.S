@@ -30,7 +30,7 @@
  *                          tail preserves X0/X1/X2/X30 so signal_deliver's
  *                          register writes survive.
  *   #12  System instr trap cache maintenance logging (DC CVAU, IC IVAU, ...)
- *   #13  Ptrace interrupt  GPRs restored from HVC #5's saved SVC frame
+ *   #13  Ptrace or GDB stop  GPRs restored from HVC #5's saved SVC frame
  *
  * X8 on return from #5, the post-syscall request:
  *   0  no flush
@@ -47,16 +47,16 @@
  *      baddr | NUM<<39 | SCALE<<44 | TTL<<37 | ASID<<48 (SCALE, TTL and ASID
  *      are all 0 today)
  *
- * X7 on return from #5 is the ptrace-stop request, read on every tail that
- * restores the saved frame, which is all of them but X8 == 2: non-zero means
- * take HVC #13 after the restore, so the tracer sees the architectural GPR set
- * rather than shim scratch. The host leaves X7 alone on the X8 == 2 tail, which
- * never restores the frame and would carry the flag into EL0 as guest state; it
- * takes that stop itself, where the live registers are already final bar X8,
- * which holds the marker and is reloaded from the frame by the tail. A tail
- * that skips the X7 test drops a stop the host has already consumed, so new
- * exits from the dispatch below go through svc_hvc_restore_eret, never straight
- * to svc_restore_eret.
+ * X7 on return from #5 is the request for a ptrace or GDB stop, read on every
+ * tail that restores the saved frame, which is all of them but X8 == 2:
+ * non-zero means take HVC #13 after the restore, so the tracer or debugger sees
+ * the architectural GPR set rather than shim scratch. The host leaves X7 alone
+ * on the X8 == 2 tail, which never restores the frame and would carry the flag
+ * into EL0 as guest state; it takes that stop itself, where the live registers
+ * are already final bar X8, which holds the marker and is reloaded from the
+ * frame by the tail. A tail that skips the X7 test drops a stop the host has
+ * already consumed, so new exits from the dispatch below go through
+ * svc_hvc_restore_eret, never straight to svc_restore_eret.
  *
  * X11 is the I-cache hint, read for X8 in {1, 3, 4}: 1 issues IC IALLU after
  * the TLBI because the change made new content executable, 0 skips it. X8 == 2

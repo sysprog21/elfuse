@@ -136,7 +136,7 @@ typedef struct {
 static struct {
     int initialized;
     int listen_fd;              /* TCP listener socket */
-    int client_fd;              /* Connected GDB client (-1 if none) */
+    _Atomic int client_fd;      /* Connected GDB client (-1 if none) */
     gdb_rsp_ctx_t *rsp_ctx;     /* Active per-connection transport state */
     guest_t *guest;             /* Guest memory context */
     pthread_t listener_thread;  /* Accepts connections + processes packets */
@@ -167,12 +167,33 @@ static struct {
     .lock = PTHREAD_MUTEX_INITIALIZER,
 };
 
+/* The listener thread writes client_fd and the vCPU threads read it, neither
+ * under gdb.lock. Relaxed, because it guards nothing else: what a client sets
+ * is read under the lock.
+ */
+static int client_fd_load(void)
+{
+    return atomic_load_explicit(&gdb.client_fd, memory_order_relaxed);
+}
+
+/* The listener thread and gdb_stub_shutdown both close the client. The one that
+ * takes the number out closes it, because after a close the number can belong
+ * to a file that another thread has opened.
+ */
+static void client_close(void)
+{
+    int fd = atomic_exchange_explicit(&gdb.client_fd, -1, memory_order_relaxed);
+    if (fd >= 0)
+        close(fd);
+}
+
 /* Send an unescaped RSP response body. */
 static int rsp_reply(const char *data)
 {
-    if (gdb.client_fd < 0)
+    int fd = client_fd_load();
+    if (fd < 0)
         return -1;
-    return gdb_rsp_send(gdb.client_fd, data, strlen(data));
+    return gdb_rsp_send(fd, data, strlen(data));
 }
 
 /* Send an empty response (unsupported packet). */
@@ -289,6 +310,11 @@ void gdb_stub_sync_debug_regs(hv_vcpu_t vcpu)
     mdscr |= (1ULL << 15); /* MDE */
     HV_CHECK(hv_vcpu_set_sys_reg(vcpu, HV_SYS_REG_MDSCR_EL1, mdscr));
 
+    /* Every thread that was stopped comes here on a resume, and a slow one may
+     * still be here when GDB changes the tables in the next stop.
+     */
+    pthread_mutex_lock(&gdb.lock);
+
     /* Program hardware breakpoints using lookup tables */
     for (int i = 0; i < MAX_HW_BREAKPOINTS; i++) {
         if (gdb.breakpoints[i].used) {
@@ -341,6 +367,8 @@ void gdb_stub_sync_debug_regs(hv_vcpu_t vcpu)
             (void) hv_vcpu_set_sys_reg(vcpu, dbgwcr_regs[i], 0);
         }
     }
+
+    pthread_mutex_unlock(&gdb.lock);
 }
 
 /* Thread helpers. */
@@ -693,10 +721,12 @@ static void handle_breakpoint(const char *pkt, int insert)
          */
     case 1:
         /* Hardware breakpoint */
+        pthread_mutex_lock(&gdb.lock);
         if (insert)
             rc = bp_insert(addr);
         else
             rc = bp_remove(addr);
+        pthread_mutex_unlock(&gdb.lock);
         break;
     case 2:
     case 3:
@@ -704,10 +734,12 @@ static void handle_breakpoint(const char *pkt, int insert)
         /* Watchpoint: 2=write, 3=read, 4=access */
         if (kind == 0)
             kind = 4; /* Default 4-byte watch */
+        pthread_mutex_lock(&gdb.lock);
         if (insert)
             rc = wp_insert(addr, kind, (int) type);
         else
             rc = wp_remove(addr, kind, (int) type);
+        pthread_mutex_unlock(&gdb.lock);
         break;
     default:
         rsp_reply_empty(); /* Unsupported type */
@@ -752,7 +784,7 @@ static void handle_start_noack_mode(void)
 /* Handle qXfer:features:read:target.xml:OFFSET,LENGTH */
 static void handle_xfer_features(const char *pkt)
 {
-    if (gdb_reply_target_xml(gdb.client_fd, pkt) < 0)
+    if (gdb_reply_target_xml(client_fd_load(), pkt) < 0)
         rsp_reply_error(1);
 }
 
@@ -865,6 +897,7 @@ static void handle_vcont(const char *pkt)
             uint64_t pc;
             memcpy(&pc, step_t->gdb_reg_snapshot + GDBREGOFFPC, 8);
             /* Set temporary breakpoint at next instruction */
+            pthread_mutex_lock(&gdb.lock);
             for (int i = 0; i < MAX_HW_BREAKPOINTS; i++) {
                 if (!gdb.breakpoints[i].used) {
                     gdb.breakpoints[i].addr = pc + 4;
@@ -873,6 +906,7 @@ static void handle_vcont(const char *pkt)
                     break;
                 }
             }
+            pthread_mutex_unlock(&gdb.lock);
         }
     }
 
@@ -926,6 +960,7 @@ static void handle_step(const char *pkt)
     if (t) {
         uint64_t pc;
         memcpy(&pc, t->gdb_reg_snapshot + GDBREGOFFPC, 8);
+        pthread_mutex_lock(&gdb.lock);
         for (int i = 0; i < MAX_HW_BREAKPOINTS; i++) {
             if (!gdb.breakpoints[i].used) {
                 gdb.breakpoints[i].addr = pc + 4;
@@ -934,6 +969,7 @@ static void handle_step(const char *pkt)
                 break;
             }
         }
+        pthread_mutex_unlock(&gdb.lock);
     }
 
     gdb.resume_action = 1;
@@ -962,32 +998,26 @@ static void handle_interrupt(void)
 /* Handle 'D': detach. Disable all breakpoints and continue. */
 static void handle_detach(void)
 {
-    /* Clear all breakpoints and watchpoints */
-    memset(gdb.breakpoints, 0, sizeof(gdb.breakpoints));
-    memset(gdb.watchpoints, 0, sizeof(gdb.watchpoints));
-
     rsp_reply_ok();
 
-    /* Resume all threads */
+    /* Clear all breakpoints and watchpoints, and resume all threads */
     pthread_mutex_lock(&gdb.lock);
+    memset(gdb.breakpoints, 0, sizeof(gdb.breakpoints));
+    memset(gdb.watchpoints, 0, sizeof(gdb.watchpoints));
     gdb.all_stopped = 0;
     atomic_store_explicit(&gdb.stop_requested, 0, memory_order_relaxed);
     pthread_cond_broadcast(&gdb.resume_cond);
     pthread_mutex_unlock(&gdb.lock);
 
     /* Close client connection */
-    close(gdb.client_fd);
-    gdb.client_fd = -1;
+    client_close();
 }
 
 /* Handle 'k': kill. Terminate the guest. */
 static void handle_kill(void)
 {
     /* Close connection and exit process */
-    if (gdb.client_fd >= 0) {
-        close(gdb.client_fd);
-        gdb.client_fd = -1;
-    }
+    client_close();
     log_warn("GDB kill request, exiting");
     exit(0);
 }
@@ -1142,13 +1172,13 @@ static void gdb_client_session(void)
     gdb_rsp_reset(&rsp_ctx);
     gdb.rsp_ctx = &rsp_ctx;
 
-    while (gdb.client_fd >= 0) {
+    while (client_fd_load() >= 0) {
         /* A socket read can buffer several packets. Consume them before waiting
          * for more input that the client may never send.
          */
         if (!gdb_rsp_pending(&rsp_ctx)) {
             struct pollfd pfd = {
-                .fd = gdb.client_fd,
+                .fd = client_fd_load(),
                 .events = POLLIN,
             };
 
@@ -1164,7 +1194,7 @@ static void gdb_client_session(void)
         }
 
         int pkt_len =
-            gdb_rsp_recv(&rsp_ctx, gdb.client_fd, pkt_buf, GDB_PKT_BUF_SIZE);
+            gdb_rsp_recv(&rsp_ctx, client_fd_load(), pkt_buf, GDB_PKT_BUF_SIZE);
         if (pkt_len <= 0)
             break;
 
@@ -1210,7 +1240,7 @@ static void *listener_thread_fn(void *arg)
         log_info("GDB client connected from %s:%d",
                  inet_ntoa(client_addr.sin_addr), ntohs(client_addr.sin_port));
 
-        gdb.client_fd = fd;
+        atomic_store_explicit(&gdb.client_fd, fd, memory_order_relaxed);
 
         /* If the GDB stub is in stop-on-entry mode, the main thread is already
          * blocked in gdb_stub_wait_for_attach(). Wake it up now that the GDB
@@ -1222,18 +1252,17 @@ static void *listener_thread_fn(void *arg)
 
         gdb_client_session();
 
-        if (gdb.client_fd >= 0) {
-            close(gdb.client_fd);
-            gdb.client_fd = -1;
-        }
+        client_close();
 
         log_info("GDB client disconnected");
 
-        /* Resume all threads if client disconnects while stopped */
+        /* Resume all threads if client disconnects while stopped. A Ctrl-C that
+         * no thread has answered yet goes with the client that sent it.
+         */
         pthread_mutex_lock(&gdb.lock);
+        atomic_store_explicit(&gdb.stop_requested, 0, memory_order_relaxed);
         if (gdb.all_stopped) {
             gdb.all_stopped = 0;
-            atomic_store_explicit(&gdb.stop_requested, 0, memory_order_relaxed);
             memset(gdb.breakpoints, 0, sizeof(gdb.breakpoints));
             memset(gdb.watchpoints, 0, sizeof(gdb.watchpoints));
             pthread_cond_broadcast(&gdb.resume_cond);
@@ -1333,7 +1362,7 @@ void gdb_stub_wait_for_attach(void)
     pthread_mutex_lock(&gdb.lock);
 
     /* Wait until a client connects */
-    while (gdb.client_fd < 0)
+    while (client_fd_load() < 0)
         pthread_cond_wait(&gdb.stop_cond, &gdb.lock);
 
     /* Enter stopped state so GDB can inspect initial state */
@@ -1368,12 +1397,12 @@ void gdb_stub_wait_for_attach(void)
 
 int gdb_stub_is_active(void)
 {
-    return gdb.initialized && gdb.client_fd >= 0;
+    return gdb.initialized && client_fd_load() >= 0;
 }
 
 int gdb_stub_handle_stop(int stop_reason, uint64_t stop_addr)
 {
-    if (!gdb.initialized || gdb.client_fd < 0)
+    if (!gdb.initialized || client_fd_load() < 0)
         return 0;
 
     int64_t my_tid = current_thread ? thread_tid(current_thread) : 1;
@@ -1392,6 +1421,18 @@ int gdb_stub_handle_stop(int stop_reason, uint64_t stop_addr)
      */
     int first_to_stop = !gdb.all_stopped;
 
+    /* A thread that saw the request may get here after GDB has resumed the
+     * inferior. It must not start a stop that nobody asked for, but still needs
+     * the breakpoints that GDB changed during the one it missed.
+     */
+    if (stop_reason == GDB_STOP_SIGNAL &&
+        !atomic_load_explicit(&gdb.stop_requested, memory_order_relaxed)) {
+        pthread_mutex_unlock(&gdb.lock);
+        if (current_thread)
+            gdb_stub_sync_debug_regs(current_thread->vcpu);
+        return 0;
+    }
+
     if (first_to_stop) {
         /* Remove temporary breakpoints (must be under lock to avoid concurrent
          * modification of the breakpoint table).
@@ -1403,7 +1444,11 @@ int gdb_stub_handle_stop(int stop_reason, uint64_t stop_addr)
         gdb.stop_tid = my_tid;
         gdb.stop_reason = stop_reason;
         gdb.stop_addr = stop_addr;
-        atomic_store_explicit(&gdb.stop_requested, 0, memory_order_relaxed);
+
+        /* Raised until GDB resumes the inferior, so that each sibling parks
+         * here when the kick below reaches it. Release as in handle_interrupt.
+         */
+        atomic_store_explicit(&gdb.stop_requested, 1, memory_order_release);
 
         /* Update focus thread */
         gdb.current_g_tid = my_tid;
@@ -1469,10 +1514,7 @@ void gdb_stub_shutdown(void)
     }
 
     /* Close client if connected */
-    if (gdb.client_fd >= 0) {
-        close(gdb.client_fd);
-        gdb.client_fd = -1;
-    }
+    client_close();
 
     /* Resume any stopped threads so they can exit */
     pthread_mutex_lock(&gdb.lock);

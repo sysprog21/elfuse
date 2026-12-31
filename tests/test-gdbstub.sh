@@ -236,6 +236,82 @@ if sys.argv[2] == "interrupt":
             raise RuntimeError(f"unexpected stop reply: {body!r}")
     print("interrupts=20")
 
+if sys.argv[2] == "reattach":
+    # The guest sleeps 1 s at a time, so it has not answered this Ctrl-C when the
+    # client leaves. The next client must not get the stop.
+    def unasked(seconds: float) -> bytes:
+        sock.settimeout(seconds)
+        try:
+            return sock.recv(1)
+        except socket.timeout:
+            return b""
+
+    send_packet("c")
+    time.sleep(0.2)
+    sock.sendall(b"\x03")
+    if unasked(0.1):
+        raise RuntimeError("the guest stopped before the client left")
+    sock.close()
+    sock = socket.create_connection(("127.0.0.1", port), timeout=5)
+    if unasked(1.5):
+        raise RuntimeError("a stop that this client did not ask for")
+    sock.settimeout(5)
+    sock.sendall(b"\x03")
+    _, body, _ = recv_packet()
+    print(f"reattach={body[:3]}")
+
+if sys.argv[2] == "threads":
+    # The page that the "threads" guest of test-signal-spin.c shares.
+    def shared():
+        send_packet("m10000000,20")
+        _, body, _ = recv_packet()
+        data = bytes.fromhex(body)
+        return [int.from_bytes(data[i:i + 8], "little") for i in range(0, 32, 8)]
+
+    def expect(want: str) -> None:
+        _, body, _ = recv_packet()
+        if not body.startswith(want):
+            raise RuntimeError(f"expected {want}, got {body!r}")
+
+    def interrupt(run_s: float) -> None:
+        send_packet("c")
+        time.sleep(run_s)
+        sock.sendall(b"\x03")
+        expect("T")
+        # The other threads stop a moment after the one that reports.
+        time.sleep(0.02)
+
+    def moved(before, after) -> int:
+        return sum(a != b for a, b in zip(before[2:], after[2:]))
+
+    ran_on = 0
+    lost = 0
+    interrupt(0.2)
+    for i in range(12):
+        # The breakpoint stops one thread, which has to stop the others. The
+        # thread hits it again on each continue.
+        send_packet(f"Z0,{shared()[0]:x},4")
+        expect("OK")
+        for _ in range(50):
+            send_packet("c")
+            expect("T")
+        time.sleep(0.02)
+        before = shared()
+        time.sleep(0.02)
+        ran_on += moved(before, shared())
+        send_packet(f"z0,{before[0]:x},4")
+        expect("OK")
+
+        # A SIGALRM whose kick came with that of a stop must still arrive: the
+        # timer waits for it, and no later period would.
+        interrupt(0.1)
+        after = shared()
+        lost += after[1] == before[1]
+        time.sleep(0.02)
+        ran_on += moved(after, shared())
+    print(f"ran_on={ran_on}")
+    print(f"lost_alarm={lost}")
+
 sock.close()
 PY
     ) || RAW_RSP_RC=$?
@@ -568,6 +644,34 @@ if [ "$RAW_RSP_RC" -eq 0 ] \
     ok=1
 fi
 report "interrupt: Ctrl-C stops a loop that makes syscalls" $ok
+stop_elfuse
+
+# Test 20: A Ctrl-C that no thread has answered ends with its client.
+start_elfuse "$TESTDIR/test-signal-spin" sleep-loop
+run_raw_rsp_script reattach
+ok=0
+if [ "$RAW_RSP_RC" -eq 0 ] \
+    && echo "$RAW_RSP_OUT" | grep -q "^reattach=T05$"; then
+    ok=1
+fi
+report "disconnect: an unanswered Ctrl-C is dropped" $ok
+stop_elfuse
+
+# Test 21: A stop in one thread stops the others, also one that is always in and
+# out of syscalls, and does not take the place of a signal that came with it.
+start_elfuse "$TESTDIR/test-signal-spin" threads
+RAW_RSP_TIMEOUT=30 run_raw_rsp_script threads
+ok=0
+if [ "$RAW_RSP_RC" -eq 0 ] && echo "$RAW_RSP_OUT" | grep -q "^ran_on=0$"; then
+    ok=1
+fi
+report "all-stop: every other thread stops too" $ok
+ok=0
+if [ "$RAW_RSP_RC" -eq 0 ] \
+    && echo "$RAW_RSP_OUT" | grep -q "^lost_alarm=0$"; then
+    ok=1
+fi
+report "all-stop: a signal that comes with a stop arrives" $ok
 stop_elfuse
 
 # Summary

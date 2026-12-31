@@ -11,11 +11,13 @@
  * alone, and a second thread sends each signal a few microseconds after the
  * last one was handled, at a delay that moves over that window.
  *
- * "syscall-loop" is the guest that test-gdbstub.sh interrupts: it runs until it
- * is killed, with a short spin after each syscall.
+ * "syscall-loop", "sleep-loop" and "threads" are guests for test-gdbstub.sh,
+ * which run until they are killed. The first makes a syscall, then spins for a
+ * moment. The second is in a host wait nearly all the time. The third has a
+ * thread of each kind that a GDB stop has to reach.
  *
  * Syscalls exercised: tgkill(131), rt_sigaction(134), rt_sigreturn(139),
- *                     sched_yield(124)
+ *                     sched_yield(124), setitimer(103), nanosleep(101)
  */
 
 #include <pthread.h>
@@ -23,7 +25,10 @@
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdbool.h>
+#include <stdint.h>
 #include <string.h>
+#include <sys/mman.h>
+#include <sys/time.h>
 #include <time.h>
 
 #include "test-harness.h"
@@ -76,14 +81,90 @@ static void *sender(void *arg)
     return NULL;
 }
 
+/* What test-gdbstub.sh reads from the "threads" guest, at a fixed address. */
+#define SHARED_ADDR 0x10000000UL
+
+struct shared {
+    volatile uint64_t stop_here;       /* address for a breakpoint */
+    volatile uint64_t alarms;          /* SIGALRMs the main thread handled */
+    volatile uint64_t spins, syscalls; /* move while their threads run */
+};
+
+#define SHARED ((struct shared *) SHARED_ADDR)
+
+static void on_alarm(int signo)
+{
+    (void) signo;
+    SHARED->alarms++;
+}
+
+static __attribute__((noinline)) void stop_here(void)
+{
+    __asm__ volatile("" ::: "memory");
+}
+
+static void *breakpoint_thread(void *arg)
+{
+    (void) arg;
+    for (;;) {
+        for (volatile int n = 0; n < 3000; n++)
+            ;
+        stop_here();
+    }
+    return NULL;
+}
+
+static void *syscall_thread(void *arg)
+{
+    (void) arg;
+    for (;;) {
+        sched_yield();
+        SHARED->syscalls++;
+    }
+    return NULL;
+}
+
+/* The main thread makes no syscall, so only a kick can bring it a SIGALRM. */
+static int run_threads(void)
+{
+    if (mmap((void *) SHARED_ADDR, 4096, PROT_READ | PROT_WRITE,
+             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
+        return 1;
+
+    sigset_t set, old;
+    sigfillset(&set);
+    pthread_t thread;
+    if (pthread_sigmask(SIG_BLOCK, &set, &old) != 0 ||
+        pthread_create(&thread, NULL, breakpoint_thread, NULL) != 0 ||
+        pthread_create(&thread, NULL, syscall_thread, NULL) != 0)
+        return 1;
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+
+    struct sigaction sa = {.sa_handler = on_alarm};
+    sigaction(SIGALRM, &sa, NULL);
+    const struct itimerval it = {{0, 200}, {0, 200}};
+    setitimer(ITIMER_REAL, &it, NULL);
+    SHARED->stop_here = (uint64_t) stop_here;
+    for (;;)
+        SHARED->spins++;
+}
+
 int main(int argc, char **argv)
 {
+    if (argc > 1 && !strcmp(argv[1], "threads"))
+        return run_threads();
+
     if (argc > 1 && !strcmp(argv[1], "syscall-loop")) {
         for (;;) {
             sched_yield();
             for (volatile int n = 0; n < 5000; n++)
                 ;
         }
+    }
+
+    if (argc > 1 && !strcmp(argv[1], "sleep-loop")) {
+        for (;;)
+            nanosleep(&(struct timespec) {.tv_sec = 1}, NULL);
     }
 
     struct sigaction sa = {.sa_handler = on_signal};

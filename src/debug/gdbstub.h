@@ -62,8 +62,11 @@ int gdb_stub_is_active(void);
 int gdb_stub_handle_stop(int stop_reason, uint64_t stop_addr);
 
 /* Check if GDB has requested all vCPUs to stop (Ctrl+C or breakpoint on another
- * thread). Called from the vCPU loop after HV_EXIT_REASON_CANCELED.
- * Returns non-zero if this thread should enter gdb_stub_handle_stop.
+ * thread). Called from the vCPU loop after HV_EXIT_REASON_CANCELED and after a
+ * syscall that returns through its saved frame, which an execve, an
+ * rt_sigreturn and a signal delivery do not.
+ * Returns non-zero if this thread should enter gdb_stub_handle_stop, from the
+ * request until GDB resumes the inferior or disconnects.
  */
 int gdb_stub_stop_requested(void);
 

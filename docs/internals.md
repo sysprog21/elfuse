@@ -377,7 +377,7 @@ aligned address from the `Rt` register); HVF traps DC ZVA via `HCR_EL2.TDZ=1`.
 | #10 | BRK from EL0 | SIGTRAP delivery / ptrace-stop; GPRs in frame |
 | #11 | EL0 fault | SIGSEGV/SIGILL delivery; GPRs in frame |
 | #12 | EL0 system-instruction trap | cache maintenance logging (DC CVAU, IC IVAU, …) and `MSR TPIDR_EL0` emulation |
-| #13 | Ptrace interrupt | the shim restores the saved SVC frame before this stop, so ptrace snapshots architectural registers |
+| #13 | Ptrace or GDB stop | the shim restores the saved SVC frame before this stop, so ptrace and the GDB stub snapshot architectural registers |
 
 ### Critical Vector-Entry Rule
 
@@ -2448,6 +2448,12 @@ The stub runs in all-stop mode. Because Hypervisor.framework register access
 must happen on the owning thread, the stopped vCPU snapshots its own state;
 the GDB-handler thread reads and updates the snapshot, and the owning thread
 restores the modified state on resume -- the same pattern used by ptrace.
+
+The first thread to stop reports to GDB and kicks the others, and the request
+stays raised until GDB resumes the inferior or disconnects. A kicked thread stops
+at once when the kick finds it in guest code, and otherwise at the end of its
+syscall, through HVC #13. A thread that blocks in a host syscall stops when that
+call returns.
 
 The split mirrors the architectural boundary: transport and encoding are
 independent of guest execution; register layout is independent of socket I/O;

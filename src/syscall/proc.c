@@ -4941,6 +4941,11 @@ static bool ptrace_consume_owed_stop(guest_t *g)
  */
 static _Thread_local bool cpu_ptrace_stop_armed;
 
+/* The same for a GDB stop, which takes the detour for the same reason: the stub
+ * reads the registers from the vCPU. Both can be armed at once.
+ */
+static _Thread_local bool cpu_gdb_stop_armed;
+
 /* Take a consumed ptrace-stop and inject the tracer's resume signal. Every
  * caller has already consumed the stop, which establishes current_thread.
  */
@@ -5068,8 +5073,15 @@ static bool syscall_return_epilogue(guest_t *g,
      * HVC #13 arm say a stop was actually asked for.
      */
     if (frame_restored) {
-        hv_vcpu_set_reg(vcpu, HV_REG_X7, defer_stop);
+        /* A thread that spends most of its time in syscalls is rarely at EL0
+         * when a kick lands, and would run on for milliseconds after GDB has
+         * reported the stop.
+         */
+        cpu_gdb_stop_armed = running && gdb_stub_stop_requested() &&
+                             gdb_stub_is_active() &&
+                             !thread_exec_stop_requested();
         cpu_ptrace_stop_armed = defer_stop;
+        hv_vcpu_set_reg(vcpu, HV_REG_X7, defer_stop || cpu_gdb_stop_armed);
     }
 
     return running;
@@ -5330,17 +5342,23 @@ static vcpu_action_t vcpu_handle_exception_exit(guest_t *g,
              * waiting on a tracer that will never CONT it: a silent hang
              * instead of a report.
              */
-            if (!cpu_ptrace_stop_armed) {
-                log_fatal("%s: HVC #13 with no ptrace stop armed", prefix);
+            if (!cpu_ptrace_stop_armed && !cpu_gdb_stop_armed) {
+                log_fatal("%s: HVC #13 with no stop armed", prefix);
                 crash_report(vcpu, g, CRASH_UNEXPECTED_HVC,
-                             "HVC #13 without an armed ptrace stop");
+                             "HVC #13 without an armed stop");
                 *exit_code = 128;
                 running = false;
                 break;
             }
-            cpu_ptrace_stop_armed = false;
-            running = ptrace_take_stop(g, vcpu, exit_code);
-            signal_restore_saved_blocked();
+            if (cpu_gdb_stop_armed) {
+                cpu_gdb_stop_armed = false;
+                gdb_stub_handle_stop(GDB_STOP_SIGNAL, 0);
+            }
+            if (cpu_ptrace_stop_armed) {
+                cpu_ptrace_stop_armed = false;
+                running = ptrace_take_stop(g, vcpu, exit_code);
+                signal_restore_saved_blocked();
+            }
             break;
 
         case 2: {
@@ -5544,12 +5562,12 @@ static vcpu_action_t vcpu_handle_canceled_exit(guest_t *g,
      *
      * One that ends at an ERET, such as the return from the guest's previous
      * syscall, takes it at the next syscall, and a guest that loops without one
-     * would never get there. The fork barrier and the GDB stop are not taken at
-     * a syscall at all. A kick that comes while the thread is in a host syscall
-     * always lands here, because the vCPU then resumes in the shim. This kick
-     * is spent, so while any of these is owed, ask the preemption thread for
-     * another. That thread has to wake up first, by which time the vCPU is
-     * normally back at EL0; when it is not, the next one is asked for here.
+     * would never get there. The fork barrier is not taken at a syscall at all.
+     * A kick that comes while the thread is in a host syscall always lands
+     * here, because the vCPU then resumes in the shim. This kick is spent, so
+     * while any of these is owed, ask the preemption thread for another. That
+     * thread has to wake up first, by which time the vCPU is normally back at
+     * EL0; when it is not, the next one is asked for here.
      */
     uint64_t cur_cpsr = 0;
     hv_vcpu_get_reg(vcpu, HV_REG_CPSR, &cur_cpsr);

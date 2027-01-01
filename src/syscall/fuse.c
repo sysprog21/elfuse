@@ -575,19 +575,6 @@ static int fuse_bind_dev_fd_locked(int guest_fd,
     return 0;
 }
 
-static fuse_session_t *fuse_unbind_dev_fd_locked(int guest_fd)
-{
-    for (int i = 0; i < FD_TABLE_SIZE; i++) {
-        if (fuse_dev_bindings[i].used &&
-            fuse_dev_bindings[i].guest_fd == guest_fd) {
-            fuse_session_t *session = fuse_dev_bindings[i].session;
-            memset(&fuse_dev_bindings[i], 0, sizeof(fuse_dev_bindings[i]));
-            return session;
-        }
-    }
-    return NULL;
-}
-
 /* Remove the binding for one specific allocation of guest_fd. A sibling close
  * and a replacement open can bind the same guest_fd number with a later
  * generation before the race unwind runs, so the unwind must not unbind that
@@ -1516,7 +1503,7 @@ static void fuse_file_drop(fuse_file_t *file)
     pthread_mutex_unlock(&fuse_lock);
 }
 
-static void fuse_fd_cleanup(int guest_fd)
+static void fuse_fd_cleanup(int guest_fd, uint64_t generation)
 {
     pthread_mutex_lock(&fuse_lock);
     fuse_file_t *file = fuse_unbind_file_fd_locked(guest_fd);
@@ -1525,7 +1512,8 @@ static void fuse_fd_cleanup(int guest_fd)
         fuse_file_drop(file);
 
     pthread_mutex_lock(&fuse_lock);
-    fuse_session_t *session = fuse_unbind_dev_fd_locked(guest_fd);
+    fuse_session_t *session =
+        fuse_unbind_dev_fd_gen_locked(guest_fd, generation);
     if (!session) {
         pthread_mutex_unlock(&fuse_lock);
         return;

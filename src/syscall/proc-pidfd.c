@@ -72,7 +72,7 @@ static pidfd_entry_t *pidfd_find_gen_entry(uint64_t gen)
     return NULL;
 }
 
-static void pidfd_cleanup(int guest_fd);
+static void pidfd_cleanup(int guest_fd, uint64_t generation);
 
 /* Caller holds pidfd_lock. */
 static void pidfd_complete_entry(pidfd_entry_t *entry)
@@ -158,8 +158,9 @@ void pidfd_init(void)
     fd_register_cleanup(FD_PIDFD, pidfd_cleanup);
 }
 
-static void pidfd_cleanup(int guest_fd)
+static void pidfd_cleanup(int guest_fd, uint64_t generation)
 {
+    (void) generation;
     (void) guest_fd;
     pidfd_sweep();
 }

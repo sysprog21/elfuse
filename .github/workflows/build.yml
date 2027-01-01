@@ -164,7 +164,7 @@ jobs:
             shared_lock_wait: 75
             run_matrix: true
             check_target: check
-            brew_pkgs: binutils qemu
+            brew_pkgs: binutils coreutils qemu
           - name: ASAN
             sanitizer: asan
             extra_cflags: -O1 -g -fsanitize=address -fno-omit-frame-pointer
@@ -227,6 +227,9 @@ jobs:
       # lanes and leaves the driver at its default. mk/tests.mk carries the
       # matching check-{asan,ubsan,tsan} defaults and records why ASAN is 60.
       TEST_TIMEOUT: ${{ matrix.test_timeout }}
+      # test-box64-driver may not skip here. Only "make check", so only the
+      # release leg, runs it, and brew_pkgs there has the coreutils it needs.
+      BOX64_DRIVER_REQUIRE: 1
       HOMEBREW_NO_INSTALL_CLEANUP: 1
       HOMEBREW_NO_AUTO_UPDATE: 1
       # qemu is only needed by test-matrix (release leg); sanitizer legs run the

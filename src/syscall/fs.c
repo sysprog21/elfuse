@@ -711,7 +711,7 @@ static int fd_alloc_opened_host(int host_fd,
                                 int type,
                                 int linux_flags,
                                 int min_guest_fd,
-                                void (*cleanup)(int),
+                                fd_cleanup_fn cleanup,
                                 const char *virtual_path,
                                 bool image_copy,
                                 const fd_alias_spec_t *spec)
@@ -1093,8 +1093,10 @@ int64_t sys_openat_path(guest_t *g,
 
     /* Intercept /proc and /dev paths before touching the host filesystem */
     if (path_might_use_open_intercept(tx.intercept_path)) {
-        if (!strcmp(tx.intercept_path, "/dev/fuse"))
-            return fuse_proc_open(linux_flags);
+        if (!strcmp(tx.intercept_path, "/dev/fuse")) {
+            int fuse_fd = fuse_proc_open(linux_flags);
+            return fuse_fd >= 0 ? fuse_fd : linux_errno();
+        }
 
         /* /dev/bus/usb/BBB/DDD: typed FD_USBDEV constructor (any access mode
          * except O_PATH, which the stage-1 placeholder serves). A node named
@@ -1436,9 +1438,6 @@ int64_t sys_close(int fd)
     if (!RANGE_CHECK(fd, 0, FD_TABLE_SIZE))
         return -LINUX_EBADF;
 
-    /* Clean up abstract socket filesystem entry if this fd owns one */
-    absock_unregister_fd(fd);
-
     int host_fd = -1;
     if (fd_close_regular_relaxed(fd, &host_fd)) {
         /* The fast path bypasses fd_cleanup_entry, so any side tables keyed by
@@ -1661,7 +1660,7 @@ static int duplicate_guest_fd(int src_fd,
     proc_pty_unlock_for_dup();
 
     int new_type = (src_snap.type == FD_STDIO) ? FD_REGULAR : src_snap.type;
-    void (*cleanup)(int) = fd_cleanup_for_type(new_type);
+    fd_cleanup_fn cleanup = fd_cleanup_for_type(new_type);
     uint64_t alloc_gen = 0;
 
     /* The new slot aliases src_snap's description, whatever type it ends up

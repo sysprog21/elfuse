@@ -33,6 +33,7 @@
 #include "syscall/fs.h"
 #include "syscall/internal.h"
 #include "syscall/poll.h"
+#include "syscall/net-absock.h"
 #include "syscall/proc.h"
 #include "syscall/sys.h"
 
@@ -336,7 +337,7 @@ static const fd_entry_t *fd_alias_live_name(int fd)
 static inline void fd_init_entry(int fd,
                                  int type,
                                  int host_fd,
-                                 void (*cleanup)(int),
+                                 fd_cleanup_fn cleanup,
                                  const fd_host_probe_t *probe)
 {
     fd_bitmap_set_used(fd);
@@ -590,7 +591,7 @@ void fdtable_init(void)
 static int fd_alloc_locked(int minfd,
                            int type,
                            int host_fd,
-                           void (*cleanup)(int),
+                           fd_cleanup_fn cleanup,
                            const fd_host_probe_t *probe)
 {
     int fd = fd_bitmap_find_free(minfd);
@@ -616,7 +617,7 @@ static int fd_alloc_locked(int minfd,
  * Returns -1 if table is full or RLIMIT_NOFILE would be exceeded (sets errno to
  * EMFILE).
  */
-int fd_alloc(int type, int host_fd, void (*cleanup)(int))
+int fd_alloc(int type, int host_fd, fd_cleanup_fn cleanup)
 {
     fd_host_probe_t probe = fd_probe_host(type, host_fd);
     pthread_mutex_lock(&fd_lock);
@@ -639,7 +640,7 @@ static void fd_set_dir(int fd, void *dir, int linux_flags)
 
 int fd_alloc_dir(int type,
                  int host_fd,
-                 void (*cleanup)(int),
+                 fd_cleanup_fn cleanup,
                  void *dir,
                  int linux_flags)
 {
@@ -661,7 +662,7 @@ int fd_alloc_dir(int type,
 int fd_alloc_dir_from(int minfd,
                       int type,
                       int host_fd,
-                      void (*cleanup)(int),
+                      fd_cleanup_fn cleanup,
                       void *dir,
                       int linux_flags,
                       uint64_t *out_gen)
@@ -702,7 +703,7 @@ static bool fd_slot_available_locked(int fd)
 int fd_alloc_dir_at(int fd,
                     int type,
                     int host_fd,
-                    void (*cleanup)(int),
+                    fd_cleanup_fn cleanup,
                     void *dir,
                     int linux_flags,
                     uint64_t *out_gen)
@@ -738,7 +739,7 @@ int fd_alloc_dir_at(int fd,
 int fd_alloc_from(int minfd,
                   int type,
                   int host_fd,
-                  void (*cleanup)(int),
+                  fd_cleanup_fn cleanup,
                   uint64_t *out_gen)
 {
     fd_host_probe_t probe = fd_probe_host(type, host_fd);
@@ -771,7 +772,7 @@ uint64_t fd_reserve_ofd_id(void)
 int fd_alloc_alias(const fd_alias_spec_t *spec,
                    int type,
                    int host_fd,
-                   void (*cleanup)(int))
+                   fd_cleanup_fn cleanup)
 {
     fd_alias_begin(spec);
     return fd_alias_end(fd_alloc(type, host_fd, cleanup));
@@ -800,7 +801,7 @@ void fd_fill_slot(int fd,
                   const fd_alias_spec_t *spec,
                   int type,
                   int host_fd,
-                  void (*cleanup)(int))
+                  fd_cleanup_fn cleanup)
 {
     fd_alias_begin(spec);
     fd_host_probe_t probe = fd_probe_host(type, host_fd);
@@ -815,7 +816,7 @@ int fd_alloc_alias_at(const fd_alias_spec_t *spec,
                       int fd,
                       int type,
                       int host_fd,
-                      void (*cleanup)(int),
+                      fd_cleanup_fn cleanup,
                       uint64_t *out_gen)
 {
     fd_alias_begin(spec);
@@ -827,7 +828,7 @@ int fd_alloc_alias_relaxed(const fd_alias_spec_t *spec,
                            int minfd,
                            int type,
                            int host_fd,
-                           void (*cleanup)(int),
+                           fd_cleanup_fn cleanup,
                            uint64_t *out_gen)
 {
     fd_alias_begin(spec);
@@ -843,7 +844,7 @@ int fd_alloc_alias_dir(const fd_alias_spec_t *spec,
                        int minfd,
                        int type,
                        int host_fd,
-                       void (*cleanup)(int),
+                       fd_cleanup_fn cleanup,
                        void *dir,
                        uint64_t *out_gen)
 {
@@ -858,7 +859,7 @@ int fd_alloc_alias_dir(const fd_alias_spec_t *spec,
 int fd_alloc_from_relaxed(int minfd,
                           int type,
                           int host_fd,
-                          void (*cleanup)(int),
+                          fd_cleanup_fn cleanup,
                           uint64_t *out_gen)
 {
     if (!thread_is_single_active())
@@ -916,7 +917,7 @@ bool fd_reexec_slot_available(int minfd)
 int fd_alloc_at(int fd,
                 int type,
                 int host_fd,
-                void (*cleanup)(int),
+                fd_cleanup_fn cleanup,
                 uint64_t *out_gen)
 {
     /* Snapshot old slot state under fd_lock, then replace atomically. Cleanup
@@ -956,7 +957,7 @@ int fd_alloc_at(int fd,
 int fd_alloc_at_relaxed(int fd,
                         int type,
                         int host_fd,
-                        void (*cleanup)(int),
+                        fd_cleanup_fn cleanup,
                         uint64_t *out_gen)
 {
     if (!thread_is_single_active())
@@ -1539,16 +1540,16 @@ void fd_publish_linux_flags(int guest_fd, int linux_flags)
  * back the binding via fd_cleanup_for_type().
  */
 #define FD_TYPE_REGISTRY_SIZE 32
-static void (*fd_type_cleanup[FD_TYPE_REGISTRY_SIZE])(int);
+static fd_cleanup_fn fd_type_cleanup[FD_TYPE_REGISTRY_SIZE];
 
-void fd_register_cleanup(int type, void (*cleanup)(int))
+void fd_register_cleanup(int type, fd_cleanup_fn cleanup)
 {
     if (type < 0 || type >= FD_TYPE_REGISTRY_SIZE)
         return;
     fd_type_cleanup[type] = cleanup;
 }
 
-void (*fd_cleanup_for_type(int type))(int)
+fd_cleanup_fn fd_cleanup_for_type(int type)
 {
     if (type < 0 || type >= FD_TYPE_REGISTRY_SIZE)
         return NULL;
@@ -1611,9 +1612,17 @@ void fd_cleanup_entry(int guest_fd, const fd_entry_t *snap)
     if (snap->dir && snap->type == FD_EPOLL)
         epoll_instance_free(snap->dir);
 
+    /* Abstract socket names live while any alias of the description is open,
+     * including dup2-over, close_range and CLOEXEC sweeps. The vtable callback
+     * alone cannot see the description identity, so tell the abstract socket
+     * table the ofd_id before the generic type cleanup runs.
+     */
+    if (snap->type == FD_SOCKET)
+        absock_unregister_ofd(guest_fd, snap->generation, snap->ofd_id);
+
     /* Type-specific teardown via vtable (replaces per-type switch) */
     if (snap->cleanup)
-        snap->cleanup(guest_fd);
+        snap->cleanup(guest_fd, snap->generation);
 
     /* Drop this host fd from both pty side tables. Must happen before
      * close(snap->host_fd): both are keyed by the still-live host fd. The

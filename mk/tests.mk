@@ -61,6 +61,7 @@ ELFUSE_HOST_NOFILE_MIN ?= $(shell bash "$(CURDIR)/tests/test-config.sh" --host-n
         test-exec-punch test-slab-punch-fault \
         test-futex-sleep-fault \
         test-fuse-open-lock \
+        test-fuse-session-reuse \
         test-sigchld-late-drain \
         test-sigchld-autoreap-exit \
         test-sigchld-wait-taken \
@@ -334,6 +335,7 @@ $(call run-lane,test-exec-punch,execve in a fork child punches its inherited sla
 $(call run-lane,test-slab-punch-fault,a failed slab punch falls back to memset)
 $(call run-lane,test-futex-sleep-fault,a shared futex wait survives failed sleeps on its word)
 $(call run-lane,test-fuse-open-lock,a FUSE open returns its slot and keeps the lock order)
+$(call run-lane,test-fuse-session-reuse,a closed FUSE session stops counting against the session cap while its files stay open)
 $(call run-lane,test-sigchld-late-drain,a late drain keeps SIGCHLD decisions and does not revive a reaped child)
 $(call run-lane,test-sigchld-autoreap-exit,an exiting parent that ignores SIGCHLD hands on no child it reaps)
 $(call run-lane,test-sigchld-wait-taken,an exit does not hand on a child that a thread's wait has taken)
@@ -2515,6 +2517,33 @@ test-fuse-open-lock: $(ELFUSE_BIN) $(TEST_DIR)/test-fuse-open-lock
 	$(ELFUSE_BIN) $(TEST_DIR)/test-fuse-open-lock slots
 	ELFUSE_FUSE_OPEN_LOCK_DELAY_US=200000 \
 		$(ELFUSE_BIN) $(TEST_DIR)/test-fuse-open-lock order
+## A closed FUSE session stops counting against the session cap while its files stay open
+# rounds holds a file from each of more sessions than the old fixed table had,
+# closes each /dev/fuse fd to simulate the daemon restarting, and reads the
+# held file to see ENOTCONN instead of a reply from the dead daemon. fdtable
+# fills the guest descriptor table and checks the open(/dev/fuse) failure is
+# the EMFILE from the descriptor allocator, not the EPERM a bare -1 gave.
+# limit holds FUSE_MAX_SESSIONS /dev/fuse fds, expects the next open to fail
+# with ENFILE without consuming a guest descriptor, then closes one held fd and
+# checks the next open succeeds. closeopen has the daemon close /dev/fuse
+# instead of answering FUSE_OPEN, so the waking open drops its node lookup
+# after the held-lookup table is already freed. race runs two threads that
+# repeatedly mount and close sessions on reused fd numbers, then checks held
+# files report ENOTCONN and fresh opens do not hit ENFILE. Each mode runs in its
+# own process.
+test-fuse-session-reuse: $(ELFUSE_BIN) $(if $(GUEST_TEST_BINARIES),,$(TEST_DIR)/test-fuse-session-reuse)
+	@if [ ! -x "$(TEST_DIR)/test-fuse-session-reuse" ]; then \
+		printf "$(YELLOW)SKIP$(RESET) test-fuse-session-reuse (binary not built)\n"; \
+		exit 0; \
+	fi; \
+	set -e; \
+	tmpdir=$$(mktemp -d); \
+	trap 'rm -rf "$$tmpdir"' EXIT; \
+	ELFUSE_FUSE_SESSION_SCRATCH="$$tmpdir" $(ELFUSE_BIN) $(TEST_DIR)/test-fuse-session-reuse rounds; \
+	ELFUSE_FUSE_SESSION_SCRATCH="$$tmpdir" $(ELFUSE_BIN) $(TEST_DIR)/test-fuse-session-reuse fdtable; \
+	ELFUSE_FUSE_SESSION_SCRATCH="$$tmpdir" $(ELFUSE_BIN) $(TEST_DIR)/test-fuse-session-reuse limit; \
+	ELFUSE_FUSE_SESSION_SCRATCH="$$tmpdir" $(ELFUSE_BIN) $(TEST_DIR)/test-fuse-session-reuse closeopen; \
+	ELFUSE_FUSE_SESSION_SCRATCH="$$tmpdir" $(ELFUSE_BIN) $(TEST_DIR)/test-fuse-session-reuse race
 ## A SIGCHLD decided at the child's exit or at a kill survives a late drain, and
 ## a reaped child stays reaped
 # ELFUSE_SIGNAL_DRAIN_DELAY_US keeps the record undrained until the test, 100

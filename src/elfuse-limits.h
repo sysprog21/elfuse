@@ -22,5 +22,14 @@
  */
 #define HOST_FD_RESERVE 256
 
+/* Maximum number of live /dev/fuse sessions. Each live session keeps one host
+ * descriptor outside the guest fd table: the write end of its notify pipe (the
+ * read end backs the guest fd). Capping sessions at 64 uses at most a quarter
+ * of HOST_FD_RESERVE and leaves 192 descriptors for runtime pipes, fork IPC,
+ * debugger sockets and sysroot plumbing. A dead session closes notify_wr in
+ * fuse_fd_cleanup and stops counting at once.
+ */
+#define FUSE_MAX_SESSIONS 64
+
 /* Minimum host soft limit accepted by elfuse at startup. */
 #define HOST_NOFILE_MIN (FD_TABLE_SIZE + HOST_FD_RESERVE)

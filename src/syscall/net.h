@@ -384,7 +384,7 @@ int64_t netlink_getsockname(int guest_fd,
                             uint64_t addrlen_gva);
 
 /* Clean up abstract socket filesystem entry for a fd being closed. */
-void absock_unregister_fd(int guest_fd);
+void absock_unregister_fd(int guest_fd, uint64_t generation);
 
 /* Get/set the fork-family identifier shared across fork IPC. The first reader
  * in a process with no id mints one and becomes the family root.

@@ -119,6 +119,7 @@ typedef struct {
 #define LINUX_ENODATA 61    /* No data available (xattr missing, stream) */
 #define LINUX_EPIPE 32      /* Broken pipe; also usbfs endpoint stall */
 #define LINUX_ETIME 62      /* Timer expired (USB device not responding) */
+#define LINUX_EBADFD 77     /* a sound stream in the wrong state */
 
 /* Linux FD flags. */
 #define LINUX_FD_CLOEXEC 1
@@ -582,6 +583,7 @@ typedef struct {
 #define FD_RENDER 19    /* the DRM render node */
 #define FD_DMABUF 20    /* a dma-buf exported from it */
 #define FD_SYNC_FILE 21 /* a fence it returned */
+#define FD_SOUND 22     /* a /dev/snd node */
 #define FD_VIRTUAL_PATH_MAX 64
 
 /* File sealing flags (F_SEAL_*) for memfd_create. Tracked per-FD. */

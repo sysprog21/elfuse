@@ -522,7 +522,7 @@ int64_t sys_bind(guest_t *g, int fd, uint64_t addr_gva, uint32_t addrlen)
         return netlink_bind(fd, g, addr_gva, addrlen);
 
     host_fd_ref_t host_ref;
-    int64_t ref_err = host_fd_ref_open(fd, &host_ref);
+    int64_t ref_err = host_sock_ref_open(fd, &host_ref, NULL);
     if (ref_err < 0)
         return ref_err;
 
@@ -605,7 +605,7 @@ int64_t sys_bind(guest_t *g, int fd, uint64_t addr_gva, uint32_t addrlen)
 int64_t sys_listen(int fd, int backlog)
 {
     host_fd_ref_t host_ref;
-    int64_t ref_err = host_fd_ref_open(fd, &host_ref);
+    int64_t ref_err = host_sock_ref_open(fd, &host_ref, NULL);
     if (ref_err < 0)
         return ref_err;
 
@@ -657,7 +657,7 @@ static int64_t do_accept(guest_t *g,
     fd_block_state_t sock_st = {.type = FD_CLOSED};
 
     if (thread_is_single_active()) {
-        int64_t ref_err = host_fd_ref_open_state(fd, &host_ref, &sock_st);
+        int64_t ref_err = host_sock_ref_open(fd, &host_ref, &sock_st);
         if (ref_err < 0)
             return ref_err;
         listener_type = fd_table[fd].type;
@@ -801,6 +801,10 @@ int64_t sys_connect(guest_t *g, int fd, uint64_t addr_gva, uint32_t addrlen)
     int64_t ref_err = host_fd_ref_open_entry(fd, &host_ref, &snap);
     if (ref_err < 0)
         return ref_err;
+    if (snap.type == FD_SOUND) { /* as in host_sock_ref_open */
+        host_fd_ref_close(&host_ref);
+        return -LINUX_ENOTSOCK;
+    }
     fd_block_state_t sock_st = fd_block_state_of(&snap);
 
     uint8_t linux_sa[128];
@@ -984,7 +988,7 @@ int64_t sys_getsockname(guest_t *g,
         return netlink_getsockname(fd, g, addr_gva, addrlen_gva);
 
     host_fd_ref_t host_ref;
-    int64_t ref_err = host_fd_ref_open(fd, &host_ref);
+    int64_t ref_err = host_sock_ref_open(fd, &host_ref, NULL);
     if (ref_err < 0)
         return ref_err;
 
@@ -1041,7 +1045,7 @@ int64_t sys_getpeername(guest_t *g,
                         uint64_t addrlen_gva)
 {
     host_fd_ref_t host_ref;
-    int64_t ref_err = host_fd_ref_open(fd, &host_ref);
+    int64_t ref_err = host_sock_ref_open(fd, &host_ref, NULL);
     if (ref_err < 0)
         return ref_err;
 
@@ -1077,7 +1081,7 @@ int64_t sys_sendto(guest_t *g,
 
     host_fd_ref_t host_ref;
     fd_block_state_t send_st;
-    int64_t ref_err = host_fd_ref_open_state(fd, &host_ref, &send_st);
+    int64_t ref_err = host_sock_ref_open(fd, &host_ref, &send_st);
     if (ref_err < 0)
         return ref_err;
 
@@ -1194,7 +1198,7 @@ int64_t sys_recvfrom(guest_t *g,
 
     host_fd_ref_t host_ref;
     fd_block_state_t recv_st;
-    int64_t ref_err = host_fd_ref_open_state(fd, &host_ref, &recv_st);
+    int64_t ref_err = host_sock_ref_open(fd, &host_ref, &recv_st);
     if (ref_err < 0)
         return ref_err;
 
@@ -1473,7 +1477,7 @@ int64_t sys_setsockopt(guest_t *g,
         net_socket_cached_int_set(fd, LINUX_IPPROTO_IP, LINUX_IP_MTU_DISCOVER,
                                   value);
         host_fd_ref_t hr;
-        if (host_fd_ref_open(fd, &hr) == 0) {
+        if (host_sock_ref_open(fd, &hr, NULL) == 0) {
             int dontfrag = (value >= 2 && value <= 4) ? 1 : 0;
             (void) setsockopt(hr.fd, IPPROTO_IP, IP_DONTFRAG, &dontfrag,
                               sizeof(dontfrag));
@@ -1521,7 +1525,7 @@ int64_t sys_setsockopt(guest_t *g,
     }
 
     host_fd_ref_t host_ref;
-    int64_t ref_err = host_fd_ref_open(fd, &host_ref);
+    int64_t ref_err = host_sock_ref_open(fd, &host_ref, NULL);
     if (ref_err < 0)
         return ref_err;
 
@@ -1668,11 +1672,15 @@ int64_t sys_getsockopt(guest_t *g,
     if (level == LINUX_SOL_SOCKET &&
         (optname == LINUX_SO_DOMAIN || optname == LINUX_SO_PROTOCOL)) {
         host_fd_ref_t ident_ref;
-        int64_t ident_err = host_fd_ref_open_io(fd, &ident_ref);
+        fd_block_state_t ident_st;
+        int64_t ident_err =
+            host_fd_ref_open_io_state(fd, &ident_ref, NULL, &ident_st);
         if (ident_err < 0)
             return ident_err;
         int domain = 0, protocol = 0;
-        if (!socket_host_identity(ident_ref.fd, &domain, &protocol))
+        if (ident_st.type == FD_SOUND)
+            ident_err = -LINUX_ENOTSOCK;
+        else if (!socket_host_identity(ident_ref.fd, &domain, &protocol))
             ident_err = linux_errno();
         host_fd_ref_close(&ident_ref);
         if (ident_err < 0)
@@ -1730,7 +1738,7 @@ int64_t sys_getsockopt(guest_t *g,
     }
 
     host_fd_ref_t host_ref;
-    int64_t ref_err = host_fd_ref_open(fd, &host_ref);
+    int64_t ref_err = host_sock_ref_open(fd, &host_ref, NULL);
     if (ref_err < 0)
         return ref_err;
 
@@ -1851,7 +1859,7 @@ getsockopt_translated:
 int64_t sys_shutdown(int fd, int how)
 {
     host_fd_ref_t host_ref;
-    int64_t ref_err = host_fd_ref_open(fd, &host_ref);
+    int64_t ref_err = host_sock_ref_open(fd, &host_ref, NULL);
     if (ref_err < 0)
         return ref_err;
 

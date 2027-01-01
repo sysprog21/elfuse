@@ -76,6 +76,7 @@
 #include "syscall/path.h"
 #include "syscall/proc.h"
 #include "syscall/render.h"
+#include "syscall/sound.h"
 #include "syscall/sys.h"
 #include "syscall/synth-dev.h"
 
@@ -3271,7 +3272,14 @@ static int intercept_open_dispatch(const guest_t *g,
             return ufd;
     }
 
-    return render_intercept_open(path, linux_flags);
+    /* /dev/dri: the render node. */
+    {
+        int rrc = render_intercept_open(path, linux_flags);
+        if (rrc != PROC_NOT_INTERCEPTED)
+            return rrc;
+    }
+
+    return sound_intercept_open(path, linux_flags);
 }
 
 
@@ -3584,7 +3592,14 @@ static int intercept_stat_dispatch(const char *path,
             return urc;
     }
 
-    return render_intercept_stat(path, st);
+    /* /dev/dri: the render node. */
+    {
+        int rrc = render_intercept_stat(path, st);
+        if (rrc != PROC_NOT_INTERCEPTED)
+            return rrc;
+    }
+
+    return sound_intercept_stat(path, st);
 }
 
 /* Copy the /proc/self/exe target into buf: the file the image resolves to, as a

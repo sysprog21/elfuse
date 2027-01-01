@@ -66,9 +66,6 @@ int64_t render_dmabuf_ioctl(guest_t *g, uint64_t request, uint64_t arg);
  */
 void render_fork_restore(int host_fd);
 
-/* Whether @type is the node, a dma-buf or a fence. */
-bool render_owns_type(int type);
-
 /* The poll events that Linux's file of @type can report, or 0 for a type this
  * file does not own. The host descriptor behind it is a pipe or shared memory,
  * which also reports others: writable, urgent data, a hangup.

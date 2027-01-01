@@ -170,12 +170,19 @@
  *                                     nominal
  *   render_lock  (syscall/render.c):  render node opens and their blobs.
  *                                     Taken under fd_lock, under mmap_lock by
- *                                     sys_mmap. Nothing is taken beneath
- *                                     it. The per-open conn_lock, which
+ *                                     sys_mmap, under pty_keepalive_lock by
+ *                                     duplicate_guest_fd. Nothing is taken
+ *                                     beneath it. The per-open conn_lock, which
  *                                     guards one flag, is taken with no other
  *                                     lock held, and conn_end takes render_lock
  *                                     beneath it; no lock is held while a
  *                                     request waits for the server
+ *   sound_lock   (syscall/sound.c):   the /dev/snd opens; taken under fd_lock,
+ *                                     an epoll instance's lock, mmap_lock by
+ *                                     sys_mmap, or pty_keepalive_lock by
+ *                                     duplicate_guest_fd.
+ *                                     Nothing is taken beneath it, and it is
+ *                                     never held with an open's own locks
  *
  * Leaves. Each of these is the innermost lock on every path that takes it, so
  * it has no position in the order above and cannot be half of an inversion:
@@ -183,6 +190,7 @@
  *   absock_lock (net-absock.c)       rlimit_lock (sys.c)
  *   log_mutex (debug/log.c)          rosettad_path_lock (rosetta.c)
  *   nl_lock (netlink.c)              session_lock (proc-identity.c)
+ *   sound_dir_lock (sound.c)
  *   overlay_lock (chown-overlay.c)   shm_dir_lock (procemu.c)
  *   proc_scratch_lock (procemu.c)    syscpu_dir_lock (procemu.c)
  *   removed_overlay_lock (fs.c)      sysinfo_lock (sys.c)
@@ -736,7 +744,16 @@ static inline bool fd_type_is_synthetic(int type)
 {
     return type == FD_EVENTFD || type == FD_SIGNALFD || type == FD_TIMERFD ||
            type == FD_INOTIFY || type == FD_NETLINK || type == FD_PIDFD ||
-           type == FD_EPOLL || type == FD_USBDEV;
+           type == FD_EPOLL || type == FD_USBDEV || type == FD_SOUND;
+}
+
+/* The render node, its dma-bufs and fences, and the sound nodes: files with
+ * neither splice nor fallocate, whose host descriptor holds no guest data.
+ */
+static inline bool fd_type_no_splice(int type)
+{
+    return type == FD_RENDER || type == FD_DMABUF || type == FD_SYNC_FILE ||
+           type == FD_SOUND;
 }
 
 /* The status bits the host description is authoritative for. Everything outside
@@ -1230,6 +1247,26 @@ static inline void host_fd_ref_close(host_fd_ref_t *ref)
     ref->fd = -1;
     ref->lifetime = NULL;
     errno = saved_errno;
+}
+
+/* host_fd_ref_open_state() for a call on a socket. The host descriptor behind a
+ * sound node is a socket too, one that the guest must not reach, and only the
+ * type pinned with it says so: a sibling can put a node at a number that was a
+ * socket a moment ago. st_out is optional.
+ */
+static inline int64_t host_sock_ref_open(guest_fd_t guest_fd,
+                                         host_fd_ref_t *ref,
+                                         fd_block_state_t *st_out)
+{
+    fd_block_state_t st;
+    int64_t err = host_fd_ref_open_state(guest_fd, ref, &st);
+    if (st_out)
+        *st_out = st;
+    if (err == 0 && st.type == FD_SOUND) {
+        host_fd_ref_close(ref);
+        err = -LINUX_ENOTSOCK;
+    }
+    return err;
 }
 
 /* Open a dirfd reference, treating LINUX_AT_FDCWD as AT_FDCWD. */

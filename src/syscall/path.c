@@ -29,6 +29,7 @@
 #include "syscall/path.h"
 #include "syscall/proc.h"
 #include "syscall/render.h"
+#include "syscall/sound.h"
 
 #define PROC_PATH_COMPONENTS_MAX (LINUX_PATH_MAX / 2)
 
@@ -53,6 +54,7 @@ bool path_in_scratch_tree(const char *path)
     return path_prefix_match(path, SYSFS_PREFIX, sizeof(SYSFS_PREFIX) - 1) ||
            path_prefix_match(path, DEV_USB_PREFIX,
                              sizeof(DEV_USB_PREFIX) - 1) ||
+           path_prefix_match(path, SOUND_DEV_DIR, sizeof(SOUND_DEV_DIR) - 1) ||
            (render_available() &&
             path_prefix_match(path, RENDER_DEV_DIR,
                               sizeof(RENDER_DEV_DIR) - 1));
@@ -821,19 +823,19 @@ static int path_rewrite_dev_climb(path_translation_t *tx,
     return 0;
 }
 
-/* Rewrite a name that leaves /dev/dri by its first component. That directory
- * exists only here, so no other layer can apply the '..'. One after the node or
- * an absent name stays, and fails the walk there.
+/* Rewrite a name that leaves a directory of /dev by its first component, which
+ * @climb spells: the directory and "/..". The directory exists only here, so no
+ * other layer can apply the '..'. One after a node or an absent name stays, and
+ * fails the walk there.
  *
  * Returns whether the name changed.
  */
-static bool path_rewrite_dri_climb(path_translation_t *tx)
+static bool path_rewrite_flat_climb(path_translation_t *tx, const char *climb)
 {
-    static const char climb[] = RENDER_DEV_DIR "/..";
-    if (!render_available() ||
-        !path_prefix_match(tx->guest_path, climb, sizeof(climb) - 1))
+    const size_t len = strlen(climb);
+    if (!path_prefix_match(tx->guest_path, climb, len))
         return false;
-    const char *rest = tx->guest_path + sizeof(climb) - 1;
+    const char *rest = tx->guest_path + len;
     rest += strspn(rest, "/");
     char resolved[LINUX_PATH_MAX];
     snprintf(resolved, sizeof(resolved), "/dev/%s", *rest ? rest : ".");
@@ -843,11 +845,11 @@ static bool path_rewrite_dri_climb(path_translation_t *tx)
     return true;
 }
 
-/* Rewrite a /dev/bus, /dev/dri or /sys/bus/usb path into the canonical guest
- * spelling of where it lands, in tx->guest_buf, before anything decides whose
- * name it is. The /dev climbs run first because a climb can land in /sys, and
- * again after each other because one can land in the other's directory. @flags
- * and @walk are as for path_rewrite_dev_climb.
+/* Rewrite a /dev/bus, /dev/dri, /dev/snd or /sys/bus/usb path into the
+ * canonical guest spelling of where it lands, in tx->guest_buf, before anything
+ * decides whose name it is. The /dev climbs run first because a climb can land
+ * in /sys, and again after each other because one can land in the other's
+ * directory. @flags and @walk are as for path_rewrite_dev_climb.
  *
  * Returns 0, or -1 with errno set.
  */
@@ -858,7 +860,9 @@ static int path_rewrite_usb_aliases(path_translation_t *tx,
     do {
         if (path_rewrite_dev_climb(tx, flags, walk) < 0)
             return -1;
-    } while (path_rewrite_dri_climb(tx));
+    } while ((render_available() &&
+              path_rewrite_flat_climb(tx, RENDER_DEV_DIR "/..")) ||
+             path_rewrite_flat_climb(tx, SOUND_DEV_DIR "/.."));
 
     /* A /sys walk that passes through one of the synthetic USB `subsystem`
      * symlinks is rewritten to the canonical guest spelling of where it lands,

@@ -57,6 +57,7 @@ _Static_assert(NAME_MAX == DIRENT64_NAME_MAX,
 #include "syscall/proc-pidfd.h" /* pidfd_pin */
 #include "syscall/render.h"
 #include "syscall/signal.h"
+#include "syscall/sound.h"
 #include "syscall/synth-dev.h"
 #include "syscall/sys.h"
 
@@ -1090,6 +1091,7 @@ int64_t sys_openat_path(guest_t *g,
     }
 
     char usb_node[sizeof("/dev/bus/usb/BBB/DDD")];
+    char sound_node[FD_VIRTUAL_PATH_MAX];
 
     /* Intercept /proc and /dev paths before touching the host filesystem */
     if (path_might_use_open_intercept(tx.intercept_path)) {
@@ -1117,6 +1119,14 @@ int64_t sys_openat_path(guest_t *g,
         if ((linux_flags & (LINUX_O_PATH | LINUX_O_NOFOLLOW)) == LINUX_O_PATH &&
             render_names_node(tx.intercept_path))
             tx.intercept_path = RENDER_DEV_NODE;
+
+        if ((linux_flags & (LINUX_O_PATH | LINUX_O_NOFOLLOW)) !=
+                (LINUX_O_PATH | LINUX_O_NOFOLLOW) &&
+            sound_link_node(tx.intercept_path, sound_node, sizeof(sound_node)))
+            tx.intercept_path = sound_node;
+        int64_t sound_fd = sound_open_path(tx.intercept_path, linux_flags);
+        if (sound_fd != INT64_MIN)
+            return sound_fd;
         int64_t fuse_fd =
             fuse_open_path(g, tx.intercept_path, linux_flags, mode);
         if (fuse_fd != INT64_MIN)
@@ -1636,6 +1646,18 @@ static int duplicate_guest_fd(int src_fd,
         render_pinned = true;
     }
 
+    /* So is the sound card's. */
+    bool sound_pinned = false;
+    if (src_snap.type == FD_SOUND) {
+        if (!sound_dup_begin(src_snap.ofd_id)) {
+            proc_pty_unlock_for_dup();
+            close(new_host_fd);
+            errno = EBADF;
+            return -1;
+        }
+        sound_pinned = true;
+    }
+
     /* Not for a shared directory descriptor: source and alias are the one
      * descriptor there, so there is no second reference for either table to
      * record, and registering a descriptor as its own duplicate would count it
@@ -1711,6 +1733,8 @@ static int duplicate_guest_fd(int src_fd,
             pidfd_unpin(src_snap.ofd_id);
         if (render_pinned)
             render_dup_end();
+        if (sound_pinned)
+            sound_dup_end();
         errno = saved_errno;
         return -1;
     }
@@ -1719,6 +1743,8 @@ static int duplicate_guest_fd(int src_fd,
         pidfd_unpin(src_snap.ofd_id);
     if (render_pinned)
         render_dup_end();
+    if (sound_pinned)
+        sound_dup_end();
 
     /* A false return means a sibling reallocated the slot while the metadata
      * install was pending. Nothing to unwind: that sibling's close path already
@@ -2865,7 +2891,8 @@ int64_t sys_getdents64(guest_t *g, int fd, uint64_t buf_gva, uint64_t count)
             }
             host_name = de->d_name;
             entry_ino = de->d_ino;
-            entry_type = render_dirent_is_node(walk_path, host_name)
+            entry_type = render_dirent_is_node(walk_path, host_name) ||
+                                 sound_dirent_is_node(walk_path, host_name)
                              ? DT_CHR
                              : de->d_type;
         }

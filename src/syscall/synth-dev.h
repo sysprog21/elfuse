@@ -27,3 +27,6 @@
 /* The /dev/dri names of the render node, and its dma-bufs and fences. */
 #define RENDER_SYNTH_DEV ((dev_t) 0x6472)
 #define RENDER_ANON_DEV ((dev_t) 0x646d)
+
+/* The /dev/snd names of the sound card. */
+#define SOUND_SYNTH_DEV ((dev_t) 0x736e)

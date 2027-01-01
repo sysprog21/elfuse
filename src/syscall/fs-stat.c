@@ -28,6 +28,7 @@
 #include "syscall/path.h"
 #include "syscall/proc.h"
 #include "syscall/render.h"
+#include "syscall/sound.h"
 #include "syscall/synth-dev.h"
 #include "utils.h"
 
@@ -662,6 +663,7 @@ static int statfs_dev_tree_class(const char *path)
 {
     if (!path ||
         (!path_prefix_match(path, "/dev/bus", 8) &&
+         !path_prefix_match(path, SOUND_DEV_DIR, sizeof(SOUND_DEV_DIR) - 1) &&
          !path_prefix_match(path, RENDER_DEV_DIR, sizeof(RENDER_DEV_DIR) - 1)))
         return PROC_NOT_INTERCEPTED;
     struct stat st;

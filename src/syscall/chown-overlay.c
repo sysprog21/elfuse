@@ -467,7 +467,8 @@ static bool default_rule_covers(const struct stat *st)
             S_ISSOCK(st->st_mode)) &&
            st->st_dev != (dev_t) FUSE_FAKE_DEV &&
            st->st_dev != PROC_SYNTH_DEV && st->st_dev != USB_SYNTH_DEV &&
-           st->st_dev != RENDER_SYNTH_DEV && st->st_dev != RENDER_ANON_DEV;
+           st->st_dev != RENDER_SYNTH_DEV && st->st_dev != RENDER_ANON_DEV &&
+           st->st_dev != SOUND_SYNTH_DEV;
 }
 
 void chown_overlay_base_owner(const struct stat *host_st,

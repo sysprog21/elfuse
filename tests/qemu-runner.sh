@@ -123,6 +123,13 @@ qemu_start()
 
     QEMU_PORT="$(qemu_pick_port)"
 
+    # A sound card for test-sound. QEMU plays it to nothing, at the real rate.
+    # QEMU has the device since 8.2; an older one boots without it.
+    local sound=()
+    if "$QEMU_BIN" -device help 2> /dev/null | grep '"virtio-sound-pci"' > /dev/null; then
+        sound=(-audiodev none,id=snd0 -device virtio-sound-pci,audiodev=snd0)
+    fi
+
     "$QEMU_BIN" \
         -machine virt -accel "$QEMU_ACCEL" -cpu "$QEMU_CPU" \
         -m "$QEMU_MEM" -smp "$QEMU_SMP" \
@@ -132,6 +139,7 @@ qemu_start()
         -device virtio-net-pci,netdev=net0 \
         -fsdev "local,id=share,path=${QEMU_SHARE_PATH},security_model=none,readonly=on" \
         -device virtio-9p-pci,fsdev=share,mount_tag=host \
+        ${sound[@]+"${sound[@]}"} \
         -nographic -display none -no-reboot -monitor none \
         -serial "file:${_QR_LOG}" \
         -pidfile "$_QR_PIDFILE" \
@@ -165,7 +173,16 @@ qemu_start()
     # a dedicated tmpfs, as any regular system has, so paths under /tmp map to a
     # resolvable st_dev. Guarded so a repeated qemu_start against a running VM
     # does not stack mounts.
-    _qemu_ssh_raw 'grep -q " /tmp tmpfs " /proc/mounts || mount -t tmpfs tmpfs /tmp'
+    _qemu_ssh_raw 'grep -q " /tmp tmpfs " /proc/mounts || mount -t tmpfs tmpfs /tmp' || {
+        echo "qemu-runner: no ssh to the VM, or no /tmp in it" >&2
+        qemu_stop
+        return 1
+    }
+
+    # Only test-sound needs the card, so a VM without one is still a VM.
+    _qemu_ssh_raw 'modprobe virtio_snd' ||
+        echo "qemu-runner: virtio_snd did not load" >&2
+    return 0
 }
 
 # Each call opens a fresh ssh connection. Avoids ControlMaster pitfalls (master

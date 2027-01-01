@@ -46,6 +46,7 @@
 #include "syscall/proc.h" /* proc_exit_group_requested */
 #include "syscall/render.h"
 #include "syscall/signal.h"
+#include "syscall/sound.h"
 #include "syscall/time.h" /* linux_timespec_valid */
 #include "syscall/usbdev.h"
 #include "syscall/wakeup-pipe.h"
@@ -298,6 +299,7 @@ typedef struct {
      * usbdev helpers.
      */
     bool usbdev_remap[256];
+    bool sound[256]; /* see ppoll_remap_sound */
 
     /* The events the guest's file can have, where the host descriptor behind it
      * would report others: see render_poll_events. ~0 for any other file.
@@ -345,6 +347,7 @@ static int64_t ppoll_resolve_fds(ppoll_set_t *s)
         s->host_refs[i] = HOST_FD_REF_INIT;
         s->unpollable[i] = (poll_unpollable_t) {.fd = -1};
         s->can[i] = ~0;
+        s->sound[i] = false;
         int guest_fd = s->guest_fds[i].fd;
         int host_fd = -1;
         fd_block_state_t state = {.type = FD_CLOSED};
@@ -377,6 +380,10 @@ static int64_t ppoll_resolve_fds(ppoll_set_t *s)
                                         &mapped)) {
                 s->usbdev_remap[i] = true;
                 s->host_fds[i].events = mapped;
+            }
+            if (state.type == FD_SOUND) {
+                s->sound[i] = true;
+                s->host_fds[i].events |= POLLIN;
             }
             short can = render_poll_events(state.type);
             if (can) {
@@ -485,6 +492,19 @@ static int ppoll_stamp_pty_hangups(ppoll_set_t *s, int ret)
         s->host_fds[i].revents |= POLLHUP;
     }
     return ret;
+}
+
+/* A sound node's host descriptor is readable while Linux owes POLLERR, and the
+ * stream is writable then.
+ */
+static void ppoll_remap_sound(ppoll_set_t *s)
+{
+    for (uint32_t i = 0; i < s->nfds; i++) {
+        if (s->sound[i] && (s->host_fds[i].revents & POLLIN))
+            s->host_fds[i].revents =
+                (short) (POLLERR |
+                         (s->guest_fds[i].events & POLL_WRITE_EVENTS));
+    }
 }
 
 /* Rewrite usbfs entries into guest-visible Linux bits (POLLIN on the completion
@@ -733,6 +753,7 @@ ppoll_retry:
                                     s->invalid_count, s->unpollable,
                                     s->unpollable_count, s->unpollable_ready);
         ret = ppoll_stamp_pty_hangups(s, ret);
+        ppoll_remap_sound(s);
     }
 
     int saved_errno = errno;
@@ -1741,6 +1762,7 @@ typedef struct {
                         * reported as EPOLLOUT ("URBs reapable"), never
                         * EPOLLIN (devio.c:2833-2847).
                         */
+    bool sound;        /* sound node: EVFILT_READ is reported as EPOLLERR */
 } epoll_reg_t;
 
 /* Per-epoll-instance data, stored in fd_table[epfd].dir. Each instance has its
@@ -2050,6 +2072,11 @@ static inline void epoll_merge_event(linux_epoll_event_t *out,
             out->events |= LINUX_EPOLLERR | LINUX_EPOLLHUP;
         return;
     }
+    if (reg->sound && kev->filter == EVFILT_READ) {
+        /* The stream is writable too then, as for poll. */
+        out->events |= LINUX_EPOLLERR | (reg->events & LINUX_EPOLL_WRITABLE);
+        return;
+    }
     if (kev->filter == EVFILT_READ) {
         /* Masked by what the registration asked for, the way ep_item_poll masks
          * the file's answer: a readable pipe, socket or tty reports
@@ -2261,12 +2288,13 @@ static int64_t epoll_einval_unless_unsupported(const fd_entry_t *snap)
  * A usbdev registration always holds an EVFILT_READ on the completion pipe,
  * whatever the guest asked for, and never holds an EVFILT_WRITE: the pipe's
  * readability is what carries "URBs reapable", which the wait reports as
- * EPOLLOUT.
+ * EPOLLOUT. A sound registration always holds an EVFILT_READ too, for the
+ * EPOLLERR that Linux reports whatever the mask.
  */
 static bool epoll_reg_has_filter(const epoll_reg_t *reg, int16_t filter)
 {
     if (filter == EVFILT_READ)
-        return reg->usbdev ||
+        return reg->usbdev || reg->sound ||
                (reg->events & (LINUX_EPOLL_READABLE | LINUX_EPOLLRDHUP));
     return !reg->usbdev && (reg->events & LINUX_EPOLL_WRITABLE);
 }
@@ -2293,13 +2321,14 @@ static void epoll_delete_filters(int kq, int host_fd, const epoll_reg_t *reg)
 }
 
 /* Fill @change with the knote that watches one direction of @host_fd for a
- * registration of @events.
+ * registration of @events. With @any_byte a readable byte fires it even when
+ * @events does not ask to read.
  */
 static void epoll_build_filter(struct kevent *change,
                                int host_fd,
                                int16_t filter,
                                uint32_t events,
-                               bool usbdev,
+                               bool any_byte,
                                int gfd)
 {
     /* EPOLLET maps to EV_CLEAR. Idle re-poll, full drain, and post-drain
@@ -2334,7 +2363,7 @@ static void epoll_build_filter(struct kevent *change,
      * see no case they did not see before.
      */
     bool eof_only =
-        filter == EVFILT_READ && !usbdev && !(events & LINUX_EPOLL_READABLE);
+        filter == EVFILT_READ && !any_byte && !(events & LINUX_EPOLL_READABLE);
 
     /* The udata identifies the guest fd. */
     EV_SET(change, host_fd, filter, kflags, eof_only ? NOTE_LOWAT : 0,
@@ -2367,9 +2396,12 @@ static int epoll_build_changes(const linux_epoll_event_t *ev_p,
                            ev.events, true, fd);
         return nchanges;
     }
-    if (ev.events & (LINUX_EPOLL_READABLE | LINUX_EPOLLRDHUP))
+    const bool target_sound = snap->type == FD_SOUND;
+    if (target_sound && (ev.events & LINUX_EPOLLET))
+        sound_want_edge(snap->ofd_id);
+    if (target_sound || (ev.events & (LINUX_EPOLL_READABLE | LINUX_EPOLLRDHUP)))
         epoll_build_filter(&changes[nchanges++], target_host_fd, EVFILT_READ,
-                           ev.events, false, fd);
+                           ev.events, target_sound, fd);
     if (ev.events & LINUX_EPOLL_WRITABLE)
         epoll_build_filter(&changes[nchanges++], target_host_fd, EVFILT_WRITE,
                            ev.events, false, fd);
@@ -2464,6 +2496,7 @@ static void epoll_store_reg(epoll_instance_t *inst,
     reg->events = ev->events;
     reg->data = ev->data;
     reg->usbdev = snap->type == FD_USBDEV;
+    reg->sound = snap->type == FD_SOUND;
     reg->generation = snap->generation;
     reg->ofd_id = snap->ofd_id;
     reg->host_fd = snap->host_fd;
@@ -3016,6 +3049,8 @@ static void epoll_collect_ready(epoll_instance_t *inst,
         epoll_reg_t *reg = &inst->regs[gfd];
         int idx = epoll_out_slot(o, gfd, reg->data);
         epoll_merge_event(&o->ev[idx], &kevents[i], reg, gfd);
+        if (reg->sound && (reg->events & LINUX_EPOLLET))
+            sound_want_edge(reg->ofd_id);
 
         /* A disconnected usbfs device reports the hangup pair alongside any
          * remaining reapable completions (devio.c:2842-2845; EPOLLHUP and

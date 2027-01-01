@@ -498,7 +498,9 @@ Fixture handling is self-contained:
 - When Rosetta mode is requested and the translator is installed,
   `tests/test-matrix.sh` auto-fetches the x86_64 fixture tree
   (`INCLUDE_X86_64=1`) on demand.
-- QEMU mode requires `qemu-system-aarch64` on `PATH` (Homebrew `qemu` provides it).
+- QEMU mode requires `qemu-system-aarch64` on `PATH` (Homebrew `qemu` provides
+  it). `test-sound` needs the virtio sound card of QEMU 8.2 or later there, and
+  is skipped without it.
 - musl is the only Alpine libc; the glibc-dynamic suite is skipped unless
   `GUEST_GLIBC_*` environment variables point at an external sysroot.
 
@@ -747,6 +749,7 @@ The lanes these drive:
 | `test-teardown-sigio` | the same for a SIGIO that the `O_ASYNC` watcher thread raises after the unmap, when a child writes to the pipe the first process left armed (an unreaped `CLONE_VM` child keeps a thread entry active, without which the SIGIO is not raised); a run that exits 157 (the write arrived before the exit) runs again as above |
 | `test-teardown-sigio-inflight` | a teardown that begins while the `O_ASYNC` watcher thread is about to write the shim page waits for that write before it unmaps the page; the lane fails when the run logged no such wait under `--verbose` (the write finished before the teardown began) |
 | `test-render-node` | the DRM render node over `tests/render-model.py`, a vtest server with no GPU: the ioctls Venus makes and their errors, as Linux 7.3 answers them; which bytes reach the renderer; when a fence turns readable; that a blob is freed with its last name; the limits on blobs; and that a request the server leaves unanswered for 5 s, or answers too slowly, fails with `EIO` and ends its own connection, while another open still works |
+| `test-sound` | the `/dev/snd` card against the calls of `asound.h`: the nodes, the control calls, parameter refinement, a stream's states, position and poll readiness, an underrun, a drain, a signal during a write and a `dup`, with `ELFUSE_SOUND=null`; the qemu-aarch64 matrix lane runs the same binary on Linux with a virtio sound card |
 | `test-usbdev-faults` | an interface number wider than the table that indexes it, each open-time failure reported as itself, a close inside the fd publish window leaking nothing, and a reap that answers for the description it snapshotted rather than the fd number |
 | `test-usbdev-ioctl-departed` | every usbdevfs ioctl this layer names, on a device that has gone: the return, the `errno`, the stamp on the fd that asked and the stamp on a peer fd, against the Linux answer recorded for that request |
 

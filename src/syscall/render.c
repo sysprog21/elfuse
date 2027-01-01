@@ -2252,21 +2252,16 @@ int64_t render_write_refused(int fd, int type)
 
 int64_t render_positional_refused(int type, int64_t offset)
 {
-    if (type != FD_RENDER && type != FD_DMABUF && type != FD_SYNC_FILE)
+    if (!fd_type_no_splice(type))
         return 0;
     if (offset < 0)
         return -LINUX_EINVAL;
     return type == FD_RENDER ? 0 : -LINUX_ESPIPE;
 }
 
-bool render_owns_type(int type)
-{
-    return type == FD_RENDER || type == FD_DMABUF || type == FD_SYNC_FILE;
-}
-
 int64_t render_splice_refused(int in_fd, int in_type, int out_fd, int out_type)
 {
-    bool in = render_owns_type(in_type), out = render_owns_type(out_type);
+    bool in = fd_type_no_splice(in_type), out = fd_type_no_splice(out_type);
     if ((in && render_lacks_mode(in_fd, LINUX_O_RDONLY)) ||
         (out && render_lacks_mode(out_fd, LINUX_O_WRONLY)))
         return -LINUX_EBADF;
@@ -2275,14 +2270,14 @@ int64_t render_splice_refused(int in_fd, int in_type, int out_fd, int out_type)
 
 int64_t render_fallocate_refused(int fd, int type)
 {
-    if (!render_owns_type(type))
+    if (!fd_type_no_splice(type))
         return 0;
     return render_lacks_mode(fd, LINUX_O_WRONLY) ? -LINUX_EBADF : -LINUX_ENODEV;
 }
 
 int64_t render_ftruncate_refused(int type)
 {
-    return render_owns_type(type) ? -LINUX_EINVAL : 0;
+    return fd_type_no_splice(type) ? -LINUX_EINVAL : 0;
 }
 
 short render_poll_events(int type)

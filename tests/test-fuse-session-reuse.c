@@ -24,6 +24,9 @@
  *   closeopen The daemon closes /dev/fuse instead of answering FUSE_OPEN, so
  *           the open fails with ENOTCONN and its node-ref drop runs after the
  *           held-lookup table is already freed.
+ *   race    Two threads repeatedly mount and close sessions on reused fd
+ *           numbers. Held files from earlier mounts must read ENOTCONN within
+ *           the timeout, and fresh /dev/fuse opens must not hit ENFILE.
  *
  * Each mode is selected by argv[1] and runs in its own process, so a failure in
  * one case leaves no sessions or fds behind for the next.
@@ -31,6 +34,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -385,6 +389,121 @@ static void run_daemon_close_on_open(void)
     pthread_join(daemon, NULL); /* the daemon closed /dev/fuse */
 }
 
+#define RACE_THREADS 2
+#define RACE_ITERS 80
+#define RACE_KEEP 16
+
+struct race_state {
+    const char *scratch;
+    int id;
+    int held[RACE_KEEP];
+    int nheld;
+};
+
+static void race_timeout(int sig)
+{
+    (void) sig;
+    static const char msg[] = "race: timed out waiting for ENOTCONN\n";
+    (void) write(2, msg, sizeof(msg) - 1);
+    _exit(1);
+}
+
+static void *race_worker(void *arg)
+{
+    struct race_state *st = arg;
+    for (int i = 0; i < RACE_ITERS; i++) {
+        struct round_ctx ctx;
+        memset(&ctx, 0, sizeof(ctx));
+        snprintf(ctx.mount_dir, sizeof(ctx.mount_dir),
+                 "%s/elfuse-fuse-race-%d-%d-XXXXXX", st->scratch, st->id, i);
+        if (!mkdtemp(ctx.mount_dir)) {
+            fprintf(stderr, "race %d:%d: mkdtemp failed errno=%d\n", st->id, i,
+                    errno);
+            failures++;
+            break;
+        }
+        snprintf(ctx.good_path, sizeof(ctx.good_path), "%s/%s",
+                 ctx.mount_dir, good_name);
+        pthread_t daemon;
+        int file_fd = -1;
+        int fusefd = start_session(&daemon, &ctx, &file_fd);
+        if (fusefd < 0) {
+            fprintf(stderr, "race %d:%d: session did not start\n", st->id, i);
+            failures++;
+            break;
+        }
+        if (i % 5 == 0 && st->nheld < RACE_KEEP)
+            st->held[st->nheld++] = file_fd;
+        else
+            close(file_fd);
+        close(fusefd);
+        pthread_join(daemon, NULL);
+    }
+    return NULL;
+}
+
+static void run_race(void)
+{
+    const char *scratch = getenv("ELFUSE_FUSE_SESSION_SCRATCH");
+    if (!scratch || !scratch[0]) {
+        fprintf(stderr, "ELFUSE_FUSE_SESSION_SCRATCH unset; run via make\n");
+        exit(1);
+    }
+    signal(SIGALRM, race_timeout);
+    alarm(120);
+    pthread_t threads[RACE_THREADS];
+    struct race_state states[RACE_THREADS];
+    bool started[RACE_THREADS];
+    memset(states, 0, sizeof(states));
+    memset(started, 0, sizeof(started));
+    for (int i = 0; i < RACE_THREADS; i++) {
+        states[i].scratch = scratch;
+        states[i].id = i;
+        int rc = pthread_create(&threads[i], NULL, race_worker, &states[i]);
+        if (rc != 0) {
+            fprintf(stderr, "race: pthread_create failed rc=%d\n", rc);
+            failures++;
+        } else {
+            started[i] = true;
+        }
+    }
+    for (int i = 0; i < RACE_THREADS; i++)
+        if (started[i])
+            pthread_join(threads[i], NULL);
+    for (int t = 0; t < RACE_THREADS; t++) {
+        for (int h = 0; h < states[t].nheld; h++) {
+            char buf[8];
+            errno = 0;
+            ssize_t nr = read(states[t].held[h], buf, sizeof(buf));
+            if (nr >= 0 || errno != ENOTCONN) {
+                fprintf(stderr,
+                        "race: held file %d:%d read returned %zd errno=%d, "
+                        "want ENOTCONN\n",
+                        t, h, nr, errno);
+                failures++;
+            }
+            close(states[t].held[h]);
+        }
+    }
+    int fresh[8];
+    int opened = 0;
+    for (int i = 0; i < 8; i++) {
+        errno = 0;
+        int fd = open("/dev/fuse", O_RDWR);
+        if (fd < 0) {
+            fprintf(stderr,
+                    "race: final open %d failed errno=%d (%s), want success\n",
+                    i + 1, errno, strerror(errno));
+            failures++;
+            break;
+        }
+        fresh[opened++] = fd;
+    }
+    for (int i = 0; i < opened; i++)
+        close(fresh[i]);
+    alarm(0);
+}
+
 static void run_session_limit(void)
 {
     enum { MAX_SESSIONS = FUSE_MAX_SESSIONS };
@@ -449,7 +568,8 @@ static void run_session_limit(void)
 int main(int argc, char **argv)
 {
     if (argc != 2) {
-        fprintf(stderr, "usage: %s rounds|fdtable|limit|closeopen\n", argv[0]);
+        fprintf(stderr, "usage: %s rounds|fdtable|limit|closeopen|race\n",
+                argv[0]);
         return 2;
     }
     if (!strcmp(argv[1], "rounds"))
@@ -460,6 +580,8 @@ int main(int argc, char **argv)
         run_session_limit();
     else if (!strcmp(argv[1], "closeopen"))
         run_daemon_close_on_open();
+    else if (!strcmp(argv[1], "race"))
+        run_race();
     else {
         fprintf(stderr, "unknown mode: %s\n", argv[1]);
         return 2;

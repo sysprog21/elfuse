@@ -1195,9 +1195,10 @@ out:
     }
 }
 
-static void render_cleanup(int guest_fd)
+static void render_cleanup(int guest_fd, uint64_t generation)
 {
     (void) guest_fd;
+    (void) generation;
     render_sweep();
 }
 

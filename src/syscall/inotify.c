@@ -97,8 +97,9 @@ typedef struct {
 } inotify_watch_t;
 
 typedef struct {
-    int guest_fd;   /* -1 if slot is unused */
-    int kq_fd;      /* kqueue fd */
+    int guest_fd;        /* -1 if slot is unused */
+    uint64_t generation; /* fd-table generation captured at open (ABA) */
+    int kq_fd;           /* kqueue fd */
     int pipe_rd;    /* Self-pipe read end (poll/epoll) */
     int pipe_wr;    /* Self-pipe write end */
     int wd_counter; /* Next WD to allocate (1-based) */
@@ -618,7 +619,8 @@ int64_t sys_inotify_init1(int flags)
     }
 
     /* Allocate guest fd; pipe read end is the host_fd so poll/epoll works */
-    int gfd = fd_alloc(FD_INOTIFY, pipefd[0], inotify_close);
+    uint64_t gen = 0;
+    int gfd = fd_alloc_from(0, FD_INOTIFY, pipefd[0], inotify_close, &gen);
     if (gfd < 0) {
         close(kq);
         close(pipefd[0]);
@@ -638,6 +640,7 @@ int64_t sys_inotify_init1(int flags)
 
     inotify_instance_t *inst = &inotify_state[slot];
     inst->guest_fd = gfd;
+    inst->generation = gen;
     inst->kq_fd = kq;
     inst->pipe_rd = pipefd[0];
     inst->pipe_wr = pipefd[1];
@@ -1024,10 +1027,16 @@ int64_t inotify_read(int guest_fd, guest_t *g, uint64_t buf_gva, uint64_t count)
 
 static void inotify_close(int guest_fd, uint64_t generation)
 {
-    (void) generation;
     pthread_mutex_lock(&inotify_lock);
 
-    int slot = inotify_find(guest_fd);
+    int slot = -1;
+    for (int i = 0; i < INOTIFY_MAX; i++) {
+        if (inotify_state[i].guest_fd == guest_fd &&
+            inotify_state[i].generation == generation) {
+            slot = i;
+            break;
+        }
+    }
     if (slot < 0) {
         pthread_mutex_unlock(&inotify_lock);
         return;

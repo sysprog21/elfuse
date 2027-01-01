@@ -1439,7 +1439,7 @@ int64_t sys_close(int fd)
         return -LINUX_EBADF;
 
     /* Clean up abstract socket filesystem entry if this fd owns one */
-    absock_unregister_fd(fd);
+    absock_unregister_fd(fd, 0);
 
     int host_fd = -1;
     if (fd_close_regular_relaxed(fd, &host_fd)) {

@@ -404,6 +404,7 @@ typedef struct {
 typedef struct {
     bool used;
     int guest_fd;
+    uint64_t generation;
     fuse_file_t *file;
 } fuse_file_binding_t;
 
@@ -535,15 +536,19 @@ static int fuse_canonical_abs(const char *in, char *out, size_t outsz)
 
 static fuse_session_t *fuse_session_by_fd_locked(int guest_fd)
 {
+    fuse_session_t *best = NULL;
+    uint64_t best_generation = 0;
     for (int i = 0; i < FD_TABLE_SIZE; i++) {
-        if (fuse_dev_bindings[i].used &&
-            fuse_dev_bindings[i].guest_fd == guest_fd)
-            return fuse_dev_bindings[i].session;
+        if (!fuse_dev_bindings[i].used ||
+            fuse_dev_bindings[i].guest_fd != guest_fd)
+            continue;
+        if (!best || fuse_dev_bindings[i].generation > best_generation) {
+            best = fuse_dev_bindings[i].session;
+            best_generation = fuse_dev_bindings[i].generation;
+        }
     }
-    return NULL;
+    return best;
 }
-
-static void fuse_session_put_locked(fuse_session_t *session);
 
 static int fuse_bind_dev_fd_locked(int guest_fd,
                                    fuse_session_t *session,
@@ -552,16 +557,10 @@ static int fuse_bind_dev_fd_locked(int guest_fd,
     int free_slot = -1;
     for (int i = 0; i < FD_TABLE_SIZE; i++) {
         if (fuse_dev_bindings[i].used &&
-            fuse_dev_bindings[i].guest_fd == guest_fd) {
-            if (fuse_dev_bindings[i].generation == generation) {
-                errno = EMFILE;
-                return -1;
-            }
-            fuse_session_t *stale = fuse_dev_bindings[i].session;
-            memset(&fuse_dev_bindings[i], 0, sizeof(fuse_dev_bindings[i]));
-            fuse_session_put_locked(stale);
-            free_slot = i;
-            continue;
+            fuse_dev_bindings[i].guest_fd == guest_fd &&
+            fuse_dev_bindings[i].generation == generation) {
+            errno = EMFILE;
+            return -1;
         }
         if (free_slot < 0 && !fuse_dev_bindings[i].used)
             free_slot = i;
@@ -1348,33 +1347,53 @@ static int fuse_walk_path_locked(fuse_session_t *session,
 
 static fuse_file_t *fuse_file_by_fd_locked(int guest_fd)
 {
+    fuse_file_t *best = NULL;
+    uint64_t best_generation = 0;
     for (int i = 0; i < FD_TABLE_SIZE; i++) {
-        if (fuse_file_bindings[i].used &&
-            fuse_file_bindings[i].guest_fd == guest_fd)
-            return fuse_file_bindings[i].file;
-    }
-    return NULL;
-}
-
-static int fuse_bind_file_fd_locked(int guest_fd, fuse_file_t *file)
-{
-    for (int i = 0; i < FD_TABLE_SIZE; i++) {
-        if (!fuse_file_bindings[i].used) {
-            fuse_file_bindings[i].used = true;
-            fuse_file_bindings[i].guest_fd = guest_fd;
-            fuse_file_bindings[i].file = file;
-            return 0;
+        if (!fuse_file_bindings[i].used ||
+            fuse_file_bindings[i].guest_fd != guest_fd)
+            continue;
+        if (!best || fuse_file_bindings[i].generation > best_generation) {
+            best = fuse_file_bindings[i].file;
+            best_generation = fuse_file_bindings[i].generation;
         }
     }
-    errno = EMFILE;
-    return -1;
+    return best;
 }
 
-static fuse_file_t *fuse_unbind_file_fd_locked(int guest_fd)
+static int fuse_bind_file_fd_locked(int guest_fd,
+                                    fuse_file_t *file,
+                                    uint64_t generation)
+{
+    int free_slot = -1;
+    for (int i = 0; i < FD_TABLE_SIZE; i++) {
+        if (fuse_file_bindings[i].used &&
+            fuse_file_bindings[i].guest_fd == guest_fd &&
+            fuse_file_bindings[i].generation == generation) {
+            errno = EMFILE;
+            return -1;
+        }
+        if (free_slot < 0 && !fuse_file_bindings[i].used)
+            free_slot = i;
+    }
+    if (free_slot < 0) {
+        errno = EMFILE;
+        return -1;
+    }
+    fuse_file_bindings[free_slot].used = true;
+    fuse_file_bindings[free_slot].guest_fd = guest_fd;
+    fuse_file_bindings[free_slot].generation = generation;
+    fuse_file_bindings[free_slot].file = file;
+    return 0;
+}
+
+static fuse_file_t *fuse_unbind_file_fd_locked(int guest_fd,
+                                               uint64_t generation)
 {
     for (int i = 0; i < FD_TABLE_SIZE; i++) {
         if (fuse_file_bindings[i].used &&
-            fuse_file_bindings[i].guest_fd == guest_fd) {
+            fuse_file_bindings[i].guest_fd == guest_fd &&
+            fuse_file_bindings[i].generation == generation) {
             fuse_file_t *file = fuse_file_bindings[i].file;
             memset(&fuse_file_bindings[i], 0, sizeof(fuse_file_bindings[i]));
             return file;
@@ -1508,7 +1527,7 @@ static void fuse_file_drop(fuse_file_t *file)
 static void fuse_fd_cleanup(int guest_fd, uint64_t generation)
 {
     pthread_mutex_lock(&fuse_lock);
-    fuse_file_t *file = fuse_unbind_file_fd_locked(guest_fd);
+    fuse_file_t *file = fuse_unbind_file_fd_locked(guest_fd, generation);
     pthread_mutex_unlock(&fuse_lock);
     if (file)
         fuse_file_drop(file);
@@ -2283,8 +2302,9 @@ int64_t fuse_open_path(guest_t *g, const char *path, int linux_flags, int mode)
         return -LINUX_EACCES;
     }
 
-    int guest_fd =
-        fd_alloc(want_dir ? FD_FUSE_DIR : FD_FUSE_FILE, -1, fuse_fd_cleanup);
+    uint64_t file_generation = 0;
+    int guest_fd = fd_alloc_from(0, want_dir ? FD_FUSE_DIR : FD_FUSE_FILE, -1,
+                                 fuse_fd_cleanup, &file_generation);
     if (guest_fd < 0) {
         (void) fuse_node_ref_drop_locked(session, nodeid, 1);
         pthread_mutex_unlock(&session->lock);
@@ -2329,7 +2349,7 @@ int64_t fuse_open_path(guest_t *g, const char *path, int linux_flags, int mode)
     file->mount_id = mount_id;
     str_copy_trunc(file->path, canon, sizeof(file->path));
     file->attr = attr;
-    if (fuse_bind_file_fd_locked(guest_fd, file) < 0) {
+    if (fuse_bind_file_fd_locked(guest_fd, file, file_generation) < 0) {
         fuse_session_get_locked(session);
         fuse_file_put_locked(file);
         pthread_mutex_unlock(&fuse_lock);
@@ -3203,7 +3223,7 @@ int fuse_dup_fd(int src_fd,
             return -1;
         }
         fuse_file_get_locked(file);
-        if (fuse_bind_file_fd_locked(guest_fd, file) < 0) {
+        if (fuse_bind_file_fd_locked(guest_fd, file, alloc_gen) < 0) {
             fuse_file_put_locked(file);
             pthread_mutex_unlock(&fuse_lock);
             fd_mark_closed(guest_fd);

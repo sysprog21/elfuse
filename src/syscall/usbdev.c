@@ -2799,7 +2799,6 @@ static void usbdev_teardown_locked(usbdev_t *u)
 
 static void usbdev_fd_cleanup(int guest_fd, uint64_t generation)
 {
-    (void) generation;
     /* The fd-table slot is already closed and free when this runs
      * (fd_cleanup_entry is called outside fd_lock), so a sibling thread's
      * open() can have won the same fd number and bound a second entry here
@@ -2820,10 +2819,11 @@ static void usbdev_fd_cleanup(int guest_fd, uint64_t generation)
     usbdev_t *u = NULL;
     for (int i = 0; i < USBDEV_MAX_FDS; i++) {
         usbdev_t *o = &usbdev_fds[i];
-        if (!o->used || o->dead || o->guest_fd != guest_fd)
+        if (!o->used || o->dead || o->guest_fd != guest_fd ||
+            o->generation != generation)
             continue;
-        if (!u || o->generation < u->generation)
-            u = o;
+        u = o;
+        break;
     }
     if (!u) {
         pthread_mutex_unlock(&usbdev_table_lock);

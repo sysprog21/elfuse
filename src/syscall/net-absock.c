@@ -287,8 +287,9 @@ static int absock_register_locked(int guest_fd,
     return -1;
 }
 
-void absock_unregister_fd(int guest_fd)
+void absock_unregister_fd(int guest_fd, uint64_t generation)
 {
+    (void) generation;
     pthread_mutex_lock(&absock_lock);
     for (int i = 0; i < ABSOCK_MAX_ENTRIES; i++) {
         if (absock_table[i].active && absock_table[i].guest_fd == guest_fd) {

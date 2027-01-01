@@ -289,13 +289,13 @@ static void run_rounds(void)
             break;
         }
 
-        /* Keep the file and an O_PATH lookup open across the daemon exit so
-         * the session core stays pinned until both close.
+        /* Keep the file and an O_PATH lookup open across the daemon exit so the
+         * session core stays pinned until both close.
          * fuse_release_common_locked returns at daemon_dead before
-         * fuse_node_ref_drop_locked, so closing
-         * them after the ENOTCONN check exercises the final session put; the
-         * drop paths that run with the lookup table already freed are the walk
-         * and open exits when the daemon dies during a request wait, covered by
+         * fuse_node_ref_drop_locked, so closing them after the ENOTCONN check
+         * exercises the final session put; the drop paths that run with the
+         * lookup table already freed are the walk and open exits when the
+         * daemon dies during a request wait, covered by
          * run_daemon_close_on_open below.
          */
         int probe = open(ctx[r].good_path, O_PATH);
@@ -341,10 +341,10 @@ static void run_rounds(void)
     }
 }
 
-/* The daemon closes /dev/fuse instead of answering FUSE_OPEN. The open waits
- * on that request, wakes with ENOTCONN, and its error path drops the retained
- * node lookup after fuse_fd_cleanup has already freed the lookup table. The
- * drop must tolerate the NULL table instead of dereferencing it.
+/* The daemon closes /dev/fuse instead of answering FUSE_OPEN. The open waits on
+ * that request, wakes with ENOTCONN, and its error path drops the retained node
+ * lookup after fuse_fd_cleanup has already freed the lookup table. The drop
+ * must tolerate the NULL table instead of dereferencing it.
  */
 static void run_daemon_close_on_open(void)
 {

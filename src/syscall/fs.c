@@ -1090,9 +1090,7 @@ int64_t sys_openat_path(guest_t *g,
     if (path_might_use_open_intercept(tx.intercept_path)) {
         if (!strcmp(tx.intercept_path, "/dev/fuse")) {
             int fuse_fd = fuse_proc_open(linux_flags);
-            if (fuse_fd >= 0)
-                return fuse_fd;
-            return linux_errno();
+            return fuse_fd >= 0 ? fuse_fd : linux_errno();
         }
 
         /* /dev/bus/usb/BBB/DDD: typed FD_USBDEV constructor (any access mode

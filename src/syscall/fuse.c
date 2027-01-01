@@ -250,8 +250,8 @@ typedef struct {
 
 /* Per-session capacity for held lookup references. Sized for recursive
  * directory walks (ls -R style) without pushing the per-session struct into
- * multi-page territory. The table lives in fuse_node_refs_t, a separate
- * ~144 KiB allocation freed when the daemon closes /dev/fuse. Beyond this,
+ * multi-page territory. The table lives in fuse_node_refs_t, a separate ~144
+ * KiB allocation freed when the daemon closes /dev/fuse. Beyond this,
  * fuse_lookup_locked() emits a compensating FORGET to keep the daemon balanced
  * instead of leaking a reference.
  */
@@ -593,27 +593,24 @@ static void fuse_session_get_locked(fuse_session_t *session)
     session->refcount++;
 }
 
-/* Uncount one live session. Caller holds fuse_lock. Pass NULL only when the
- * session object was never allocated (allocation failure after reservation);
- * a session's slot is released once because the counted flag is cleared here.
+/* Uncount one live session. Caller holds fuse_lock. The slot is released once
+ * because the counted flag is cleared here.
  */
 static void fuse_session_drop_live_slot_locked(fuse_session_t *session)
 {
-    if (session) {
-        if (!session->counted)
-            return;
-        session->counted = false;
-    }
+    if (!session->counted)
+        return;
+    session->counted = false;
     assert(fuse_live_sessions > 0);
     fuse_live_sessions--;
 }
 
 /* Close the notify pipe write end, dropping the session's one host descriptor
  * outside the guest fd table, and release its live-session slot. The slot is
- * released even when notify_wr is still -1 (pipe creation failed), and a
- * second call is a no-op through the counted flag. Caller holds fuse_lock
- * (and, when called from a teardown path, session->lock so a concurrent queue
- * cannot write).
+ * released even when notify_wr is still -1 (pipe creation failed), and a second
+ * call is a no-op through the counted flag. Caller holds fuse_lock (and, when
+ * called from a teardown path, session->lock so a concurrent queue cannot
+ * write).
  */
 static void fuse_session_close_notify_locked(fuse_session_t *session)
 {
@@ -1611,7 +1608,8 @@ int fuse_proc_open(int linux_flags)
     if (!refs) {
         free(session);
         pthread_mutex_lock(&fuse_lock);
-        fuse_session_drop_live_slot_locked(NULL);
+        assert(fuse_live_sessions > 0);
+        fuse_live_sessions--;
         pthread_mutex_unlock(&fuse_lock);
         errno = ENOMEM;
         return -1;
@@ -1651,7 +1649,9 @@ int fuse_proc_open(int linux_flags)
     fcntl(notify_pipe[1], F_SETFD, FD_CLOEXEC);
     session->notify_wr = notify_pipe[1];
 
-    int guest_fd = fd_alloc(FD_FUSE_DEV, notify_pipe[0], fuse_fd_cleanup);
+    uint64_t guest_gen;
+    int guest_fd = fd_alloc_from(0, FD_FUSE_DEV, notify_pipe[0],
+                                 fuse_fd_cleanup, &guest_gen);
     if (guest_fd < 0) {
         close(notify_pipe[0]);
         pthread_mutex_lock(&fuse_lock);
@@ -1671,6 +1671,22 @@ int fuse_proc_open(int linux_flags)
         return -1;
     }
     pthread_mutex_unlock(&fuse_lock);
+
+    /* fd_alloc published guest_fd before the binding existed. A sibling close
+     * in that window ran fuse_fd_cleanup without a session to release, so
+     * recheck the allocation generation and unwind if the slot is gone or was
+     * reused.
+     */
+    fd_entry_t snap;
+    if (!fd_snapshot(guest_fd, &snap) || snap.generation != guest_gen) {
+        pthread_mutex_lock(&fuse_lock);
+        fuse_session_t *bound = fuse_unbind_dev_fd_locked(guest_fd);
+        if (bound)
+            fuse_session_put_locked(bound);
+        pthread_mutex_unlock(&fuse_lock);
+        errno = EMFILE;
+        return -1;
+    }
 
     /* Publish under fd_lock so the write is on the same lock domain as
      * sys_fcntl(F_SETFL/F_SETFD), not stranded behind fuse_lock.

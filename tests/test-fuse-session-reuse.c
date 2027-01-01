@@ -91,7 +91,7 @@ static void reply(int fusefd,
                   const void *payload,
                   size_t len)
 {
-    static uint8_t buf[8192];
+    uint8_t buf[8192];
     struct fuse_out_header out = {
         .len = (uint32_t) (sizeof(out) + len),
         .error = error,
@@ -107,7 +107,7 @@ static void reply(int fusefd,
 static void *daemon_main(void *arg)
 {
     struct round_ctx *ctx = arg;
-    static uint8_t buf[1 << 16];
+    uint8_t buf[1 << 16];
     for (;;) {
         ssize_t nr = read(ctx->fusefd, buf, sizeof(buf));
         if (nr < 0) {
@@ -398,6 +398,7 @@ struct race_state {
     int id;
     int held[RACE_KEEP];
     int nheld;
+    int failures;
 };
 
 static void race_timeout(int sig)
@@ -419,7 +420,7 @@ static void *race_worker(void *arg)
         if (!mkdtemp(ctx.mount_dir)) {
             fprintf(stderr, "race %d:%d: mkdtemp failed errno=%d\n", st->id, i,
                     errno);
-            failures++;
+            st->failures++;
             break;
         }
         snprintf(ctx.good_path, sizeof(ctx.good_path), "%s/%s",
@@ -429,7 +430,7 @@ static void *race_worker(void *arg)
         int fusefd = start_session(&daemon, &ctx, &file_fd);
         if (fusefd < 0) {
             fprintf(stderr, "race %d:%d: session did not start\n", st->id, i);
-            failures++;
+            st->failures++;
             break;
         }
         if (i % 5 == 0 && st->nheld < RACE_KEEP)
@@ -471,6 +472,7 @@ static void run_race(void)
         if (started[i])
             pthread_join(threads[i], NULL);
     for (int t = 0; t < RACE_THREADS; t++) {
+        failures += states[t].failures;
         for (int h = 0; h < states[t].nheld; h++) {
             char buf[8];
             errno = 0;

@@ -127,10 +127,17 @@ void inotify_init(void)
 
 static int inotify_find(int guest_fd)
 {
-    for (int i = 0; i < INOTIFY_MAX; i++)
-        if (inotify_state[i].guest_fd == guest_fd)
-            return i;
-    return -1;
+    int best = -1;
+    uint64_t best_generation = 0;
+    for (int i = 0; i < INOTIFY_MAX; i++) {
+        if (inotify_state[i].guest_fd != guest_fd)
+            continue;
+        if (best < 0 || inotify_state[i].generation > best_generation) {
+            best = i;
+            best_generation = inotify_state[i].generation;
+        }
+    }
+    return best;
 }
 
 static int inotify_slot_alloc(void)

@@ -1361,6 +1361,18 @@ static fuse_file_t *fuse_file_by_fd_locked(int guest_fd)
     return best;
 }
 
+static fuse_file_t *fuse_file_by_fd_gen_locked(int guest_fd,
+                                               uint64_t generation)
+{
+    for (int i = 0; i < FD_TABLE_SIZE; i++) {
+        if (fuse_file_bindings[i].used &&
+            fuse_file_bindings[i].guest_fd == guest_fd &&
+            fuse_file_bindings[i].generation == generation)
+            return fuse_file_bindings[i].file;
+    }
+    return NULL;
+}
+
 static int fuse_bind_file_fd_locked(int guest_fd,
                                     fuse_file_t *file,
                                     uint64_t generation)
@@ -2365,6 +2377,22 @@ int64_t fuse_open_path(guest_t *g, const char *path, int linux_flags, int mode)
     }
     pthread_mutex_unlock(&fuse_lock);
 
+    /* A sibling may have closed and reused guest_fd while FUSE_OPEN ran. Drop
+     * the orphan binding and open reference rather than publishing flags on
+     * the replacement descriptor.
+     */
+    fd_entry_t open_snap;
+    if (!fd_snapshot(guest_fd, &open_snap) ||
+        open_snap.generation != file_generation) {
+        pthread_mutex_lock(&fuse_lock);
+        fuse_file_t *orphan =
+            fuse_unbind_file_fd_locked(guest_fd, file_generation);
+        pthread_mutex_unlock(&fuse_lock);
+        if (orphan)
+            fuse_file_drop(orphan);
+        return -LINUX_EBADF;
+    }
+
     /* Publish under fd_lock so the open's flags land on the same lock domain
      * that sys_fcntl(F_SETFL/F_SETFD) uses.
      */
@@ -3215,7 +3243,7 @@ int fuse_dup_fd(int src_fd,
             return -1;
         }
     } else {
-        fuse_file_t *file = fuse_file_by_fd_locked(src_fd);
+        fuse_file_t *file = fuse_file_by_fd_gen_locked(src_fd, snap.generation);
         if (!file || !file->session) {
             pthread_mutex_unlock(&fuse_lock);
             fd_mark_closed(guest_fd);
@@ -3248,9 +3276,10 @@ int fuse_dup_fd(int src_fd,
      * occupant or fire SIGIO on an unrelated fd.
      */
     pthread_mutex_lock(&fd_lock);
-    if (fd_table[guest_fd].type == snap.type &&
-        fd_table[guest_fd].host_fd == new_host_fd &&
-        fd_table[guest_fd].generation == alloc_gen) {
+    bool dest_live = fd_table[guest_fd].type == snap.type &&
+                     fd_table[guest_fd].host_fd == new_host_fd &&
+                     fd_table[guest_fd].generation == alloc_gen;
+    if (dest_live) {
         /* Flags and identity came with the allocation; only the fasync owner is
          * left for this window to carry across.
          */
@@ -3261,6 +3290,21 @@ int fuse_dup_fd(int src_fd,
                         fd_table[guest_fd].host_fd, fd_table[guest_fd].type);
     }
     pthread_mutex_unlock(&fd_lock);
+    if (!dest_live) {
+        fuse_file_t *orphan = NULL;
+        pthread_mutex_lock(&fuse_lock);
+        if (snap.type == FD_FUSE_DEV) {
+            fuse_session_t *session =
+                fuse_unbind_dev_fd_gen_locked(guest_fd, alloc_gen);
+            if (session)
+                fuse_session_put_locked(session);
+        } else {
+            orphan = fuse_unbind_file_fd_locked(guest_fd, alloc_gen);
+        }
+        pthread_mutex_unlock(&fuse_lock);
+        if (orphan)
+            fuse_file_drop(orphan);
+    }
     return guest_fd;
 }
 

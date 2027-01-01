@@ -361,8 +361,7 @@ static void run_rounds(void)
             fprintf(stderr, "round %d: O_PATH open failed errno=%d (%s)\n",
                     r + 1, errno, strerror(errno));
             failures++;
-            close(fusefd);
-            pthread_join(daemon, NULL);
+            stop_session(&ctx[r], daemon, true);
             close(file_fd);
             break;
         }

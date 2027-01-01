@@ -652,13 +652,12 @@ static void fuse_session_close_notify_locked(fuse_session_t *session)
  * synchronization primitives and frees the session. Callers must not hold
  * session->lock.
  *
- * The /dev/fuse fd is itself one of the session's refs (taken when the fd is
- * allocated, dropped in fuse_fd_cleanup), so the only path that can drive
- * refcount to zero runs through the close/unwind helper setting
- * session->closed = true and session->daemon_dead = true before its matching
- * put. refs may still be set when the race unwind runs after fd_snapshot in
- * fuse_proc_open, or in fuse_dup_fd when the destination was closed before its
- * bind; free() handles both.
+ * A final close of a bound /dev/fuse fd goes through the close/unwind helper,
+ * which marks the session closed and daemon_dead before dropping its ref.
+ * Setup failures before binding drop the initial ref directly. refs may still
+ * be set after the fd_snapshot race unwind in fuse_proc_open or when
+ * fuse_dup_fd unwinds a destination closed before its bind; free() handles
+ * both.
  */
 static void fuse_session_put_locked(fuse_session_t *session)
 {

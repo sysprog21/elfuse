@@ -2807,9 +2807,9 @@ static void usbdev_fd_cleanup(int guest_fd, uint64_t generation)
      * the time the NEW one, whose guest fd was still open and which then
      * reported EBADF on every use. The lane below drives 8000 open/read/close
      * rounds across four threads: without exact generation matching it loses
-     * fds on every run (281, 313 and 371 over three), and none with it. The count is a
-     * race and varies; that it is never zero without exact generation matching is the
-     * point.
+     * fds on every run (281, 313 and 371 over three), and none with it.
+     * The count is a race and varies; that it is never zero without exact
+     * generation matching is the point.
      *
      * fd_alloc stamps a globally monotonic generation, and the cleanup hook
      * receives the closing slot's exact generation from its snapshot, so an

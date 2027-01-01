@@ -2500,16 +2500,20 @@ test-fuse-open-lock: $(ELFUSE_BIN) $(TEST_DIR)/test-fuse-open-lock
 # with ENFILE without consuming a guest descriptor, then closes one held fd and
 # checks the next open succeeds. closeopen has the daemon close /dev/fuse
 # instead of answering FUSE_OPEN, so the waking open drops its node lookup
-# after the held-lookup table is already freed.
+# after the held-lookup table is already freed. Each mode runs in its own
+# process.
 test-fuse-session-reuse: $(ELFUSE_BIN) $(if $(GUEST_TEST_BINARIES),,$(TEST_DIR)/test-fuse-session-reuse)
 	@if [ ! -x "$(TEST_DIR)/test-fuse-session-reuse" ]; then \
 		printf "$(YELLOW)SKIP$(RESET) test-fuse-session-reuse (binary not built)\n"; \
 		exit 0; \
 	fi; \
+	set -e; \
 	tmpdir=$$(mktemp -d); \
 	trap 'rm -rf "$$tmpdir"' EXIT; \
-	ELFUSE_FUSE_SESSION_SCRATCH="$$tmpdir" \
-		$(ELFUSE_BIN) $(TEST_DIR)/test-fuse-session-reuse
+	ELFUSE_FUSE_SESSION_SCRATCH="$$tmpdir" $(ELFUSE_BIN) $(TEST_DIR)/test-fuse-session-reuse rounds; \
+	ELFUSE_FUSE_SESSION_SCRATCH="$$tmpdir" $(ELFUSE_BIN) $(TEST_DIR)/test-fuse-session-reuse fdtable; \
+	ELFUSE_FUSE_SESSION_SCRATCH="$$tmpdir" $(ELFUSE_BIN) $(TEST_DIR)/test-fuse-session-reuse limit; \
+	ELFUSE_FUSE_SESSION_SCRATCH="$$tmpdir" $(ELFUSE_BIN) $(TEST_DIR)/test-fuse-session-reuse closeopen
 ## A SIGCHLD decided at the child's exit or at a kill survives a late drain, and
 ## a reaped child stays reaped
 # ELFUSE_SIGNAL_DRAIN_DELAY_US keeps the record undrained until the test, 100

@@ -547,17 +547,25 @@ static int fuse_bind_dev_fd_locked(int guest_fd,
                                    fuse_session_t *session,
                                    uint64_t generation)
 {
+    int free_slot = -1;
     for (int i = 0; i < FD_TABLE_SIZE; i++) {
-        if (!fuse_dev_bindings[i].used) {
-            fuse_dev_bindings[i].used = true;
-            fuse_dev_bindings[i].guest_fd = guest_fd;
-            fuse_dev_bindings[i].generation = generation;
-            fuse_dev_bindings[i].session = session;
-            return 0;
+        if (fuse_dev_bindings[i].used &&
+            fuse_dev_bindings[i].guest_fd == guest_fd) {
+            errno = EMFILE;
+            return -1;
         }
+        if (free_slot < 0 && !fuse_dev_bindings[i].used)
+            free_slot = i;
     }
-    errno = EMFILE;
-    return -1;
+    if (free_slot < 0) {
+        errno = EMFILE;
+        return -1;
+    }
+    fuse_dev_bindings[free_slot].used = true;
+    fuse_dev_bindings[free_slot].guest_fd = guest_fd;
+    fuse_dev_bindings[free_slot].generation = generation;
+    fuse_dev_bindings[free_slot].session = session;
+    return 0;
 }
 
 static fuse_session_t *fuse_unbind_dev_fd_locked(int guest_fd)
@@ -1709,8 +1717,7 @@ int fuse_proc_open(int linux_flags)
         if (bound)
             fuse_session_put_locked(bound);
         pthread_mutex_unlock(&fuse_lock);
-        errno = EMFILE;
-        return -1;
+        return guest_fd;
     }
 
     /* Publish under fd_lock so the write is on the same lock domain as

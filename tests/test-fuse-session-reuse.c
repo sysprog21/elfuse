@@ -24,6 +24,9 @@
  *   closeopen The daemon closes /dev/fuse instead of answering FUSE_OPEN, so
  *           the open fails with ENOTCONN and its node-ref drop runs after the
  *           held-lookup table is already freed.
+ *
+ * Each mode is selected by argv[1] and runs in its own process, so a failure in
+ * one case leaves no sessions or fds behind for the next.
  */
 #include <errno.h>
 #include <fcntl.h>
@@ -443,16 +446,28 @@ static void run_session_limit(void)
     }
 }
 
-int main(void)
+int main(int argc, char **argv)
 {
-    run_session_limit();
-    run_fd_table_full();
-    run_daemon_close_on_open();
-    run_rounds();
+    if (argc != 2) {
+        fprintf(stderr, "usage: %s rounds|fdtable|limit|closeopen\n", argv[0]);
+        return 2;
+    }
+    if (!strcmp(argv[1], "rounds"))
+        run_rounds();
+    else if (!strcmp(argv[1], "fdtable"))
+        run_fd_table_full();
+    else if (!strcmp(argv[1], "limit"))
+        run_session_limit();
+    else if (!strcmp(argv[1], "closeopen"))
+        run_daemon_close_on_open();
+    else {
+        fprintf(stderr, "unknown mode: %s\n", argv[1]);
+        return 2;
+    }
     if (failures) {
-        fprintf(stderr, "%d check(s) failed\n", failures);
+        fprintf(stderr, "%s: %d check(s) failed\n", argv[1], failures);
         return 1;
     }
-    printf("test-fuse-session-reuse: ok\n");
+    printf("test-fuse-session-reuse %s: ok\n", argv[1]);
     return 0;
 }

@@ -47,6 +47,7 @@
 #include "core/guest.h"
 #include "debug/log.h"
 #include "hvutil.h"
+#include "runtime/fork-snapshot.h"
 #include "utils.h"
 #include "syscall/internal.h" /* fd_alloc_from, fd_publish_linux_flags, FD_REGULAR */
 #include "syscall/proc.h" /* proc_set_cmdline */
@@ -1028,8 +1029,9 @@ static int translate_via_rosettad(const char *in_path, const char *out_path)
     };
     pid_t pid;
     extern char **environ;
-    if (posix_spawn(&pid, self, NULL, NULL, argv, environ) != 0) {
-        log_error("rosettad: posix_spawn failed: %s", strerror(errno));
+    int spawn_err = fork_snapshot_spawn_other(&pid, self, argv, environ);
+    if (spawn_err != 0) {
+        log_error("rosettad: posix_spawn failed: %s", strerror(spawn_err));
         return -1;
     }
 

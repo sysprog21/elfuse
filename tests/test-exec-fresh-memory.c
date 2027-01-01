@@ -1,5 +1,5 @@
 /*
- * Memory a new image starts with after execve in a fork child
+ * Memory a new image starts with after execve beside a fork
  *
  * Copyright 2026 elfuse contributors
  * SPDX-License-Identifier: Apache-2.0
@@ -9,7 +9,8 @@
  * new one: the stack, and the address of the parent's mapping, reserved
  * PROT_NONE and then opened. In the fork+execve case the child reads and writes
  * those pages first, so the guest has them mapped when the exec discards them.
- * The parent must keep its own bytes throughout.
+ * The parent must keep its own bytes throughout, and so must a child that is
+ * alive when the parent itself calls execve.
  */
 
 #include <errno.h>
@@ -219,10 +220,62 @@ static void expect_clean(const char *name, int rc)
     FAIL(msg);
 }
 
+static int all_marked(const volatile uint64_t *map)
+{
+    size_t kept = 0;
+    while (kept < MAP_LEN / 8 && map[kept] == MAP_MARK)
+        kept++;
+    return kept == MAP_LEN / 8;
+}
+
+/* The image the first process ends as: argv is "last", the address the old one
+ * had mapped, its child, the pipe the child waits on, and the counts so far.
+ */
+static int last_image(char **argv)
+{
+    pid_t child = atoi(argv[3]);
+    int wake = atoi(argv[4]);
+    passes = atoi(argv[5]);
+    fails = atoi(argv[6]);
+    expect_clean("image beside a live child starts zeroed",
+                 check_image(argv[2]));
+    TEST("the live child keeps its own bytes");
+    close(wake);
+    EXPECT_TRUE(wait_status(child) == 0, "the parent's exec changed them");
+    SUMMARY("test-exec-fresh-memory");
+    return fails ? 1 : 0;
+}
+
+/* Returns only when the execve could not run. */
+static void exec_beside_child(char *self,
+                              char *addr,
+                              const volatile uint64_t *map)
+{
+    int fds[2];
+    pid_t pid = pipe(fds) == 0 ? fork() : -1;
+    if (pid < 0)
+        return;
+    if (pid == 0) {
+        char c;
+        close(fds[1]);
+        _exit(read(fds[0], &c, 1) != 0 || !all_marked(map));
+    }
+    close(fds[0]);
+    char num[4][16];
+    const int val[] = {pid, fds[1], passes, fails};
+    for (int i = 0; i < 4; i++)
+        snprintf(num[i], sizeof(num[i]), "%d", val[i]);
+    char *argv[] = {self, "last", addr, num[0], num[1], num[2], num[3], NULL};
+    fflush(stdout);
+    execve("/proc/self/exe", argv, environ);
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 2 && !strcmp(argv[1], "check"))
         return check_image(argv[2]);
+    if (argc > 6 && !strcmp(argv[1], "last"))
+        return last_image(argv);
 
     volatile uint64_t *map =
         mmap((void *) MAP_ADDR, MAP_LEN, PROT_READ | PROT_WRITE,
@@ -261,15 +314,12 @@ int main(int argc, char **argv)
     expect_clean("fork+execve image starts zeroed",
                  pid < 0 ? -1 : wait_status(pid));
 
-    size_t kept = 0;
-    while (kept < MAP_LEN / 8 && map[kept] == MAP_MARK)
-        kept++;
     TEST("the parent keeps its own bytes");
-    if (kept == MAP_LEN / 8)
-        PASS();
-    else
-        FAIL("a child's exec changed the parent's mapping");
+    EXPECT_TRUE(all_marked(map), "a child's exec changed the parent's mapping");
 
+    exec_beside_child(argv[0], addr, map);
+    TEST("image beside a live child starts zeroed");
+    FAIL("could not start the child or the new image");
     SUMMARY("test-exec-fresh-memory");
     return fails ? 1 : 0;
 }

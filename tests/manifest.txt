@@ -133,6 +133,8 @@ test-fork-lowbase
 
 [section] CoW fork isolation tests
 test-cow-fork
+test-fork-nested-exec
+test-fork-nested-write
 test-fork-synthetic-fd
 
 [section] Guard page / mmap edge cases

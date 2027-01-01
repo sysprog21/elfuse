@@ -50,14 +50,14 @@ static void anon_dir_drop(const anon_name_t *n)
     errno = saved_errno;
 }
 
-int anon_file_clone(int src_fd, const char *what, int oflags)
+int anon_file_clone(int src_fd, const char *what)
 {
     anon_name_t n;
     if (anon_dir_make(&n, what) < 0)
         return -1;
     int fd = -1;
     if (fclonefileat(src_fd, AT_FDCWD, n.path, 0) == 0)
-        fd = open(n.path, oflags | O_NOFOLLOW | O_CLOEXEC);
+        fd = open(n.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     anon_dir_drop(&n);
     return fd;
 }

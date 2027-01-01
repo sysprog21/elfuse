@@ -46,6 +46,7 @@
 #include "proved/align.h"
 #include "proved/gva.h"
 #include "core/startup-trace.h"
+#include "core/vdso.h"
 #include "debug/log.h"
 #include "utils.h"
 #include "syscall/linux-wire.h" /* LINUX_MAP_*, LINUX_PROT_* */
@@ -2041,12 +2042,12 @@ void guest_reset(guest_t *g)
 
     /* Zero the Rosetta kbuf (not tracked either). The next x86_64 image reuses
      * it, and a native one can map the range. Rosetta touches little of it, so
-     * a hole is cheaper than memset, which faults the untouched pages in. A
-     * region-copy fork child punches it too, although its copy has just written
-     * all 256 MiB, which memset clears in about 1 ms and a hole in 32 to 39 ms
-     * on the host. The host does not track which pages Rosetta wrote, so the
-     * whole range is cleared. A fork child takes kbuf_gpa from the fork header,
-     * so the range is checked against the slab as the tracked regions are.
+     * a hole is cheaper than memset, which faults the untouched pages in. That
+     * holds in a region-copy fork child too, whose copy leaves out the chunks
+     * that are all zeros. The host does not track which pages Rosetta wrote, so
+     * the whole range is cleared. A fork child takes kbuf_gpa from the fork
+     * header, so the range is checked against the slab as the tracked regions
+     * are.
      */
     if (g->kbuf_base && g->kbuf_gpa <= g->guest_size &&
         KBUF_SIZE <= g->guest_size - g->kbuf_gpa)
@@ -2141,6 +2142,85 @@ static int append_span_outside_rx(const guest_t *g,
     return append_span(out, n, max, span, MAX(floor, g->mmap_rx_next));
 }
 
+/* The first region from index @i up that append_above_infra sends, or nregions.
+ * An untouched reservation does not count, since it holds no bytes. A file
+ * mapping always counts: MADV_DONTNEED and msync read the file into one that is
+ * still PROT_NONE without marking it touched.
+ */
+static int next_above_infra(const guest_t *g, int i)
+{
+    for (; i < g->nregions && g->regions[i].start < g->guest_size; i++) {
+        const guest_region_t *r = &g->regions[i];
+        if (r->prot != LINUX_PROT_NONE || r->touched || r->backing_fd >= 0)
+            return i;
+    }
+    return g->nregions;
+}
+
+/* How many ranges append_above_infra can append. */
+#define ABOVE_INFRA_SPANS 4
+
+/* Append what is mapped at interp_base or above: the dynamic linker, which is
+ * loaded there, and fixed mappings above it, which no mark covers. Mappings
+ * less than 2 MiB apart share a range, which keeps the linker's segments
+ * together. With more gaps than ranges can end at, they end at the largest
+ * ones, and the smaller gaps are sent.
+ *
+ * A stale region table may have lost a mapping, so all of [interp_base,
+ * guest_size) is one range then, nearly 4 GiB of it zeros. The table stays
+ * stale until execve and a fork child inherits that, so every region-copy fork
+ * of this image and its descendants reads and sends all of it.
+ *
+ * Returns the new region count.
+ */
+static int append_above_infra(const guest_t *g,
+                              used_region_t *out,
+                              int n,
+                              int max)
+{
+    if (g->regions_tracker_stale) {
+        const guest_span_t all = {g->interp_base, g->guest_size};
+        return append_span(out, n, max, &all, 0);
+    }
+
+    /* The largest gaps so far, and where the region after each one starts. */
+    struct {
+        uint64_t size, end;
+    } gaps[ABOVE_INFRA_SPANS - 1] = {0};
+    const int first =
+        next_above_infra(g, guest_region_first_end_above(g, g->interp_base));
+    for (int i = first, next; i < g->nregions; i = next) {
+        next = next_above_infra(g, i + 1);
+        if (next >= g->nregions)
+            break;
+        uint64_t size = g->regions[next].start - g->regions[i].end;
+        int least = 0;
+        for (int j = 1; j < ABOVE_INFRA_SPANS - 1; j++) {
+            if (gaps[j].size < gaps[least].size)
+                least = j;
+        }
+        if (size >= BLOCK_2MIB && size > gaps[least].size) {
+            gaps[least].size = size;
+            gaps[least].end = g->regions[next].start;
+        }
+    }
+
+    guest_span_t span = {0};
+    for (int i = first; i < g->nregions; i = next_above_infra(g, i + 1)) {
+        const guest_region_t *r = &g->regions[i];
+        for (int j = 0; j < ABOVE_INFRA_SPANS - 1; j++) {
+            if (r->start == gaps[j].end) {
+                n = append_span(out, n, max, &span, 0);
+                span.end = 0;
+            }
+        }
+        if (!span.end)
+            span.start = MAX(r->start, g->interp_base);
+        span.end = MIN(r->end, g->guest_size);
+    }
+    return append_span(out, n, max, &span, 0);
+}
+
 int guest_get_used_regions(const guest_t *g,
                            unsigned int shim_size,
                            used_region_t *out,
@@ -2200,6 +2280,15 @@ int guest_get_used_regions(const guest_t *g,
             out[n++] = (used_region_t) {g->kbuf_gpa, KBUF_SIZE};
         return n;
     }
+
+    /* The vDSO page, which no span covers */
+    if (n < max) {
+        out[n].offset = VDSO_BASE;
+        out[n].size = VDSO_SIZE;
+        n++;
+    }
+
+    n = append_above_infra(g, out, n, max);
 
     /* ELF + brk region: from elf_load_min (set by ELF loader) to brk_current.
      * The lower bound is the actual ELF load address, not ELF_DEFAULT_BASE:

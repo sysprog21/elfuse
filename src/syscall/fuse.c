@@ -551,8 +551,15 @@ static int fuse_bind_dev_fd_locked(int guest_fd,
     for (int i = 0; i < FD_TABLE_SIZE; i++) {
         if (fuse_dev_bindings[i].used &&
             fuse_dev_bindings[i].guest_fd == guest_fd) {
-            errno = EMFILE;
-            return -1;
+            if (fuse_dev_bindings[i].generation == generation) {
+                errno = EMFILE;
+                return -1;
+            }
+            fuse_session_t *stale = fuse_dev_bindings[i].session;
+            memset(&fuse_dev_bindings[i], 0, sizeof(fuse_dev_bindings[i]));
+            fuse_session_put_locked(stale);
+            free_slot = i;
+            continue;
         }
         if (free_slot < 0 && !fuse_dev_bindings[i].used)
             free_slot = i;

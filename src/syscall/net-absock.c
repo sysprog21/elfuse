@@ -49,6 +49,7 @@
 
 typedef struct {
     int guest_fd;
+    uint64_t generation;
     uint8_t name[ABSOCK_MAX_NAME];
     uint32_t name_len;
     char fs_path[104];
@@ -265,6 +266,7 @@ static const char *absock_lookup_locked(const uint8_t *name, uint32_t name_len)
 }
 
 static int absock_register_locked(int guest_fd,
+                                  uint64_t generation,
                                   const uint8_t *name,
                                   uint32_t name_len,
                                   char *fs_path_out,
@@ -273,6 +275,7 @@ static int absock_register_locked(int guest_fd,
     for (int i = 0; i < ABSOCK_MAX_ENTRIES; i++) {
         if (!absock_table[i].active) {
             absock_table[i].guest_fd = guest_fd;
+            absock_table[i].generation = generation;
             absock_table[i].name_len = name_len;
             memcpy(absock_table[i].name, name, name_len);
             absock_encode_name(absock_dir, name, name_len,
@@ -289,10 +292,10 @@ static int absock_register_locked(int guest_fd,
 
 void absock_unregister_fd(int guest_fd, uint64_t generation)
 {
-    (void) generation;
     pthread_mutex_lock(&absock_lock);
     for (int i = 0; i < ABSOCK_MAX_ENTRIES; i++) {
-        if (absock_table[i].active && absock_table[i].guest_fd == guest_fd) {
+        if (absock_table[i].active && absock_table[i].guest_fd == guest_fd &&
+            absock_table[i].generation == generation) {
             unlink(absock_table[i].fs_path);
             absock_table[i].active = false;
         }
@@ -690,6 +693,11 @@ int absock_bind_prepare(const uint8_t *linux_sa,
             return -1;
     }
 
+    fd_entry_t fd_snap;
+    if (!fd_snapshot(guest_fd, &fd_snap))
+        return -1;
+    uint64_t generation = fd_snap.generation;
+
     pthread_mutex_lock(&absock_lock);
     if (absock_ensure_dir_locked() < 0) {
         pthread_mutex_unlock(&absock_lock);
@@ -701,8 +709,8 @@ int absock_bind_prepare(const uint8_t *linux_sa,
     }
 
     char fs_path[104];
-    int idx = absock_register_locked(guest_fd, abs_name, abs_len, fs_path,
-                                     sizeof(fs_path));
+    int idx = absock_register_locked(guest_fd, generation, abs_name, abs_len,
+                                     fs_path, sizeof(fs_path));
     pthread_mutex_unlock(&absock_lock);
     if (idx < 0)
         return -1;

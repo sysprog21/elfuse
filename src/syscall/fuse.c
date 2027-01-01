@@ -631,7 +631,7 @@ static void fuse_session_close_notify_locked(fuse_session_t *session)
  * The /dev/fuse fd is itself one of the session's refs (taken when the fd is
  * allocated, dropped in fuse_fd_cleanup), so the only path that can drive
  * refcount to zero runs through fuse_fd_cleanup setting session->closed = true
- * and session->daemon_dead = true before its matching put. `refs` is NULL here
+ * and session->daemon_dead = true before its matching put. refs is NULL here
  * except on the fuse_proc_open error path, where no daemon ever existed.
  */
 static void fuse_session_put_locked(fuse_session_t *session)

@@ -25,6 +25,10 @@
  * callee-saved register its loop never writes, so a snapshot of shim scratch
  * shows something else there.
  *
+ * A second tracee makes no syscalls. The kick can also land while that one
+ * returns from a signal handler, too late for the shim to see the request, and
+ * it still has to stop.
+ *
  * This is an elfuse-internal test. PTRACE_SEIZE of a thread in the caller's own
  * thread group fails with EPERM on Linux, so the reference kernel cannot
  * adjudicate the shape, and what is under test is elfuse's own register
@@ -88,6 +92,12 @@
  * regression does not need all of them: one stop reporting scratch fails.
  */
 #define ROUNDS 600
+
+/* Interrupts of the tracee that makes no syscalls, each up to SPIN_DELAY loops
+ * after its handler ran. Without the second kick one is lost within about 100.
+ */
+#define SPIN_ROUNDS 4000
+#define SPIN_DELAY 4000
 
 typedef struct {
     uint64_t regs[31];
@@ -202,6 +212,25 @@ static int tracee_fn(void)
     return 0;
 }
 
+static char spinner_stack[64 * 1024] __attribute__((aligned(16)));
+static volatile int spinner_ready, spinner_sigs, spinner_stop;
+
+static void spinner_sig_handler(int sig)
+{
+    (void) sig;
+    spinner_sigs++;
+}
+
+static int spinner_fn(void)
+{
+    k_sigaction_t act = {spinner_sig_handler, 0, 0, 0};
+    raw_syscall4(134, SIGUSR1, (long) &act, 0, 8); /* rt_sigaction */
+    spinner_ready = 1;
+    while (!spinner_stop)
+        ;
+    return 0;
+}
+
 static long spawn(char *stack_top, int (*fn)(void))
 {
     long ret = raw_syscall5(220, CLONE_THREAD_FLAGS, (long) stack_top, 0, 0, 0);
@@ -238,6 +267,57 @@ static void poll_backoff(int spin)
         raw_syscall0(124); /* sched_yield */
     else
         raw_syscall2(101, (long) &ms, 0); /* nanosleep */
+}
+
+/* Interrupt the second tracee right after its handler ran, while it returns to
+ * a loop with no syscall that could take the stop instead of the kick.
+ */
+static int check_spinner(void)
+{
+    long pid = raw_getpid();
+    long tid = spawn(spinner_stack + sizeof(spinner_stack), spinner_fn);
+    if (tid < 0) {
+        printf("FAIL: clone of the spinning tracee failed (%ld)\n", tid);
+        return 1;
+    }
+    while (!spinner_ready)
+        raw_syscall0(124); /* sched_yield */
+    if (raw_syscall4(117, PTRACE_SEIZE, tid, 0, 0) != 0) {
+        printf("FAIL: PTRACE_SEIZE of the spinning tracee refused\n");
+        return 1;
+    }
+
+    for (int r = 0; r < SPIN_ROUNDS; r++) {
+        int before = spinner_sigs;
+        raw_tgkill((int) pid, (int) tid, SIGUSR1);
+        for (long n = 0; spinner_sigs == before && n < 2000000000L; n++)
+            ;
+        if (spinner_sigs == before) {
+            printf("FAIL: signal %d never reached the spinning tracee\n", r);
+            return 1;
+        }
+        for (volatile int delay = r * 7 % SPIN_DELAY; delay > 0; delay--)
+            ;
+        if (raw_syscall4(117, PTRACE_INTERRUPT, tid, 0, 0) != 0) {
+            printf("FAIL: PTRACE_INTERRUPT refused at round %d\n", r);
+            return 1;
+        }
+
+        int status = 0;
+        long w = -1;
+        for (int spin = 0; spin < 4000 && w <= 0; spin++) {
+            w = raw_syscall4(260, tid, (long) &status, 1 /* WNOHANG */, 0);
+            if (w <= 0)
+                poll_backoff(spin);
+        }
+        if (w <= 0) {
+            printf("FAIL: the spinning tracee never stopped, round %d\n", r);
+            return 1;
+        }
+        raw_syscall4(117, PTRACE_CONT, tid, 0, 0);
+    }
+    spinner_stop = 1;
+    return 0;
 }
 
 int main(void)
@@ -396,6 +476,8 @@ int main(void)
         printf("FAIL: the tracee never took its own signal\n");
         return 1;
     }
+    if (check_spinner())
+        return 1;
     printf("OK: ptrace-stop reports EL0 state (%ld stops, %d signals)\n", stops,
            tracee_sigs);
     return 0;

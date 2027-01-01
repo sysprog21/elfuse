@@ -397,6 +397,7 @@ typedef struct {
 typedef struct {
     bool used;
     int guest_fd;
+    uint64_t generation;
     fuse_session_t *session;
 } fuse_dev_binding_t;
 
@@ -542,12 +543,15 @@ static fuse_session_t *fuse_session_by_fd_locked(int guest_fd)
     return NULL;
 }
 
-static int fuse_bind_dev_fd_locked(int guest_fd, fuse_session_t *session)
+static int fuse_bind_dev_fd_locked(int guest_fd,
+                                   fuse_session_t *session,
+                                   uint64_t generation)
 {
     for (int i = 0; i < FD_TABLE_SIZE; i++) {
         if (!fuse_dev_bindings[i].used) {
             fuse_dev_bindings[i].used = true;
             fuse_dev_bindings[i].guest_fd = guest_fd;
+            fuse_dev_bindings[i].generation = generation;
             fuse_dev_bindings[i].session = session;
             return 0;
         }
@@ -561,6 +565,26 @@ static fuse_session_t *fuse_unbind_dev_fd_locked(int guest_fd)
     for (int i = 0; i < FD_TABLE_SIZE; i++) {
         if (fuse_dev_bindings[i].used &&
             fuse_dev_bindings[i].guest_fd == guest_fd) {
+            fuse_session_t *session = fuse_dev_bindings[i].session;
+            memset(&fuse_dev_bindings[i], 0, sizeof(fuse_dev_bindings[i]));
+            return session;
+        }
+    }
+    return NULL;
+}
+
+/* Remove the binding for one specific allocation of guest_fd. A sibling close
+ * and a replacement open can bind the same guest_fd number with a later
+ * generation before the race unwind runs, so the unwind must not unbind that
+ * replacement.
+ */
+static fuse_session_t *fuse_unbind_dev_fd_gen_locked(int guest_fd,
+                                                     uint64_t generation)
+{
+    for (int i = 0; i < FD_TABLE_SIZE; i++) {
+        if (fuse_dev_bindings[i].used &&
+            fuse_dev_bindings[i].guest_fd == guest_fd &&
+            fuse_dev_bindings[i].generation == generation) {
             fuse_session_t *session = fuse_dev_bindings[i].session;
             memset(&fuse_dev_bindings[i], 0, sizeof(fuse_dev_bindings[i]));
             return session;
@@ -1663,7 +1687,7 @@ int fuse_proc_open(int linux_flags)
 
     pthread_mutex_lock(&fuse_lock);
     session->guest_fd = guest_fd;
-    if (fuse_bind_dev_fd_locked(guest_fd, session) < 0) {
+    if (fuse_bind_dev_fd_locked(guest_fd, session, guest_gen) < 0) {
         fuse_session_put_locked(session);
         pthread_mutex_unlock(&fuse_lock);
         fd_retire_published(guest_fd, notify_pipe[0]);
@@ -1680,7 +1704,8 @@ int fuse_proc_open(int linux_flags)
     fd_entry_t snap;
     if (!fd_snapshot(guest_fd, &snap) || snap.generation != guest_gen) {
         pthread_mutex_lock(&fuse_lock);
-        fuse_session_t *bound = fuse_unbind_dev_fd_locked(guest_fd);
+        fuse_session_t *bound =
+            fuse_unbind_dev_fd_gen_locked(guest_fd, guest_gen);
         if (bound)
             fuse_session_put_locked(bound);
         pthread_mutex_unlock(&fuse_lock);
@@ -3160,7 +3185,7 @@ int fuse_dup_fd(int src_fd,
             return -1;
         }
         fuse_session_get_locked(session);
-        if (fuse_bind_dev_fd_locked(guest_fd, session) < 0) {
+        if (fuse_bind_dev_fd_locked(guest_fd, session, alloc_gen) < 0) {
             fuse_session_put_locked(session);
             pthread_mutex_unlock(&fuse_lock);
             fd_retire_published(guest_fd, new_host_fd);

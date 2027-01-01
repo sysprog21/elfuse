@@ -293,10 +293,9 @@ static void run_rounds(void)
          * session core stays pinned until both close.
          * fuse_release_common_locked returns at daemon_dead before
          * fuse_node_ref_drop_locked, so closing them after the ENOTCONN check
-         * exercises the final session put; the drop paths that run with the
-         * lookup table already freed are the walk and open exits when the
-         * daemon dies during a request wait, covered by
-         * run_daemon_close_on_open below.
+         * exercises the final session put; the drop path that runs with the
+         * lookup table already freed is the open exit when the daemon dies
+         * during a request wait, covered by run_daemon_close_on_open below.
          */
         int probe = open(ctx[r].good_path, O_PATH);
         if (probe < 0) {

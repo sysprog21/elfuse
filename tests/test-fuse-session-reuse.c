@@ -260,6 +260,8 @@ static void run_fd_table_full(void)
         die("setrlimit(restore)");
 }
 
+static void run_session_limit(void);
+
 static void run_rounds(void)
 {
     int held[ROUNDS];
@@ -331,6 +333,8 @@ static void run_rounds(void)
             failures++;
         }
     }
+    if (done == ROUNDS && !failures)
+        run_session_limit();
     for (int r = 0; r < done; r++) {
         close(held[r]);
         close(lookup_fd[r]);

@@ -593,12 +593,18 @@ msync and mremap suites in its final result.
   per-thread `TPIDR_EL0` setup on additional threads surfaces as
   isolation failure rather than as a silent crash.
 
-- `tests/test-rosetta-bss.py` (8) reports `BSS load across partial page`,
+- `tests/test-rosetta-bss.py` (8 baseline, 13 total) reports `BSS load across partial page`,
   `BSS load across multiple pages`, `read-only BSS`, `executable BSS`,
   `execve into an ELF with an unaligned BSS segment`, `fork and child execve`,
   `guest paths with a sysroot and short or unset TMPDIR`, and
-  `staging failure and aligned control`. Set `ELFUSE_TEST_BSS_STAGING_DIR`
-  to a directory on another volume to exercise the data-copy fallback.
+  `staging failure and aligned control`. The 1 and 9 GiB fixtures check
+  the restored RX and RW floors and both kinds of mmap in the child before
+  exec. A fixed image at 1 TiB goes through fork and exec above the slab.
+  Two more cases check ENOEXEC for an oversized relocation and readlink
+  after reusing AT_EXECFD in the same process. All five count as failures
+  on error. The shared pass floor awaits a capture on M1/M2 hardware.
+  Set `ELFUSE_TEST_BSS_STAGING_DIR` to a directory on another volume to
+  exercise the data-copy fallback.
   The workaround applies to the main executable. Native Linux exposes the
   original segment in `AT_PHDR` and `dl_iterate_phdr`. Under Rosetta these
   interfaces expose the staged segment's aligned start and enlarged memory
@@ -740,6 +746,7 @@ The lanes these drive:
 | `test-teardown-signal` | a SIGKILL that reaches the first process after its guest memory is unmapped is dropped, and the run exits with the process's own status; a run that exits 137 (a kill arrived before the exit) did not reach the teardown and runs again, up to 5 times; the lane fails when no run exits 0, or when the run that does logged no skipped shim-page write under `--verbose` (no signal reached the teardown) |
 | `test-teardown-sigio` | the same for a SIGIO that the `O_ASYNC` watcher thread raises after the unmap, when a child writes to the pipe the first process left armed (an unreaped `CLONE_VM` child keeps a thread entry active, without which the SIGIO is not raised); a run that exits 157 (the write arrived before the exit) runs again as above |
 | `test-teardown-sigio-inflight` | a teardown that begins while the `O_ASYNC` watcher thread is about to write the shim page waits for that write before it unmaps the page; the lane fails when the run logged no such wait under `--verbose` (the write finished before the teardown began) |
+| `test-render-node` | the DRM render node over `tests/render-model.py`, a vtest server with no GPU: the ioctls Venus makes and their errors, as Linux 7.3 answers them; which bytes reach the renderer; when a fence turns readable; that a blob is freed with its last name; the limits on blobs; and that a request the server leaves unanswered for 5 s, or answers too slowly, fails with `EIO` and ends its own connection, while another open still works |
 | `test-usbdev-faults` | an interface number wider than the table that indexes it, each open-time failure reported as itself, a close inside the fd publish window leaking nothing, and a reap that answers for the description it snapshotted rather than the fd number |
 | `test-usbdev-ioctl-departed` | every usbdevfs ioctl this layer names, on a device that has gone: the return, the `errno`, the stamp on the fd that asked and the stamp on a peer fd, against the Linux answer recorded for that request |
 

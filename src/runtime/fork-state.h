@@ -20,7 +20,7 @@
 /* Fork IPC protocol identity. Bump this whenever the header layout or ordered
  * fork payload changes incompatibly.
  */
-#define FORK_IPC_PROTOCOL_MAGIC 0x454C4659U /* "ELFY" */
+#define FORK_IPC_PROTOCOL_MAGIC 0x454C4744U /* "ELGD" */
 
 #define IPC_MAGIC_HEADER FORK_IPC_PROTOCOL_MAGIC
 #define IPC_MAGIC_SENTINEL 0x454C4F4BU /* "ELOK" */
@@ -37,6 +37,7 @@ typedef struct {
     uint64_t stack_top;
     bool layout_high;
     uint64_t start_stack;
+    uint64_t mmap_rx_base, mmap_rw_base;
     uint64_t mmap_next, mmap_end, pt_pool_next, ttbr0;
     uint64_t mmap_rx_next;
     uint64_t mmap_rx_end;
@@ -86,6 +87,25 @@ typedef struct {
     linux_rlimit64_t rlimits[LINUX_RLIMIT_COUNT];
 } ipc_header_t;
 
+/* Validate both seeded blocks before trusting any restored allocator cursor. */
+static inline bool fork_ipc_arenas_valid(const ipc_header_t *h,
+                                         uint64_t limit,
+                                         uint64_t interp_base)
+{
+    uint64_t rx = h->mmap_rx_base, rw = h->mmap_rw_base;
+    uint64_t ceiling = guest_high_va_backing_limit(interp_base, h->kbuf_gpa);
+    return ceiling <= interp_base - INFRA_RESERVE && rx >= MMAP_RX_BASE &&
+           rw >= MMAP_BASE && rx < rw && rw - rx >= BLOCK_2MIB && rw < limit &&
+           limit - rw >= BLOCK_2MIB &&
+           ((rx | rw | h->mmap_end | h->mmap_rx_end) & (BLOCK_2MIB - 1)) == 0 &&
+           h->brk_base <= h->stack_base && h->stack_base < h->stack_top &&
+           (h->layout_high || h->stack_top <= rx) && h->mmap_rx_next >= rx &&
+           h->mmap_rx_next <= rw && h->mmap_next >= rw &&
+           h->mmap_next <= ceiling && h->mmap_rx_end >= rx + BLOCK_2MIB &&
+           h->mmap_rx_end <= rw && h->mmap_end >= rw + BLOCK_2MIB &&
+           h->mmap_end <= ceiling;
+}
+
 typedef struct {
     uint64_t elr_el1, sp_el0;
     uint64_t spsr_el1, vbar_el1;
@@ -123,10 +143,14 @@ typedef struct {
      * on the far side: the child holds the descriptor, not the guest path the
      * parent classified it from. image_copy likewise: the child cannot tell the
      * copy from a file the guest named the same. So does proc_identity, which
-     * holds the parent's ids.
+     * holds the parent's ids. Nor can the child ask the render node whether a
+     * dma-buf is unmappable, because it does not inherit the node's open and
+     * its list of blobs.
      */
     int32_t foreign_description, nonblock_owned, path_poll_capable, image_copy;
     proc_identity_t proc_identity;
+    int32_t unmappable;
+    uint64_t dmabuf_size;
     char proc_path[FD_VIRTUAL_PATH_MAX];
 
     /* FD_PIDFD only: the target a pidfd names lives in the parent's registry,

@@ -26,6 +26,8 @@
 #include <stddef.h>
 #include <sys/types.h>
 
+#include "core/elf.h"
+
 /* The guest slab and the shim_data block are plain byte-addressed mappings
  * whose layout the guest ABI fixes, so the words the host and the guest both
  * touch (page-table descriptors, the shim_data identity and urandom slots, the
@@ -511,6 +513,7 @@ typedef struct {
     bool layout_high;     /* guest_place_image gave the image the high layout */
     uint64_t start_stack; /* Initial userspace SP for /proc/<pid>/stat */
 
+    uint64_t mmap_rx_base, mmap_rw_base; /* Runtime arena floors */
     uint64_t mmap_next; /* RW mmap high-water mark for fork IPC snapshots */
     uint64_t mmap_end;  /* Current page-table-covered RW mmap limit */
     /* RX mmap high-water mark serialized through fork IPC. */
@@ -879,9 +882,8 @@ static inline bool guest_layout_is_high(const guest_t *g)
     return g->layout_high;
 }
 
-/* guest_image_placement ends the low layout's stack at STACK_TOP_DEFAULT, or
- * higher but at MMAP_RX_BASE at most, so only the high layout reaches
- * MMAP_BASE, so stack_top == MMAP_BASE identifies the high layout.
+/* Among native images only the high layout ends the stack at MMAP_BASE. A
+ * relocated Rosetta stack can also end there.
  */
 _Static_assert(STACK_TOP_DEFAULT <= MMAP_RX_BASE && MMAP_RX_BASE < MMAP_BASE,
                "the low layout's stack has to end below MMAP_BASE");
@@ -911,11 +913,27 @@ bool guest_image_placement(uint64_t load_min,
  */
 bool guest_place_image(guest_t *g, uint64_t load_min, uint64_t load_max);
 
-/* End of the heap range mapped RW at load: up to MMAP_RX_BASE, or for the high
+/* End of the heap range mapped RW at load: up to the RX floor, or for the high
  * layout BRK_MIN_WINDOW past the first 2MiB boundary at or above brk_base.
  * sys_brk maps what a grow reaches beyond it.
  */
 uint64_t guest_heap_premap_end(const guest_t *g);
+
+/* Check the Rosetta layout against the guest arena limit. An optional output
+ * guest receives the layout only after the entire placement fits.
+ */
+bool guest_rosetta_image_placement(const elf_info_t *target,
+                                   uint64_t limit,
+                                   guest_t *out);
+
+/* The high-VA allocator can take backing beyond mmap_limit, up to the Rosetta
+ * kernel buffer or the infra reserve below interp_base.
+ */
+static inline uint64_t guest_high_va_backing_limit(uint64_t interp_base,
+                                                   uint64_t kbuf_gpa)
+{
+    return kbuf_gpa ? kbuf_gpa : interp_base - INFRA_RESERVE;
+}
 
 /* The runtime infrastructure reserve, [interp_base - INFRA_RESERVE,
  * interp_base): page table pool, shim text and shim data.
@@ -1347,22 +1365,30 @@ typedef struct {
     uint64_t size;   /* Size in bytes */
 } used_region_t;
 
-/* Room for every region guest_get_used_regions can list, plus one spare: 15
- * regions, with the image, the stack and the span below the image split around
- * the mmap RX range. The span above the image starts at the break, so it is not
- * split when the image is. The fork fails when the spare is used, since a full
- * array may have dropped a region. check_capacity in
- * tests/test-used-regions-host.c lists all 15 and fails at any other count: add
+/* Room for every native region guest_get_used_regions can list, plus one spare:
+ * 13 regions, with the image, the stack and the span below the image split
+ * around the mmap RX range. The span above the image starts at the break, so it
+ * is not split when the image is. The fork fails when the spare is used, since
+ * a full array may have dropped a region. check_capacity in
+ * tests/test-used-regions-host.c lists all 13 and fails at any other count: add
  * a new region there too, so that make check fails before a fork does.
  */
-#define MAX_USED_REGIONS 16
+#define MAX_USED_REGIONS 14
+
+/* Rosetta sends each live mapping separately, plus the page tables, shim code,
+ * shim data, translator and kbuf. Leave one spare as in the native case.
+ */
+static inline int guest_used_regions_capacity(const guest_t *g)
+{
+    return g->is_rosetta ? g->nregions + 6 : MAX_USED_REGIONS;
+}
 
 /* Enumerate used memory regions for fork state transfer. Writes up to max
  * entries into out[] and drops the rest, so a return value of max may mean a
  * region is missing.
  *
- * Returns the count written. shim_size is the shim binary size (needed to
- * determine shim region).
+ * Returns the count written or -1 for an incomplete Rosetta snapshot. shim_size
+ * is the shim binary size (needed to determine shim region).
  */
 int guest_get_used_regions(const guest_t *g,
                            unsigned int shim_size,
@@ -1523,7 +1549,9 @@ bool guest_region_range_prot_uniform(const guest_t *g,
 /* Merge every mergeable pair of regions that touches [start, end). */
 void guest_region_merge_range(guest_t *g, uint64_t start, uint64_t end);
 
-/* Whether two host descriptors name one file (same st_dev and st_ino). */
+/* Whether two host descriptors name one file (same st_dev and st_ino). False
+ * for shared memory objects, which macOS all gives inode 0.
+ */
 bool guest_backing_same_file(int fd_a, int fd_b);
 
 /* Store @fd (owned, or -1) as @r's backing descriptor and record its file's

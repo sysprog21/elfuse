@@ -385,12 +385,22 @@ QEMU_SKIP="
     test-proc-smap
     test-fuse-reply
     test-fuse-exec-abs
+    test-render-node
+    test-render-node-slow
+    test-render-node-late
+    test-render-node-single
+    test-render-node-virgl
+    test-render-node-old
+    test-render-node-deaf
+    test-render-node-none
 "
 
 # test-session: getpgid/getsid/setsid assume the test is its own session and
 #   process-group leader, true when elfuse launches it directly but not when
 #   sshd execs it non-interactively -- a launcher artifact, not an elfuse
 #   syscall bug.
+# test-render-node*: the reference VM has no virtio-gpu, so no /dev/dri. Without
+#   the model argument its cases pass on a Linux guest that has one.
 # test-pidfd: pins pidfd_getfd(2) at elfuse's not-yet-implemented ENOSYS stub;
 #   a real kernel implements it and returns success.
 # test-userfaultfd: pins userfaultfd(2) at elfuse's not-yet-implemented ENOSYS
@@ -899,6 +909,38 @@ run_unit_tests()
     test_check "$runner" "test-pidfd" "0 failed" "$bindir/test-pidfd"
     test_check "$runner" "test-pidfd-dup" "0 failed" "$bindir/test-pidfd-dup"
     test_check "$runner" "test-pidfd-fork" "0 failed" "$bindir/test-pidfd-fork"
+
+    printf "\nRender node tests\n"
+    # render-model.py stands in for elfuse and runs it with a modelled renderer.
+    local render_model="$REPO_ROOT/tests/render-model.py" real_elfuse="$ELFUSE"
+    RENDER_MODEL_BIN="$real_elfuse" ELFUSE="$render_model" \
+        test_check "$runner" "test-render-node" " 0 failed" \
+        "$bindir/test-render-node" model "$(sysctl -n kern.maxfilesperproc)"
+    RENDER_MODEL_BIN="$real_elfuse" ELFUSE="$render_model" \
+        test_check "$runner" "test-render-node-slow" " 0 failed" \
+        "$bindir/test-render-node" slow
+    RENDER_MODEL_BIN="$real_elfuse" ELFUSE="$render_model" \
+        test_check "$runner" "test-render-node-late" " 0 failed" \
+        "$bindir/test-render-node" late
+
+    # The other servers of the make check lane, then no server at all.
+    RENDER_MODEL_BIN="$real_elfuse" ELFUSE="$render_model" \
+        test_check "$runner" "test-render-node-single" " 0 failed" \
+        --single "$bindir/test-render-node" single
+    RENDER_MODEL_BIN="$real_elfuse" ELFUSE="$render_model" \
+        test_check "$runner" "test-render-node-virgl" " 0 failed" \
+        --virgl "$bindir/test-render-node" virgl
+    RENDER_MODEL_BIN="$real_elfuse" ELFUSE="$render_model" \
+        test_check "$runner" "test-render-node-old" " 0 failed" \
+        --old "$bindir/test-render-node" refused
+    RENDER_MODEL_BIN="$real_elfuse" ELFUSE="$render_model" \
+        test_check "$runner" "test-render-node-deaf" " 0 failed" \
+        --deaf "$bindir/test-render-node" refused
+    [ "$runner" != "run_elfuse" ] ||
+        mkdir -p "$TEST_TMPDIR/render-none/dev/dri"
+    ELFUSE_RENDER_SOCKET="" \
+        test_check "$runner" "test-render-node-none" " 0 failed" \
+        --sysroot "$TEST_TMPDIR/render-none" "$bindir/test-render-node" none
 
     printf "\nSignal tests\n"
     test_check "$runner" "test-posix-timers" "0 failed" "$bindir/test-posix-timers"
@@ -1788,11 +1830,12 @@ run_suite()
 #   test-rosetta-audit.sh          = 2
 #   test-rosetta-jit.sh            = 2
 #   test-rosetta-glibc.sh          = 7
-#   test-rosetta-bss.py            = 8
-# The full per-binary inventory and the per-host capture process live in
-# docs/testing.md "x86_64 Acceptance Inventory and Per-Host Baselines". Bump
-# these counts in the same commit that grows or trims any sub-suite's Results
-# line so the matrix gate stays in sync.
+#   test-rosetta-bss.py            = 8 (+4 placement, +1 fd reuse)
+# The five new checks fail the lane on error. Keep the shared floor until the
+# small-IPA hardware capture covers them. The full per-binary inventory and the
+# per-host capture process live in docs/testing.md "x86_64 Acceptance Inventory
+# and Per-Host Baselines". Bump these counts in the same commit that grows or
+# trims any sub-suite's Results line so the matrix gate stays in sync.
 #
 # Per-mode baseline gate. Encoded as "key|min_pass|max_fail" tuples in a
 # single indexed array so stock macOS bash 3.2 (which lacks 'declare -A') works
@@ -1867,8 +1910,12 @@ run_suite()
 # Both went up by one for test-noreserve-fault, the first touch of MAP_NORESERVE
 # memory. No fixture, not in either skip list. 285 and 260, observed here at 358
 # and 331.
+#
+# elfuse-aarch64 went up by eight for test-render-node: the default model, its
+# slow cases in two runs, its four other modes and no server. All are in
+# QEMU_SKIP. No fixture. 293, observed here at 368.
 EXPECTED_BASELINES=(
-    "elfuse-aarch64|285|0"
+    "elfuse-aarch64|293|0"
     "qemu-aarch64|260|0"
     "elfuse-x86_64:apple-m1-m2|79|0"
     "elfuse-x86_64:apple-m3-plus|79|0"

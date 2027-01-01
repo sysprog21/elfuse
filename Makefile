@@ -72,6 +72,7 @@ SRCS := \
     syscall/net-absock.c \
     syscall/net-sockopt.c \
     syscall/netlink.c \
+    syscall/render.c \
     syscall/usbdev.c \
     syscall/sysvipc.c \
     debug/crashreport.c \
@@ -250,6 +251,12 @@ $(BUILD_DIR)/test-shebang-host: $(BUILD_DIR)/test-shebang-host.o \
 ## Build the ELF header validation host test (native macOS binary)
 $(BUILD_DIR)/test-elf-headers-host: $(BUILD_DIR)/test-elf-headers-host.o \
 		$(BUILD_DIR)/core/elf.o | $(BUILD_DIR)
+	@echo "  LD      $@"
+	$(Q)$(CC) $(CFLAGS) -o $@ $^
+
+## Build the vDSO clock anchor order host test (native macOS binary)
+$(BUILD_DIR)/test-vdso-anchor-host: $(BUILD_DIR)/test-vdso-anchor-host.o \
+		$(BUILD_DIR)/core/vdso.o $(BUILD_DIR)/debug/log.o | $(BUILD_DIR)
 	@echo "  LD      $@"
 	$(Q)$(CC) $(CFLAGS) -o $@ $^
 
@@ -459,6 +466,16 @@ $(BUILD_DIR)/test-rlimit-cpu: tests/test-rlimit-cpu.c | $(BUILD_DIR)
 	@echo "  CROSS   $< (with -lpthread)"
 	$(Q)$(CROSS_COMPILE)gcc $(CROSS_TEST_CFLAGS) -o $@ $< -lpthread
 
+# test-epoll changes a registration while a second thread waits.
+$(BUILD_DIR)/test-epoll: tests/test-epoll.c | $(BUILD_DIR)
+	@echo "  CROSS   $< (with -lpthread)"
+	$(Q)$(CROSS_COMPILE)gcc $(CROSS_TEST_CFLAGS) -o $@ $< -lpthread
+
+# test-render-node submits from four threads on one open of the node.
+$(BUILD_DIR)/test-render-node: tests/test-render-node.c | $(BUILD_DIR)
+	@echo "  CROSS   $< (with -lpthread)"
+	$(Q)$(CROSS_COMPILE)gcc $(CROSS_TEST_CFLAGS) -o $@ $< -lpthread
+
 # test-usbdev-ioctl churns open/read/close on one usbdevfs node from four
 # threads, so a close and a sibling's open contend for the same fd number.
 $(BUILD_DIR)/test-usbdev-ioctl: tests/test-usbdev-ioctl.c | $(BUILD_DIR)
@@ -640,7 +657,7 @@ $(BUILD_DIR)/test-sigchld-after-wait: tests/test-sigchld-after-wait.c | $(BUILD_
 	@echo "  CROSS   $< (with -lrt -lpthread)"
 	$(Q)$(CROSS_COMPILE)gcc $(CROSS_TEST_CFLAGS) -o $@ $< -lrt -lpthread
 
-# test-cntvct-thread verifies cloned vCPUs inherit EL0 timer access.
+# test-cntvct-thread verifies cloned and forked vCPUs get EL0 timer access.
 $(BUILD_DIR)/test-cntvct-thread: tests/test-cntvct-thread.c | $(BUILD_DIR)
 	@echo "  CROSS   $< (with -lpthread)"
 	$(Q)$(CROSS_COMPILE)gcc $(CROSS_TEST_CFLAGS) -o $@ $< -lpthread

@@ -30,6 +30,7 @@
 #include "syscall/io.h"
 #include "syscall/mem.h"
 #include "syscall/proc.h"
+#include "syscall/render.h"
 
 int fork_ipc_write_all(int fd, const void *buf, size_t len)
 {
@@ -195,27 +196,11 @@ int fork_ipc_recv_fds(int sock, int *fds, int max_count, int *out_count)
     return 0;
 }
 
-int fork_ipc_send_memory_regions_locked(int ipc_sock,
-                                        const guest_t *g,
-                                        bool use_shm)
+static int send_used_regions(int ipc_sock,
+                             const guest_t *g,
+                             const used_region_t *used,
+                             int nregions)
 {
-    if (use_shm) {
-        uint32_t zero_regions = 0;
-        return fork_ipc_write_all(ipc_sock, &zero_regions,
-                                  sizeof(zero_regions));
-    }
-
-    used_region_t used[MAX_USED_REGIONS];
-    unsigned int shim_sz = proc_get_shim_size();
-    int nregions = guest_get_used_regions(g, shim_sz, used, MAX_USED_REGIONS);
-
-    /* A full array may have dropped a region, which the child would miss. */
-    if (nregions >= MAX_USED_REGIONS) {
-        log_error("clone: more than %d memory regions to send",
-                  MAX_USED_REGIONS - 1);
-        return -1;
-    }
-
     uint32_t num_regions = (uint32_t) nregions;
     if (fork_ipc_write_all(ipc_sock, &num_regions, sizeof(num_regions)) < 0)
         return -1;
@@ -242,6 +227,41 @@ int fork_ipc_send_memory_regions_locked(int ipc_sock,
     }
 
     return 0;
+}
+
+int fork_ipc_send_memory_regions_locked(int ipc_sock,
+                                        const guest_t *g,
+                                        bool use_shm)
+{
+    if (use_shm) {
+        uint32_t zero_regions = 0;
+        return fork_ipc_write_all(ipc_sock, &zero_regions,
+                                  sizeof(zero_regions));
+    }
+
+    used_region_t fixed[MAX_USED_REGIONS];
+    int capacity = guest_used_regions_capacity(g);
+    used_region_t *extra = NULL;
+    if (capacity > MAX_USED_REGIONS) {
+        extra = calloc(capacity, sizeof(*extra));
+        if (!extra) {
+            log_error("clone: failed to allocate memory region list");
+            return -1;
+        }
+    }
+    used_region_t *used = extra ? extra : fixed;
+    int n = guest_get_used_regions(g, proc_get_shim_size(), used, capacity);
+    int rc = -1;
+    /* A full array may have dropped a region, which the child would miss. */
+    if (n < 0 && g->regions_tracker_stale)
+        log_error("clone: stale Rosetta region tracker");
+    else if (n < 0 || n >= capacity)
+        log_error("clone: incomplete memory region list (%d of %d)", n,
+                  capacity);
+    else
+        rc = send_used_regions(ipc_sock, g, used, n);
+    free(extra);
+    return rc;
 }
 
 int fork_ipc_recv_memory_regions(int ipc_fd, guest_t *g)
@@ -330,6 +350,8 @@ int fork_ipc_send_fd_table(int ipc_sock)
         }
         int host_fd = fd_table[i].host_fd;
 
+        /* The struct goes over the socket whole, padding included. */
+        memset(&fd_entries[num_fds], 0, sizeof(fd_entries[num_fds]));
         fd_entries[num_fds].guest_fd = i;
         fd_entries[num_fds].type = fd_table[i].type;
         fd_entries[num_fds].linux_flags = fd_table[i].linux_flags;
@@ -339,6 +361,8 @@ int fork_ipc_send_fd_table(int ipc_sock)
         fd_entries[num_fds].path_poll_capable = fd_table[i].path_poll_capable;
         fd_entries[num_fds].image_copy = fd_table[i].image_copy;
         fd_entries[num_fds].proc_identity = fd_proc_identity(&fd_table[i]);
+        fd_entries[num_fds].unmappable = fd_table[i].unmappable;
+        fd_entries[num_fds].dmabuf_size = fd_table[i].dmabuf_size;
         fd_entries[num_fds].seals = fd_table[i].seals;
         fd_entries[num_fds].ofd_id = fd_table[i].ofd_id;
         fd_entries[num_fds].fasync_owner_type = fd_table[i].fasync_owner_type;
@@ -525,6 +549,8 @@ int fork_ipc_recv_fd_table(int ipc_fd, guest_t *g)
                 fd_entries[i].path_poll_capable != 0;
             fd_table[gfd].image_copy = fd_entries[i].image_copy != 0;
             fd_table[gfd].proc_identity = fd_entries[i].proc_identity;
+            fd_table[gfd].unmappable = fd_entries[i].unmappable != 0;
+            fd_table[gfd].dmabuf_size = fd_entries[i].dmabuf_size;
             fd_table[gfd].seals = fd_entries[i].seals;
         } else if (fd_entries[i].type == FD_PIDFD) {
             /* The descriptor that arrived is the parent's pipe, whose write end
@@ -584,6 +610,8 @@ int fork_ipc_recv_fd_table(int ipc_fd, guest_t *g)
              * which tests/test-dir-fd-budget-union asserts.
              */
             int host_fd = host_fds[i];
+            if (fd_entries[i].type == FD_RENDER)
+                render_fork_restore(host_fd);
             if (fd_entries[i].type == FD_DIR && shared_dir) {
                 close(host_fds[i]);
                 host_fd = shared_dir_host;
@@ -607,6 +635,8 @@ int fork_ipc_recv_fd_table(int ipc_fd, guest_t *g)
                 fd_entries[i].path_poll_capable != 0;
             fd_table[gfd].image_copy = fd_entries[i].image_copy != 0;
             fd_table[gfd].proc_identity = fd_entries[i].proc_identity;
+            fd_table[gfd].unmappable = fd_entries[i].unmappable != 0;
+            fd_table[gfd].dmabuf_size = fd_entries[i].dmabuf_size;
             fd_table[gfd].seals = fd_entries[i].seals;
             if (fd_entries[i].type == FD_URANDOM)
                 urandom_fd_reset_cache(gfd);

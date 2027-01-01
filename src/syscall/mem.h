@@ -83,6 +83,9 @@ int64_t pwrite_all_at(int fd,
                       uint64_t len,
                       uint64_t file_off);
 
+/* Whether host descriptor @fd is a POSIX shared memory object. */
+bool fd_is_shm(int fd);
+
 /* Finalize or roll back mmap_fork_prepare_anon_shared_locked(). Callers must
  * still have sibling vCPUs quiesced when aborting so the host overlay removal
  * cannot race guest accesses. Abort takes mmap_lock itself, so the caller

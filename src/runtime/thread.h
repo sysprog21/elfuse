@@ -99,6 +99,12 @@ typedef struct thread_entry {
                                   * itself cannot be used as a sentinel.
                                   */
     hv_vcpu_exit_t *vexit;       /* vCPU exit info pointer */
+    uint64_t vtimer_offset;      /* mach_absolute_time() - CNTVCT_EL0, cached
+                                  * from HVF. anchor_sample refreshes it when it
+                                  * does not fit the guest's counter. Used only
+                                  * by the owning thread.
+                                  */
+    bool vtimer_offset_valid;    /* HVF returned the offset */
     pthread_t host_thread;       /* macOS host thread running this vCPU */
     bool host_thread_needs_join; /* host_thread was created joinable and nobody
                                   * has joined it yet. Exactly one claimer
@@ -289,6 +295,12 @@ extern _Thread_local thread_entry_t *current_thread;
 
 /* Initialize the thread table. Call once before any thread operations. */
 void thread_init(void);
+
+/* Publish a vCPU that the calling thread just created in t, and cache its
+ * vtimer offset. Call with thread_lock held: thread_interrupt_all and
+ * thread_destroy_all_vcpus read the handle under it.
+ */
+void thread_set_vcpu(thread_entry_t *t, hv_vcpu_t vcpu, hv_vcpu_exit_t *vexit);
 
 /* Register the main thread (thread 0). Called from main.c after the initial
  * vCPU is created. Sets current_thread for the main thread.
@@ -600,6 +612,12 @@ void thread_reset_for_exec(void);
  * response is a diagnosed fatal exit.
  */
 int thread_exec_de_thread(void);
+
+/* How long thread_exec_de_thread waits for the siblings to leave the guest,
+ * before the join. A host call that lets a sibling finish something first has
+ * to end well below it.
+ */
+#define THREAD_EXEC_CEILING_MS 10000
 
 /* Ptrace helpers. */
 

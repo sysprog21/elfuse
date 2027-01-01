@@ -546,7 +546,8 @@ int64_t sys_bind(guest_t *g, int fd, uint64_t addr_gva, uint32_t addrlen)
     if (absock_is_abstract_unix(linux_sa, addrlen)) {
         int bind_len;
         absock_idx = absock_bind_prepare(linux_sa, addrlen, &mac_sa, fd,
-                                         bind_generation, &bind_len);
+                                         bind_generation, bind_snap.ofd_id,
+                                         &bind_len);
         if (absock_idx == -2) {
             host_fd_ref_close(&host_ref);
             return -LINUX_EADDRINUSE;
@@ -589,7 +590,7 @@ int64_t sys_bind(guest_t *g, int fd, uint64_t addr_gva, uint32_t addrlen)
         return linux_errno();
     }
     if (absock_idx >= 0) {
-        absock_bind_commit(absock_idx, fd, bind_generation);
+        absock_bind_commit(absock_idx, fd, bind_generation, bind_snap.ofd_id);
     } else if (creator.record) {
         /* The name is looked up again, as in record_created_at, so only a
          * socket takes the record and a link at the name is not followed.

@@ -33,6 +33,7 @@
 #include "syscall/fs.h"
 #include "syscall/internal.h"
 #include "syscall/poll.h"
+#include "syscall/net-absock.h"
 #include "syscall/proc.h"
 #include "syscall/sys.h"
 
@@ -1610,6 +1611,14 @@ void fd_cleanup_entry(int guest_fd, const fd_entry_t *snap)
     /* epoll_instance_t shares the dir field with dir_stream_t. */
     if (snap->dir && snap->type == FD_EPOLL)
         epoll_instance_free(snap->dir);
+
+    /* Abstract socket names live while any alias of the description is open,
+     * including dup2-over, close_range and CLOEXEC sweeps. The vtable callback
+     * alone cannot see the description identity, so tell the abstract socket
+     * table the ofd_id before the generic type cleanup runs.
+     */
+    if (snap->type == FD_SOCKET)
+        absock_unregister_ofd(guest_fd, snap->generation, snap->ofd_id);
 
     /* Type-specific teardown via vtable (replaces per-type switch) */
     if (snap->cleanup)

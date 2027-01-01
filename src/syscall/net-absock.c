@@ -50,6 +50,7 @@
 typedef struct {
     int guest_fd;
     uint64_t generation;
+    uint64_t ofd_id;
     uint8_t name[ABSOCK_MAX_NAME];
     uint32_t name_len;
     char fs_path[104];
@@ -267,8 +268,25 @@ static const char *absock_lookup_locked(const uint8_t *name, uint32_t name_len)
     return NULL;
 }
 
+static bool absock_ofd_live(uint64_t ofd_id)
+{
+    if (!ofd_id)
+        return false;
+    bool live = false;
+    pthread_mutex_lock(&fd_lock);
+    for (int i = 0; i < FD_TABLE_SIZE; i++) {
+        if (fd_table[i].type != FD_CLOSED && fd_table[i].ofd_id == ofd_id) {
+            live = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&fd_lock);
+    return live;
+}
+
 static int absock_register_locked(int guest_fd,
                                   uint64_t generation,
+                                  uint64_t ofd_id,
                                   const uint8_t *name,
                                   uint32_t name_len,
                                   char *fs_path_out,
@@ -278,6 +296,7 @@ static int absock_register_locked(int guest_fd,
         if (!absock_table[i].active && !absock_table[i].pending) {
             absock_table[i].guest_fd = guest_fd;
             absock_table[i].generation = generation;
+            absock_table[i].ofd_id = ofd_id;
             absock_table[i].name_len = name_len;
             absock_table[i].pending = true;
             absock_table[i].cancelled = false;
@@ -298,6 +317,7 @@ static void absock_clear_locked(int idx)
 {
     absock_table[idx].guest_fd = -1;
     absock_table[idx].generation = 0;
+    absock_table[idx].ofd_id = 0;
     absock_table[idx].name_len = 0;
     absock_table[idx].fs_path[0] = '\0';
     absock_table[idx].active = false;
@@ -305,24 +325,58 @@ static void absock_clear_locked(int idx)
     absock_table[idx].cancelled = false;
 }
 
-void absock_unregister_fd(int guest_fd, uint64_t generation)
+static void absock_close_entry(int guest_fd, uint64_t generation,
+                               uint64_t ofd_id, bool by_ofd)
 {
+    /* Check alias lifetime before taking absock_lock: absock_lock is a leaf
+     * and must not be held over fd_lock.
+     */
+    uint64_t match_ofd = ofd_id;
+    if (!match_ofd && !by_ofd) {
+        pthread_mutex_lock(&absock_lock);
+        for (int i = 0; i < ABSOCK_MAX_ENTRIES; i++) {
+            if (absock_table[i].guest_fd == guest_fd &&
+                absock_table[i].generation == generation) {
+                match_ofd = absock_table[i].ofd_id;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&absock_lock);
+    }
+    bool alias_live = absock_ofd_live(match_ofd);
+
     pthread_mutex_lock(&absock_lock);
     for (int i = 0; i < ABSOCK_MAX_ENTRIES; i++) {
-        if (absock_table[i].guest_fd != guest_fd ||
-            absock_table[i].generation != generation)
+        bool match = match_ofd ? absock_table[i].ofd_id == match_ofd
+                               : (absock_table[i].guest_fd == guest_fd &&
+                                  absock_table[i].generation == generation);
+        if (!match)
             continue;
         if (absock_table[i].active) {
+            if (alias_live)
+                continue;
             unlink(absock_table[i].fs_path);
             absock_clear_locked(i);
         } else if (absock_table[i].pending) {
             /* The bind is still in flight; commit notices the cancellation
-             * and removes any socket file the bind created.
+             * and removes any socket file the bind created, unless another
+             * alias of the same description keeps the socket alive.
              */
-            absock_table[i].cancelled = true;
+            if (!alias_live)
+                absock_table[i].cancelled = true;
         }
     }
     pthread_mutex_unlock(&absock_lock);
+}
+
+void absock_unregister_fd(int guest_fd, uint64_t generation)
+{
+    absock_close_entry(guest_fd, generation, 0, false);
+}
+
+void absock_unregister_ofd(int guest_fd, uint64_t generation, uint64_t ofd_id)
+{
+    absock_close_entry(guest_fd, generation, ofd_id, true);
 }
 
 bool absock_reverse_lookup(const char *fs_path,
@@ -698,6 +752,7 @@ int absock_bind_prepare(const uint8_t *linux_sa,
                         struct sockaddr_storage *mac_sa,
                         int guest_fd,
                         uint64_t generation,
+                        uint64_t ofd_id,
                         int *out_len)
 {
     uint8_t name_buf[ABSOCK_MAX_NAME];
@@ -727,8 +782,8 @@ int absock_bind_prepare(const uint8_t *linux_sa,
     }
 
     char fs_path[104];
-    int idx = absock_register_locked(guest_fd, generation, abs_name, abs_len,
-                                     fs_path, sizeof(fs_path));
+    int idx = absock_register_locked(guest_fd, generation, ofd_id, abs_name,
+                                     abs_len, fs_path, sizeof(fs_path));
     pthread_mutex_unlock(&absock_lock);
     if (idx < 0)
         return -1;
@@ -743,8 +798,12 @@ int absock_bind_prepare(const uint8_t *linux_sa,
     return idx;
 }
 
-void absock_bind_commit(int idx, int guest_fd, uint64_t generation)
+void absock_bind_commit(int idx, int guest_fd, uint64_t generation,
+                        uint64_t ofd_id)
 {
+    /* Read both generation and alias lifetime before taking the leaf lock. */
+    bool stale =
+        fd_current_generation(guest_fd) != generation && !absock_ofd_live(ofd_id);
     pthread_mutex_lock(&absock_lock);
     absock_entry_t *entry = &absock_table[idx];
     if (!entry->pending || entry->active || entry->guest_fd != guest_fd ||
@@ -752,7 +811,7 @@ void absock_bind_commit(int idx, int guest_fd, uint64_t generation)
         pthread_mutex_unlock(&absock_lock);
         return;
     }
-    if (entry->cancelled || fd_current_generation(guest_fd) != generation) {
+    if (entry->cancelled || stale) {
         unlink(entry->fs_path);
         absock_clear_locked(idx);
     } else {

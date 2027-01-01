@@ -33,6 +33,7 @@
  */
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdbool.h>
@@ -56,6 +57,7 @@ static int failures;
 
 struct round_ctx {
     int fusefd;
+    int stop_pipe[2];
     bool close_on_open;
     char mount_dir[256];
     char good_path[288];
@@ -108,12 +110,33 @@ static void *daemon_main(void *arg)
 {
     struct round_ctx *ctx = arg;
     uint8_t buf[1 << 16];
+    struct pollfd pfds[2] = {
+        {.fd = ctx->fusefd, .events = POLLIN},
+        {.fd = ctx->stop_pipe[0], .events = POLLIN},
+    };
     for (;;) {
+        int pr = poll(pfds, 2, -1);
+        if (pr < 0) {
+            if (errno == EINTR)
+                continue;
+            die("poll(/dev/fuse)");
+        }
+        if (pfds[1].revents) {
+            close(ctx->fusefd);
+            ctx->fusefd = -1;
+            return NULL;
+        }
+        if (!(pfds[0].revents & (POLLIN | POLLHUP | POLLERR)))
+            continue;
         ssize_t nr = read(ctx->fusefd, buf, sizeof(buf));
         if (nr < 0) {
             if (errno == ENOTCONN || errno == EBADF)
                 return NULL;
             die("read(/dev/fuse)");
+        }
+        if ((size_t) nr < sizeof(struct fuse_in_header)) {
+            fprintf(stderr, "short read(/dev/fuse): %zd bytes\n", nr);
+            exit(1);
         }
         struct fuse_in_header *in = (struct fuse_in_header *) buf;
         switch (in->opcode) {
@@ -150,6 +173,7 @@ static void *daemon_main(void *arg)
         case FUSE_OPEN: {
             if (ctx->close_on_open) {
                 close(ctx->fusefd);
+                ctx->fusefd = -1;
                 return NULL;
             }
             struct fuse_open_out out = {.fh = 7};
@@ -185,8 +209,30 @@ static void *daemon_main(void *arg)
  * Returns the /dev/fuse fd or -1. The caller closes the /dev/fuse fd and joins
  * the daemon.
  */
+static void stop_session(struct round_ctx *ctx,
+                         pthread_t daemon,
+                         bool signal_stop)
+{
+    if (signal_stop && ctx->stop_pipe[1] >= 0) {
+        char byte = 1;
+        while (write(ctx->stop_pipe[1], &byte, 1) < 0 && errno == EINTR)
+            ;
+    }
+    if (ctx->stop_pipe[1] >= 0) {
+        close(ctx->stop_pipe[1]);
+        ctx->stop_pipe[1] = -1;
+    }
+    pthread_join(daemon, NULL);
+    if (ctx->stop_pipe[0] >= 0) {
+        close(ctx->stop_pipe[0]);
+        ctx->stop_pipe[0] = -1;
+    }
+}
+
 static int start_session(pthread_t *daemon, struct round_ctx *ctx, int *file_fd)
 {
+    ctx->stop_pipe[0] = -1;
+    ctx->stop_pipe[1] = -1;
     int fusefd = open("/dev/fuse", O_RDWR);
     if (fusefd < 0) {
         fprintf(stderr, "open(/dev/fuse) failed errno=%d (%s)\n", errno,
@@ -194,10 +240,18 @@ static int start_session(pthread_t *daemon, struct round_ctx *ctx, int *file_fd)
         return -1;
     }
     ctx->fusefd = fusefd;
+    if (pipe(ctx->stop_pipe) < 0) {
+        fprintf(stderr, "pipe failed errno=%d (%s)\n", errno,
+                strerror(errno));
+        close(fusefd);
+        return -1;
+    }
     int rc = pthread_create(daemon, NULL, daemon_main, ctx);
     if (rc != 0) {
         fprintf(stderr, "pthread_create failed rc=%d\n", rc);
         close(fusefd);
+        close(ctx->stop_pipe[0]);
+        close(ctx->stop_pipe[1]);
         return -1;
     }
     char opts[128];
@@ -207,8 +261,7 @@ static int start_session(pthread_t *daemon, struct round_ctx *ctx, int *file_fd)
         0) {
         fprintf(stderr, "mount(fuse) failed errno=%d (%s)\n", errno,
                 strerror(errno));
-        close(fusefd);
-        pthread_join(*daemon, NULL);
+        stop_session(ctx, *daemon, true);
         return -1;
     }
     if (ctx->close_on_open) {
@@ -219,8 +272,7 @@ static int start_session(pthread_t *daemon, struct round_ctx *ctx, int *file_fd)
     if (fd < 0) {
         fprintf(stderr, "open(%s) failed errno=%d (%s)\n", ctx->good_path,
                 errno, strerror(errno));
-        close(fusefd);
-        pthread_join(*daemon, NULL);
+        stop_session(ctx, *daemon, true);
         return -1;
     }
     *file_fd = fd;
@@ -325,8 +377,7 @@ static void run_rounds(void)
         held[r] = file_fd;
         lookup_fd[r] = probe;
         done++;
-        close(fusefd); /* the daemon exits; the file fds stay open */
-        pthread_join(daemon, NULL);
+        stop_session(&ctx[r], daemon, true); /* the daemon exits */
         if (failures)
             break;
         errno = 0;
@@ -386,7 +437,7 @@ static void run_daemon_close_on_open(void)
         if (fd >= 0)
             close(fd);
     }
-    pthread_join(daemon, NULL); /* the daemon closed /dev/fuse */
+    stop_session(&ctx, daemon, false); /* the daemon closed /dev/fuse */
 }
 
 #define RACE_THREADS 2
@@ -437,8 +488,7 @@ static void *race_worker(void *arg)
             st->held[st->nheld++] = file_fd;
         else
             close(file_fd);
-        close(fusefd);
-        pthread_join(daemon, NULL);
+        stop_session(&ctx, daemon, true);
     }
     return NULL;
 }

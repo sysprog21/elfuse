@@ -248,10 +248,10 @@ typedef struct {
 #define FUSE_MAX_OPEN_FILES 128
 #define FUSE_MAX_PENDING 128
 
-/* Per-session capacity for held lookup references. Sized for recursive
- * directory walks (ls -R style) without pushing the per-session struct into
- * multi-page territory. The table lives in fuse_node_refs_t, a separate ~144
- * KiB allocation freed when the daemon closes /dev/fuse. Beyond this,
+/* Per-session capacity for held lookup references, sized for recursive
+ * directory walks (ls -R style): the walk depth alone sets this limit. The
+ * table lives in fuse_node_refs_t, a separate ~144 KiB allocation freed when
+ * the daemon closes /dev/fuse. Beyond this,
  * fuse_lookup_locked() emits a compensating FORGET to keep the daemon balanced
  * instead of leaking a reference.
  */
@@ -654,9 +654,11 @@ static void fuse_session_close_notify_locked(fuse_session_t *session)
  *
  * The /dev/fuse fd is itself one of the session's refs (taken when the fd is
  * allocated, dropped in fuse_fd_cleanup), so the only path that can drive
- * refcount to zero runs through fuse_fd_cleanup setting session->closed = true
- * and session->daemon_dead = true before its matching put. refs is NULL here
- * except on the fuse_proc_open error path, where no daemon ever existed.
+ * refcount to zero runs through the close/unwind helper setting
+ * session->closed = true and session->daemon_dead = true before its matching
+ * put. refs may still be set when the race unwind runs after fd_snapshot in
+ * fuse_proc_open, or in fuse_dup_fd when the destination was closed before its
+ * bind; free() handles both.
  */
 static void fuse_session_put_locked(fuse_session_t *session)
 {
@@ -1536,22 +1538,14 @@ static void fuse_file_drop(fuse_file_t *file)
     pthread_mutex_unlock(&fuse_lock);
 }
 
-static void fuse_fd_cleanup(int guest_fd, uint64_t generation)
+/* Finish closing a session whose /dev/fuse binding has already been removed.
+ * Caller holds fuse_lock. With a surviving alias, repoint SIGIO delivery at it
+ * and drop this open's ref. Otherwise mark the daemon dead, release held state,
+ * wake waiters, tombstone mounts and drop the /dev/fuse ref.
+ */
+static void fuse_session_close_bound_locked(fuse_session_t *session,
+                                            int guest_fd)
 {
-    pthread_mutex_lock(&fuse_lock);
-    fuse_file_t *file = fuse_unbind_file_fd_locked(guest_fd, generation);
-    pthread_mutex_unlock(&fuse_lock);
-    if (file)
-        fuse_file_drop(file);
-
-    pthread_mutex_lock(&fuse_lock);
-    fuse_session_t *session =
-        fuse_unbind_dev_fd_gen_locked(guest_fd, generation);
-    if (!session) {
-        pthread_mutex_unlock(&fuse_lock);
-        return;
-    }
-
     int alias_fd = fuse_dev_alias_fd_locked(session);
     if (alias_fd >= 0) {
         /* The closing fd may be the one fuse_notify_readable_locked fires
@@ -1565,7 +1559,6 @@ static void fuse_fd_cleanup(int guest_fd, uint64_t generation)
             session->guest_fd = alias_fd;
         pthread_mutex_unlock(&session->lock);
         fuse_session_put_locked(session);
-        pthread_mutex_unlock(&fuse_lock);
         return;
     }
 
@@ -1631,6 +1624,24 @@ static void fuse_fd_cleanup(int guest_fd, uint64_t generation)
      * the last mount-backed fd closes.
      */
     fuse_session_put_locked(session);
+}
+
+static void fuse_fd_cleanup(int guest_fd, uint64_t generation)
+{
+    pthread_mutex_lock(&fuse_lock);
+    fuse_file_t *file = fuse_unbind_file_fd_locked(guest_fd, generation);
+    pthread_mutex_unlock(&fuse_lock);
+    if (file)
+        fuse_file_drop(file);
+
+    pthread_mutex_lock(&fuse_lock);
+    fuse_session_t *session =
+        fuse_unbind_dev_fd_gen_locked(guest_fd, generation);
+    if (!session) {
+        pthread_mutex_unlock(&fuse_lock);
+        return;
+    }
+    fuse_session_close_bound_locked(session, guest_fd);
     pthread_mutex_unlock(&fuse_lock);
 }
 
@@ -1743,7 +1754,7 @@ int fuse_proc_open(int linux_flags)
         fuse_session_t *bound =
             fuse_unbind_dev_fd_gen_locked(guest_fd, guest_gen);
         if (bound)
-            fuse_session_put_locked(bound);
+            fuse_session_close_bound_locked(bound, guest_fd);
         pthread_mutex_unlock(&fuse_lock);
         return guest_fd;
     }
@@ -2390,7 +2401,7 @@ int64_t fuse_open_path(guest_t *g, const char *path, int linux_flags, int mode)
         pthread_mutex_unlock(&fuse_lock);
         if (orphan)
             fuse_file_drop(orphan);
-        return -LINUX_EBADF;
+        return guest_fd;
     }
 
     /* Publish under fd_lock so the open's flags land on the same lock domain
@@ -3297,7 +3308,7 @@ int fuse_dup_fd(int src_fd,
             fuse_session_t *session =
                 fuse_unbind_dev_fd_gen_locked(guest_fd, alloc_gen);
             if (session)
-                fuse_session_put_locked(session);
+                fuse_session_close_bound_locked(session, guest_fd);
         } else {
             orphan = fuse_unbind_file_fd_locked(guest_fd, alloc_gen);
         }

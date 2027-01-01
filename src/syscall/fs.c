@@ -1438,11 +1438,6 @@ int64_t sys_close(int fd)
     if (!RANGE_CHECK(fd, 0, FD_TABLE_SIZE))
         return -LINUX_EBADF;
 
-    /* Clean up abstract socket filesystem entry if this fd owns one */
-    fd_entry_t absock_snap;
-    if (fd_snapshot(fd, &absock_snap))
-        absock_unregister_fd(fd, absock_snap.generation);
-
     int host_fd = -1;
     if (fd_close_regular_relaxed(fd, &host_fd)) {
         /* The fast path bypasses fd_cleanup_entry, so any side tables keyed by

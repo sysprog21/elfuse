@@ -54,6 +54,8 @@ typedef struct {
     uint32_t name_len;
     char fs_path[104];
     bool active;
+    bool pending;
+    bool cancelled;
 } absock_entry_t;
 
 static pthread_mutex_t absock_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -273,10 +275,12 @@ static int absock_register_locked(int guest_fd,
                                   size_t fs_path_sz)
 {
     for (int i = 0; i < ABSOCK_MAX_ENTRIES; i++) {
-        if (!absock_table[i].active) {
+        if (!absock_table[i].active && !absock_table[i].pending) {
             absock_table[i].guest_fd = guest_fd;
             absock_table[i].generation = generation;
             absock_table[i].name_len = name_len;
+            absock_table[i].pending = true;
+            absock_table[i].cancelled = false;
             memcpy(absock_table[i].name, name, name_len);
             absock_encode_name(absock_dir, name, name_len,
                                absock_table[i].fs_path,
@@ -290,14 +294,32 @@ static int absock_register_locked(int guest_fd,
     return -1;
 }
 
+static void absock_clear_locked(int idx)
+{
+    absock_table[idx].guest_fd = -1;
+    absock_table[idx].generation = 0;
+    absock_table[idx].name_len = 0;
+    absock_table[idx].fs_path[0] = '\0';
+    absock_table[idx].active = false;
+    absock_table[idx].pending = false;
+    absock_table[idx].cancelled = false;
+}
+
 void absock_unregister_fd(int guest_fd, uint64_t generation)
 {
     pthread_mutex_lock(&absock_lock);
     for (int i = 0; i < ABSOCK_MAX_ENTRIES; i++) {
-        if (absock_table[i].active && absock_table[i].guest_fd == guest_fd &&
-            absock_table[i].generation == generation) {
+        if (absock_table[i].guest_fd != guest_fd ||
+            absock_table[i].generation != generation)
+            continue;
+        if (absock_table[i].active) {
             unlink(absock_table[i].fs_path);
-            absock_table[i].active = false;
+            absock_clear_locked(i);
+        } else if (absock_table[i].pending) {
+            /* The bind is still in flight; commit notices the cancellation
+             * and removes any socket file the bind created.
+             */
+            absock_table[i].cancelled = true;
         }
     }
     pthread_mutex_unlock(&absock_lock);
@@ -675,6 +697,7 @@ int absock_bind_prepare(const uint8_t *linux_sa,
                         uint32_t addrlen,
                         struct sockaddr_storage *mac_sa,
                         int guest_fd,
+                        uint64_t generation,
                         int *out_len)
 {
     uint8_t name_buf[ABSOCK_MAX_NAME];
@@ -692,11 +715,6 @@ int absock_bind_prepare(const uint8_t *linux_sa,
         if (abs_len > ABSOCK_MAX_NAME)
             return -1;
     }
-
-    fd_entry_t fd_snap;
-    if (!fd_snapshot(guest_fd, &fd_snap))
-        return -1;
-    uint64_t generation = fd_snap.generation;
 
     pthread_mutex_lock(&absock_lock);
     if (absock_ensure_dir_locked() < 0) {
@@ -716,23 +734,38 @@ int absock_bind_prepare(const uint8_t *linux_sa,
         return -1;
 
     *out_len = absock_build_sun(fs_path, mac_sa);
-    if (*out_len < 0)
+    if (*out_len < 0) {
+        pthread_mutex_lock(&absock_lock);
+        absock_clear_locked(idx);
+        pthread_mutex_unlock(&absock_lock);
         return -1;
+    }
     return idx;
 }
 
-void absock_bind_commit(int idx)
+void absock_bind_commit(int idx, int guest_fd, uint64_t generation)
 {
     pthread_mutex_lock(&absock_lock);
-    absock_table[idx].active = true;
+    absock_entry_t *entry = &absock_table[idx];
+    if (!entry->pending || entry->active || entry->guest_fd != guest_fd ||
+        entry->generation != generation) {
+        pthread_mutex_unlock(&absock_lock);
+        return;
+    }
+    if (entry->cancelled || fd_current_generation(guest_fd) != generation) {
+        unlink(entry->fs_path);
+        absock_clear_locked(idx);
+    } else {
+        entry->pending = false;
+        entry->active = true;
+    }
     pthread_mutex_unlock(&absock_lock);
 }
 
 void absock_bind_rollback(int idx)
 {
     pthread_mutex_lock(&absock_lock);
-    absock_table[idx].name_len = 0;
-    absock_table[idx].guest_fd = -1;
+    absock_clear_locked(idx);
     pthread_mutex_unlock(&absock_lock);
 }
 

@@ -49,8 +49,9 @@ int absock_bind_prepare(const uint8_t *linux_sa,
                         uint32_t addrlen,
                         struct sockaddr_storage *mac_sa,
                         int guest_fd,
+                        uint64_t generation,
                         int *out_len);
-void absock_bind_commit(int idx);
+void absock_bind_commit(int idx, int guest_fd, uint64_t generation);
 void absock_bind_rollback(int idx);
 bool absock_reverse_lookup(const char *fs_path,
                            uint8_t *out_name,

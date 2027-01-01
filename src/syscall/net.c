@@ -522,9 +522,11 @@ int64_t sys_bind(guest_t *g, int fd, uint64_t addr_gva, uint32_t addrlen)
         return netlink_bind(fd, g, addr_gva, addrlen);
 
     host_fd_ref_t host_ref;
-    int64_t ref_err = host_fd_ref_open(fd, &host_ref);
+    fd_entry_t bind_snap;
+    int64_t ref_err = host_fd_ref_open_entry(fd, &host_ref, &bind_snap);
     if (ref_err < 0)
         return ref_err;
+    uint64_t bind_generation = bind_snap.generation;
 
     uint8_t linux_sa[128];
     if (addrlen > sizeof(linux_sa)) {
@@ -543,8 +545,8 @@ int64_t sys_bind(guest_t *g, int fd, uint64_t addr_gva, uint32_t addrlen)
     int absock_idx = -1;
     if (absock_is_abstract_unix(linux_sa, addrlen)) {
         int bind_len;
-        absock_idx =
-            absock_bind_prepare(linux_sa, addrlen, &mac_sa, fd, &bind_len);
+        absock_idx = absock_bind_prepare(linux_sa, addrlen, &mac_sa, fd,
+                                         bind_generation, &bind_len);
         if (absock_idx == -2) {
             host_fd_ref_close(&host_ref);
             return -LINUX_EADDRINUSE;
@@ -587,7 +589,7 @@ int64_t sys_bind(guest_t *g, int fd, uint64_t addr_gva, uint32_t addrlen)
         return linux_errno();
     }
     if (absock_idx >= 0) {
-        absock_bind_commit(absock_idx);
+        absock_bind_commit(absock_idx, fd, bind_generation);
     } else if (creator.record) {
         /* The name is looked up again, as in record_created_at, so only a
          * socket takes the record and a link at the name is not followed.

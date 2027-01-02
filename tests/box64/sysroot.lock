@@ -1,0 +1,218 @@
+# Packages of the box64 sysroot. Read by tests/box64/build-sysroot.sh.
+#
+# Each line is "package architecture version sha256 path". The path is below
+# https://snapshot.debian.org/archive/debian/<timestamp>/, for the one timestamp
+# on the "snapshot" line. The lines are in extraction order: base-files first,
+# because it holds the links from /bin and /lib into /usr.
+#
+# The list is the closure over Depends and Pre-Depends, without Recommends, in
+# the sid main indexes of that timestamp, whose digests match its InRelease:
+#   amd64: base-files bash coreutils dash debianutils findutils gcc git grep gzip
+#          libc6-dev mawk netbase perl python3 sed sqlite3 tar xz-utils
+#   arm64: box64 libasound2t64 libsdl2-2.0-0 libssl3t64 libvulkan1
+# libssl3t64 is there because libsdl2-2.0-0 brings the arm64 libzstd1. box64 then
+# uses that one, and the amd64 libcrypto.so.3 needs symbols that box64 does not
+# offer from it, so sha256sum and python's ssl fail unless libcrypto is arm64 too.
+# To move to another timestamp, resolve both closures again and replace every
+# line: packages of two timestamps need not fit together.
+#
+# The "release" line is "release tag sha256 url": the box64 that replaces the one
+# of the package, unless the script gets --debian-box64. It is v0.4.4 plus the fix
+# of ptitSeb/box64#4914, built by the workflow in the tag it names. Move to
+# another tag by replacing the whole line.
+snapshot 20261201T205452Z
+release v0.4.4-elfuse1 0a698e1db66c9226ea4be0e2ede028ff34a9ffa99943a1ade504cc3c4bcc60a2 https://github.com/xalestar/box64/releases/download/v0.4.4-elfuse1/box64-aarch64
+base-files amd64 14.2 74b9726f2f2eb9be66d886d48bd6841e57f53d1acae1a1acdc29877aa3e29dc6 pool/main/b/base-files/base-files_14.2_amd64.deb
+bash amd64 5.3-4+b1 bb61e2fdccf5dfb4955e21dc670172e858eebe4659bb9073e3020dbf74fb165e pool/main/b/bash/bash_5.3-4+b1_amd64.deb
+binutils amd64 2.47.50.20261120-1 d9267a8c24d1b8d1ab8738d0f304f3fe17f8147cf48feaf54923b7648af75593 pool/main/b/binutils/binutils_2.47.50.20261120-1_amd64.deb
+binutils-common amd64 2.47.50.20261120-1 23ce6facc07483cf8d7ca197d95e98de5b516ee2308b6f7f3a2e1b0e594f93c9 pool/main/b/binutils/binutils-common_2.47.50.20261120-1_amd64.deb
+binutils-x86-64-linux-gnu amd64 2.47.50.20261120-1 5e02a9d60f43a2e2d1c51fe703ca2a2d783689b7f31b7e9909c84a977737feb6 pool/main/b/binutils/binutils-x86-64-linux-gnu_2.47.50.20261120-1_amd64.deb
+box64 arm64 0.4.3-3+dfsg-1 136cf47a54345d180cdcdb61ac320717d50047d6c0d13ca5e3f6335cd7e1bdbf pool/main/b/box64/box64_0.4.3-3+dfsg-1_arm64.deb
+coreutils amd64 9.12-0.3 47ee4bf20f08cf0e8e8e67784b87f9c92c77553d259dec575c7bbbea85fb9851 pool/main/c/coreutils/coreutils_9.12-0.3_amd64.deb
+cpp amd64 4:16.2.0-1 04acc4bc6aaba79864dc4d36e62bc2ef5d967a03fc476a7a7470f8c910c42204 pool/main/g/gcc-defaults/cpp_16.2.0-1_amd64.deb
+cpp-16 amd64 16.2.0-6 11a5f61db6c36636cdb8145f8b3b22af35a82899ad38bd054714c672ee5eb4be pool/main/g/gcc-16/cpp-16_16.2.0-6_amd64.deb
+cpp-16-x86-64-linux-gnu amd64 16.2.0-6 c59941e63a849d78c2acc9db8c6da88e4bcef5459e59423078ed711ea15d6797 pool/main/g/gcc-16/cpp-16-x86-64-linux-gnu_16.2.0-6_amd64.deb
+cpp-x86-64-linux-gnu amd64 4:16.2.0-1 c933599297aa943cddc9abcd4b39d0ce54ee975e19154a2e061efc65037ed355 pool/main/g/gcc-defaults/cpp-x86-64-linux-gnu_16.2.0-1_amd64.deb
+dash amd64 0.5.12-13 379cf4d1b0c9e55baec422291249c50a866f6da76852d113484d9f41adf32d17 pool/main/d/dash/dash_0.5.12-13_amd64.deb
+debconf all 1.5.92 cdee7273fe92dad870fa6c7e3a8aa5b4001a8ddeffccb0958e1607bf15879803 pool/main/d/debconf/debconf_1.5.92_all.deb
+debianutils amd64 5.24 3fa7288095ae9ac832442bdaeb560c6961dd6740519cdabcfc66a20a27c23d11 pool/main/d/debianutils/debianutils_5.24_amd64.deb
+findutils amd64 4.11.0-3 6c7485b63dca915cbe0e89c0b4dd7f5ff47f329c08ce59925b2bba47d6e5968d pool/main/f/findutils/findutils_4.11.0-3_amd64.deb
+gcc amd64 4:16.2.0-1 f50c1c9c4fc62488a1fbda95a38fb9166baf4d11c3c9b021f612fbd30fee4482 pool/main/g/gcc-defaults/gcc_16.2.0-1_amd64.deb
+gcc-16 amd64 16.2.0-6 801e8c9a197cccb9c47db4e569120e3e561665a078c39d7e9041137c49a96535 pool/main/g/gcc-16/gcc-16_16.2.0-6_amd64.deb
+gcc-16-base amd64 16.2.0-6 7c2c13e26c2eb47603dfdb8cd1ac15083cfd9d52b7b4b7b2e85d10044747fdc7 pool/main/g/gcc-16/gcc-16-base_16.2.0-6_amd64.deb
+gcc-16-base arm64 16.2.0-6 b494d9fdbf582b4fa7320aa24528df7c7e48719df7e2bc8cc1365bca30ac5b63 pool/main/g/gcc-16/gcc-16-base_16.2.0-6_arm64.deb
+gcc-16-x86-64-linux-gnu amd64 16.2.0-6 2a16ade59c6e80242d36853564d49464f1c31bd01263c58a9c514448e9391c35 pool/main/g/gcc-16/gcc-16-x86-64-linux-gnu_16.2.0-6_amd64.deb
+gcc-x86-64-linux-gnu amd64 4:16.2.0-1 ae5002b2dcadbd0df7421e0339f63259170f92693f312a480c3bc23c83f7ef03 pool/main/g/gcc-defaults/gcc-x86-64-linux-gnu_16.2.0-1_amd64.deb
+git amd64 1:2.55.0-1 9a1ece2d830d6bbd235f237adf1ea5a5b3bb714aff79f1048a55039fea7d3e64 pool/main/g/git/git_2.55.0-1_amd64.deb
+git-man all 1:2.55.0-1 440edcf0c8fda8b13005242b2eb2c86125b7fa73010e36a481bc1d06d203fa22 pool/main/g/git/git-man_2.55.0-1_all.deb
+grep amd64 3.12-1 f118247556ec1e8958c9abf2b9164713201bf74b83787cc23b94b88115dcc7a2 pool/main/g/grep/grep_3.12-1_amd64.deb
+gzip amd64 1.14-1 3a58fc548e2ca1a87cdee83ea3fbc77057168908be8c3e1d000563f3b448195a pool/main/g/gzip/gzip_1.14-1_amd64.deb
+libacl1 amd64 2.4.0-1 e9da0e00387e31c1709b70497f1eda91389c962c3940e6d233d4c57f5ea6f635 pool/main/a/acl/libacl1_2.4.0-1_amd64.deb
+libasan8 amd64 16.2.0-6 9a9044ed9b27896dfc7ccfcef4f7f24c41b3a1364485328504f67c78d00ce5b8 pool/main/g/gcc-16/libasan8_16.2.0-6_amd64.deb
+libasound2-data all 1.2.16.1-2 7983ec78dc65f53be74cc87dd27aa02a7f0b38ff6e832d3a44a08b1270eabd6c pool/main/a/alsa-lib/libasound2-data_1.2.16.1-2_all.deb
+libasound2t64 arm64 1.2.16.1-2 a1e6486997b04d2dd8cd919b0bba60b00cdc755ff0ee3e75fd015314bd2f9393 pool/main/a/alsa-lib/libasound2t64_1.2.16.1-2_arm64.deb
+libasyncns0 arm64 0.8-8 4f3409de40c06bd1e33191566c68477c8ad62f27fa03b73e19c8bfa587b1d077 pool/main/liba/libasyncns/libasyncns0_0.8-8_arm64.deb
+libatomic1 amd64 16.2.0-6 b529bb2515dbf0d43d1314996f0e283d345e978a4cae61c1ea11c30cfe98b594 pool/main/g/gcc-16/libatomic1_16.2.0-6_amd64.deb
+libattr1 amd64 1:2.6.0-1 85bd8c3276826f03541c12474889c504a3cfacc89d414222cd907247c3f536d0 pool/main/a/attr/libattr1_2.6.0-1_amd64.deb
+libbinutils amd64 2.47.50.20261120-1 6ee6b9d7f0d7a346272d68acede37e452c779cdfe01289f289abdcdc0695ec62 pool/main/b/binutils/libbinutils_2.47.50.20261120-1_amd64.deb
+libbrotli1 amd64 1.2.1-1 2cb27f16178bb589446a475bc343c9fd3ca20f8661ec8233ad36cc575e239ff5 pool/main/b/brotli/libbrotli1_1.2.1-1_amd64.deb
+libbsd0 arm64 0.12.2-3 2e4ebe1b975367700ae4a45970e67a6c477043b891827f09c941ea5859f6a8ca pool/main/libb/libbsd/libbsd0_0.12.2-3_arm64.deb
+libbz2-1.0 amd64 1.0.8-7 9b4d91735b018f61c9ffc89b1b1d464d26296fb8c23b6484942795ae4eac0ce8 pool/main/b/bzip2/libbz2-1.0_1.0.8-7_amd64.deb
+libc-dev-bin amd64 2.43-8 3e000b77c23a0dff2dd4a665c23a97be4dd149f0dff3f4f5ca8b82048fa78add pool/main/g/glibc/libc-dev-bin_2.43-8_amd64.deb
+libc-gconv-modules-extra amd64 2.43-8 e6cdcc2c9e6ab66c8202be082e851c97f63e7492f817d3074143255f391160af pool/main/g/glibc/libc-gconv-modules-extra_2.43-8_amd64.deb
+libc-gconv-modules-extra arm64 2.43-8 7061ba154355e8b6fce4b1b824b006fb98414a7ef810fab3054c40ae719c6ba6 pool/main/g/glibc/libc-gconv-modules-extra_2.43-8_arm64.deb
+libc6 amd64 2.43-8 3abd0af4580e24e53c2134fd981ea0b5dd36df5da8f5d1a4b6274a79f995a0eb pool/main/g/glibc/libc6_2.43-8_amd64.deb
+libc6 arm64 2.43-8 c13ea7c47147a34cc882d9821037bdf02c8bf3c28dfc0f27b01d8bbfba826b90 pool/main/g/glibc/libc6_2.43-8_arm64.deb
+libc6-dev amd64 2.43-8 cf3551412732212a1ef05880060e91849ecc81ffa8d33f1ee14c9e3de01983af pool/main/g/glibc/libc6-dev_2.43-8_amd64.deb
+libcap2 amd64 1:2.78-1+b2 a7145898072352a79cf49671bd58ee436157bf83129b56b862c36f3cb7444d01 pool/main/libc/libcap2/libcap2_2.78-1+b2_amd64.deb
+libcc1-0 amd64 16.2.0-6 4de1a9bb1ff8d4ffb7f9a7eadc210fa8e6b5b40d63c0b03105bf4bbd8047630f pool/main/g/gcc-16/libcc1-0_16.2.0-6_amd64.deb
+libcom-err2 amd64 1.47.4-1+b3 da60a25fa4b898a3935b260938e7016f271eab517e18ddfc88e5e268837060b9 pool/main/e/e2fsprogs/libcom-err2_1.47.4-1+b3_amd64.deb
+libcrypt1 amd64 1:4.5.2+20251210-1 3ed2cd1666bb12315542f03c892e98d83efb382b7de1747d60d9960899857ed5 pool/main/libx/libxcrypt/libcrypt1_4.5.2+20251210-1_amd64.deb
+libctf-nobfd0 amd64 2.47.50.20261120-1 b2712b10372ff83412fb3d415ba72311a51efb8afd67f5369897b20c6b26f350 pool/main/b/binutils/libctf-nobfd0_2.47.50.20261120-1_amd64.deb
+libctf0 amd64 2.47.50.20261120-1 76f9c46177b4f29fbe7c214d57833b43478e83005733e75319789d6a8b897bb0 pool/main/b/binutils/libctf0_2.47.50.20261120-1_amd64.deb
+libcurl4-gnutls amd64 8.24.0~rc2-1 c628de10c3b9adb3a49f7339fa33800498a0904d255d8a47eca1da6a06bcd59f pool/main/c/curl/libcurl4-gnutls_8.24.0~rc2-1_amd64.deb
+libdb5.3t64 amd64 5.3.28+dfsg2-12 df02a1eecdf7e976dbd9b7dfd6b6b14ec74b8fe8f66a2580ea5ef0c73b070d04 pool/main/d/db5.3/libdb5.3t64_5.3.28+dfsg2-12_amd64.deb
+libdbus-1-3 arm64 1.16.4-1 a9ea354dc91cc74203b1aed7e4209af6ff4cb80fd86e8b09785a289c508ad94e pool/main/d/dbus/libdbus-1-3_1.16.4-1_arm64.deb
+libdecor-0-0 arm64 0.2.5-1+b1 e19d88e5b296fe3806c9f3efe63961ced2de7ebe035158020c7952e14fc3750c pool/main/libd/libdecor-0/libdecor-0-0_0.2.5-1+b1_arm64.deb
+libdrm-amdgpu1 arm64 2.4.134-3 fabe0d8d121f4580416282188e53e8ebf1db72c40cc8d4c6fcbae5066c53ff89 pool/main/libd/libdrm/libdrm-amdgpu1_2.4.134-3_arm64.deb
+libdrm-common all 2.4.134-3 89127ee70fd643f0f1c1fe294bfda51315ea4e92234500211f9956351706363f pool/main/libd/libdrm/libdrm-common_2.4.134-3_all.deb
+libdrm2 arm64 2.4.134-3 1df69d19f0b01148abbd589e80db5b4aa39bf4e0b9409ca1b3fa458acea2baa0 pool/main/libd/libdrm/libdrm2_2.4.134-3_arm64.deb
+libedit2 arm64 3.1-20260512-1 fa75fe1893a77cc4473945158fc186d96bcb4b32e517e1e3dc633e0b760c2d12 pool/main/libe/libedit/libedit2_3.1-20260512-1_arm64.deb
+libelf1t64 arm64 0.197-1 1d73823b35aa15d85e3e6b7d0b72a6789afa2fd2a5459688da1c047677b24eb1 pool/main/e/elfutils/libelf1t64_0.197-1_arm64.deb
+liberror-perl all 0.17031-1 2ec031e256b8d15cdbd0d9e7b320c9238ba73d4093f3f13af5d9b8fc3c4a6b95 pool/main/libe/liberror-perl/liberror-perl_0.17031-1_all.deb
+libexpat1 amd64 2.11.0-2 38a953472710e64f578ae2ed11ad62dba82544ac702e758113f858ec4028fe74 pool/main/e/expat/libexpat1_2.11.0-2_amd64.deb
+libexpat1 arm64 2.11.0-2 9b589e7def4d4d2ff44cf07cba1c0fd26b993945328b3e018e9a268313f79440 pool/main/e/expat/libexpat1_2.11.0-2_arm64.deb
+libffi8 amd64 3.8.2-1 8af43f93f1e1da629a40b41ad4439a0599d0f5e73431d4cb153bb249c9ee559e pool/main/libf/libffi/libffi8_3.8.2-1_amd64.deb
+libffi8 arm64 3.8.2-1 26d3b8b875b66ef32f9f0e9c6ef2d634ef863d6e9c8e4b6136f941d07ecdd762 pool/main/libf/libffi/libffi8_3.8.2-1_arm64.deb
+libflac14 arm64 1.5.0+ds-5+b1 4f56e8740b64e44e30fedcf9fa230616469ab25c246231654584668eb21aa950 pool/main/f/flac/libflac14_1.5.0+ds-5+b1_arm64.deb
+libfribidi0 arm64 1.0.16-5+b1 88defb3c6c3edcef1010083fe225402446337df98e338170a6c7b3c9cdfcfcef pool/main/f/fribidi/libfribidi0_1.0.16-5+b1_arm64.deb
+libgbm1 arm64 26.2.8-1 fbd862253c2d68cbee537508d1e0892f23f7e877f21726760f32f0de99a40902 pool/main/m/mesa/libgbm1_26.2.8-1_arm64.deb
+libgcc-16-dev amd64 16.2.0-6 dc8f71547d513a844c20d9a57a553358b7717227595a11e307cb338f03b972a7 pool/main/g/gcc-16/libgcc-16-dev_16.2.0-6_amd64.deb
+libgcc-s1 amd64 16.2.0-6 f56ade2f8a8ce81365885a9f352cdf247df457918012bac6ef3cb5362cdb1637 pool/main/g/gcc-16/libgcc-s1_16.2.0-6_amd64.deb
+libgcc-s1 arm64 16.2.0-6 1be306fcd42e5c444d142d0a2334870c00f2dc9cc60c4b402fcf75b0b48aff26 pool/main/g/gcc-16/libgcc-s1_16.2.0-6_arm64.deb
+libgdbm-compat4t64 amd64 1.26-1+b2 2f2909a199edcda9316e1646faf722940c96555b4eb049ce67bbd767035a9b1e pool/main/g/gdbm/libgdbm-compat4t64_1.26-1+b2_amd64.deb
+libgdbm6t64 amd64 1.26-1+b2 613613e51bb5bdb5a72e87be5f3a06fdf449b1ff39e205784642ae6ce7a02f13 pool/main/g/gdbm/libgdbm6t64_1.26-1+b2_amd64.deb
+libgmp10 amd64 2:6.3.0+dfsg-5+b2 032743c787f0e1e644e4dcfbdb38f01be8cb150cb9633f8be5e79aba6938f349 pool/main/g/gmp/libgmp10_6.3.0+dfsg-5+b2_amd64.deb
+libgnutls30t64 amd64 3.8.14-2 b71978f6725a5072a5364cc6c205657598c101765ed3e1a1200f9dff9e322af6 pool/main/g/gnutls28/libgnutls30t64_3.8.14-2_amd64.deb
+libgomp1 amd64 16.2.0-6 6a5afd30b195ecf1d0cbd3ce5313123526f90d105dc64ab9435b067dc7dd9241 pool/main/g/gcc-16/libgomp1_16.2.0-6_amd64.deb
+libgprofng0 amd64 2.47.50.20261120-1 01e6886931e184c87d98bdafc96f60317d5150bc3fca616913628f8534933f9a pool/main/b/binutils/libgprofng0_2.47.50.20261120-1_amd64.deb
+libgssapi-krb5-2 amd64 1.22.3-1 add77001ed361172d052120b240c9d56aa6f03fc3ac97fa6a8a671d453bc0a09 pool/main/k/krb5/libgssapi-krb5-2_1.22.3-1_amd64.deb
+libhogweed6t64 amd64 3.10.2-1+b1 d5872392a9d3b9b6e06f3dbd07a3f954346226d9fa2f318c4a3b5732b060fc44 pool/main/n/nettle/libhogweed6t64_3.10.2-1+b1_amd64.deb
+libhwasan0 amd64 16.2.0-6 eae4af183ce6f6a870c26436785a49623cfa5de1b1863b913db0320716539007 pool/main/g/gcc-16/libhwasan0_16.2.0-6_amd64.deb
+libidn2-0 amd64 2.3.8-5 25a38f7d9ba5bb3daf47a21ad5d348303e602f3c9037a48d621683fe87e7ce28 pool/main/libi/libidn2/libidn2-0_2.3.8-5_amd64.deb
+libisl23 amd64 0.28-1 feec9d37a3dcdccb0c3846ff96004007c9935363df00f052e6570d35b94deb1c pool/main/i/isl/libisl23_0.28-1_amd64.deb
+libitm1 amd64 16.2.0-6 5f4a88a7818ffd84f5f24dbfa487f1905a4783586701e7ca19499981cac17601 pool/main/g/gcc-16/libitm1_16.2.0-6_amd64.deb
+libjansson4 amd64 2.15.1-1 024a1537ca17a8215c7b03c6e84ea961ae96d3ecce9cd1db6a5226c180568419 pool/main/j/jansson/libjansson4_2.15.1-1_amd64.deb
+libk5crypto3 amd64 1.22.3-1 6915feb17ce792caae1502c957f312ee6fc8998c58000d07c7ca392eebe94ef9 pool/main/k/krb5/libk5crypto3_1.22.3-1_amd64.deb
+libkeyutils1 amd64 1.6.3-6+b2 0a71e3b62a39df17508fad4f6150459fd0f0dc4a0189b9eafbda2a74dcea1853 pool/main/k/keyutils/libkeyutils1_1.6.3-6+b2_amd64.deb
+libkrb5-3 amd64 1.22.3-1 67a69383777f20d0c3d7307bb7a5828df5dc67733136f41aa398a50eb15e09f0 pool/main/k/krb5/libkrb5-3_1.22.3-1_amd64.deb
+libkrb5support0 amd64 1.22.3-1 0bce02020c4dd9a5a6af5cbdbd17d8cc7511ca6df1ceb9a916b7b8813bc80eba pool/main/k/krb5/libkrb5support0_1.22.3-1_amd64.deb
+libldap2 amd64 2.6.14+dfsg-2+b1 66dc96059d5e1d7adc7611ef93274300c5f3de0678895324d789930c380aeb1a pool/main/o/openldap/libldap2_2.6.14+dfsg-2+b1_amd64.deb
+libllvm22 arm64 1:22.1.8-4 f6f04456074aa1763a537ab0de58d71b1eeb5ff6339e1b28ff088e52ed73e5ee pool/main/l/llvm-toolchain-22/libllvm22_22.1.8-4_arm64.deb
+liblmdb0 amd64 0.9.35-1 730d832294705c3b8086fb8b126a0ea1ac0bd56c60b855de4c4d1b5ab93f4d9e pool/main/l/lmdb/liblmdb0_0.9.35-1_amd64.deb
+liblsan0 amd64 16.2.0-6 0b89946492aec9a368292b9de65c6618489108e8a2efa98d70c37d88ee630c7c pool/main/g/gcc-16/liblsan0_16.2.0-6_amd64.deb
+liblzma5 amd64 5.8.4-1 2dd166f61cb2a32c50f1a4dd3cd34f5f18a4ff97a6ff23665b9a57537fd60625 pool/main/x/xz-utils/liblzma5_5.8.4-1_amd64.deb
+libmd0 arm64 1.3.0-1 7237eae7065e13453f7766f5bccb72cf7d062f87c59c783dfca391f5936f347e pool/main/libm/libmd/libmd0_1.3.0-1_arm64.deb
+libmp3lame0 arm64 4.0-1 8184766706d8664c846eb5e05500161f33b9d4d3f07b9a3b9d1759107a6e4ee1 pool/main/l/lame/libmp3lame0_4.0-1_arm64.deb
+libmpc3 amd64 1.3.1-3 eb6113ed366a8abdea9a85040dbdfabb753a1a0637071491968cf92d4858569c pool/main/m/mpclib3/libmpc3_1.3.1-3_amd64.deb
+libmpfr6 amd64 4.2.2-3 2beaa9e1f5c842184bfdcf78bd7a3d3e123256b2b5d13a9200d4e8c4bfd15f95 pool/main/m/mpfr4/libmpfr6_4.2.2-3_amd64.deb
+libmpg123-0t64 arm64 1.33.7-1 0c21616a0c86fcb8772c2916bf2da5ff557dd9d3545299db698903c9798e9ced pool/main/m/mpg123/libmpg123-0t64_1.33.7-1_arm64.deb
+libncursesw6 amd64 6.6+20260608-2 91dbb5e4ebe44a010703f916b4c4675aa3f54516601bbffe6612bd07e92d2071 pool/main/n/ncurses/libncursesw6_6.6+20260608-2_amd64.deb
+libnettle8t64 amd64 3.10.2-1+b1 213f9f0119cd63efc2529401547bad5f6d2cea4cae5d05cffdef22f19aabb30e pool/main/n/nettle/libnettle8t64_3.10.2-1+b1_amd64.deb
+libnghttp2-14 amd64 1.71.0-1 efa472ae16cca48a6f82853f585d0f93c6338d53e2635de6ef1ce3633325da51 pool/main/n/nghttp2/libnghttp2-14_1.71.0-1_amd64.deb
+libnghttp3-9 amd64 1.17.0-1 56b36ea1945fd79e3dd4186fbfb6aff6d047c43fe67b9b28403a24365e5e8f57 pool/main/n/nghttp3/libnghttp3-9_1.17.0-1_amd64.deb
+libngtcp2-16 amd64 1.24.0-1 c7cc3ddab5bfa468597e857c2c5c89a442263c9155576e9e4a629660c0ca19c5 pool/main/n/ngtcp2/libngtcp2-16_1.24.0-1_amd64.deb
+libngtcp2-crypto-gnutls8 amd64 1.24.0-1 318e930e203fc34b65a65b12673d7cfdfd101d32553b96581eef2fee81f42948 pool/main/n/ngtcp2/libngtcp2-crypto-gnutls8_1.24.0-1_amd64.deb
+libogg0 arm64 1.3.6-2+b1 ce63fbd266bc2d02dea2af9dc5d7e98617431ec7bee2dd9d4e6754157ff71954 pool/main/libo/libogg/libogg0_1.3.6-2+b1_arm64.deb
+libopus0 arm64 1.6.1-1+b1 47877eeb481aba61b08df3c1c9598ea964ce19e86737a853614c1153e6ea0a7a pool/main/o/opus/libopus0_1.6.1-1+b1_arm64.deb
+libp11-kit0 amd64 0.26.6-2 be602084cfbfe8a807ff442b77a8d8aebfb4e6cc10de27d5494953343788f414 pool/main/p/p11-kit/libp11-kit0_0.26.6-2_amd64.deb
+libpcre2-8-0 amd64 10.49-1 854da48a72f55b3f6f20389b58a3e94bddd06dc02b2a9fadd006ccd0048d14ab pool/main/p/pcre2/libpcre2-8-0_10.49-1_amd64.deb
+libperl5.44 amd64 5.44.0-3 db4590d52602fc2a8d489b0d822fec1994861b49b9aa945679ca1f39ad42c1c7 pool/main/p/perl/libperl5.44_5.44.0-3_amd64.deb
+libpsl5t64 amd64 0.23.3-1 610ce84d46ad555c604431bd659a2d3475dd4cbc6d112de7c405f0b1a74c088f pool/main/libp/libpsl/libpsl5t64_0.23.3-1_amd64.deb
+libpulse0 arm64 17.0+dfsg1-3 ac39386284dd1492b5713eac11c2f82b0994bbc15b2248d72b17965fde55c57b pool/main/p/pulseaudio/libpulse0_17.0+dfsg1-3_arm64.deb
+libpython3-stdlib amd64 3.14.8-1 636eee79c271b19b7ce5486833bb1580b2ff4592194b4535f1596f1b85045b93 pool/main/p/python3-defaults/libpython3-stdlib_3.14.8-1_amd64.deb
+libpython3.14-minimal amd64 3.14.10-1 a59bb22e16dde6f441b892cdfd058dd93d8149cf437a31d8985dcca3cf407367 pool/main/p/python3.14/libpython3.14-minimal_3.14.10-1_amd64.deb
+libpython3.14-stdlib amd64 3.14.10-1 0af595928d7a49c12fe33d5667da95dc2fa9868e1a9a00625428074d3b3d458a pool/main/p/python3.14/libpython3.14-stdlib_3.14.10-1_amd64.deb
+libquadmath0 amd64 16.2.0-6 471b4f10d3f052438e88434b466d759b22ab55633c25b4e253f03c59a96f680b pool/main/g/gcc-16/libquadmath0_16.2.0-6_amd64.deb
+libreadline8t64 amd64 8.3-4 1b65e285f312f9073dc4f0dafe44143d986bd8914e4a03af3ca59d68f238d02c pool/main/r/readline/libreadline8t64_8.3-4_amd64.deb
+libsasl2-2 amd64 2.1.28+dfsg1-13 387e60522700c941e12dde9688a14e46d90d2dbee6a561591f9a09a4afc319a4 pool/main/c/cyrus-sasl2/libsasl2-2_2.1.28+dfsg1-13_amd64.deb
+libsasl2-modules-db amd64 2.1.28+dfsg1-13 7ab6820dbf7aaf99d68a9aeca49e1968bb3c8770fd5e1aa74bca43d2d08f622e pool/main/c/cyrus-sasl2/libsasl2-modules-db_2.1.28+dfsg1-13_amd64.deb
+libsdl2-2.0-0 arm64 2.32.74+ds-1 3170a838e7ae6bcf157db747227c713caf6728e141d22114a62e2df89f7cba79 pool/main/s/sdl2-compat/libsdl2-2.0-0_2.32.74+ds-1_arm64.deb
+libsdl3-0 arm64 3.4.22+ds-1 4e3625e24524bf4a19855399811555869df5c3671eab56d3cb03f08017f1a710 pool/main/libs/libsdl3/libsdl3-0_3.4.22+ds-1_arm64.deb
+libselinux1 amd64 3.11-2.1+b1 12c9fc5222e3f4e727793da05f37a5981aaa9cb8e455a8654cb78a15db66ae22 pool/main/libs/libselinux/libselinux1_3.11-2.1+b1_amd64.deb
+libsensors-config all 1:3.6.2-2 3056da80c7d963af795dab480ab6f6f4b154ad4ac39f522dc52d17c834fea253 pool/main/l/lm-sensors/libsensors-config_3.6.2-2_all.deb
+libsensors5 arm64 1:3.6.2-2+b2 447a17a1e4e793a96a12822f5690e54af514a778ca2b82724496acb5e3774ce6 pool/main/l/lm-sensors/libsensors5_3.6.2-2+b2_arm64.deb
+libsframe3 amd64 2.47.50.20261120-1 cff8f1c5a3cbdc56686142f2a20e16ecbbc39b6a0ad5c234884875a67ecc6c1c pool/main/b/binutils/libsframe3_2.47.50.20261120-1_amd64.deb
+libsndfile1 arm64 1.2.2-4+b1 9bcef5fc73d0afdbb866a826aa62c6969021f019f0bfad30aacd9e7e4a63bcc6 pool/main/libs/libsndfile/libsndfile1_1.2.2-4+b1_arm64.deb
+libsqlite3-0 amd64 3.54.1-2 7789bf0b2338b781de388d83d7c473f9386c9ef638af110b5c1b3d1debb36f00 pool/main/s/sqlite3/libsqlite3-0_3.54.1-2_amd64.deb
+libssh2-1t64 amd64 1.11.1-6 6c31e52c70e7e8a7897762fe9200259c88d0861939cce07aaa8f094c85372920 pool/main/libs/libssh2/libssh2-1t64_1.11.1-6_amd64.deb
+libssl3t64 amd64 3.6.5-1 0a0ec84fe860c5c93c74d53cbb071aea0793327a3761b483080e9d7b73c21b37 pool/main/o/openssl/libssl3t64_3.6.5-1_amd64.deb
+libssl3t64 arm64 3.6.5-1 76770c099cfb06cd48cb0764ac3a7771c8b38e17d25780010d55772dce6b36f8 pool/main/o/openssl/libssl3t64_3.6.5-1_arm64.deb
+libstdc++6 amd64 16.2.0-6 47ccfaed692bbab8e2d895069a27cf409c5002b3aef1e0371dad1b2189cfc4a0 pool/main/g/gcc-16/libstdc++6_16.2.0-6_amd64.deb
+libstdc++6 arm64 16.2.0-6 9b21850bafba27096bf629db44307b99cece0aa6d014dd20496b4132c015e4b1 pool/main/g/gcc-16/libstdc++6_16.2.0-6_arm64.deb
+libsystemd0 amd64 263~rc1-1 fdf19251a0c1ba3606647d5d7070f3975a58c2455bc4b1fb08ca65f06d22949a pool/main/s/systemd/libsystemd0_263~rc1-1_amd64.deb
+libsystemd0 arm64 263~rc1-1 4835bdf242b3da6b02b75f0e5a93a764ee22d49c0cb10360cfa668e3a016b406 pool/main/s/systemd/libsystemd0_263~rc1-1_arm64.deb
+libtasn1-6 amd64 4.21.0-2+b1 097059368c29f6bac5253cc9a4ee3b8c2f449326de016feddf5a00b896fabe49 pool/main/libt/libtasn1-6/libtasn1-6_4.21.0-2+b1_amd64.deb
+libtinfo6 amd64 6.6+20260608-2 14682d1f6e35df22df0fe1eb2c09418aff0e29e2ea5a7bc0aa1bcd37192ba5a7 pool/main/n/ncurses/libtinfo6_6.6+20260608-2_amd64.deb
+libtinfo6 arm64 6.6+20260608-2 2ba77e68fbadd96dd7aa83399ab681593d5b48e951ae63e69a7a0650dfdfaf76 pool/main/n/ncurses/libtinfo6_6.6+20260608-2_arm64.deb
+libtsan2 amd64 16.2.0-6 02ba64bf31b6d3fa4d530a0e41a08ffd3163ce69ebebb2e0f0648dd0b6a25573 pool/main/g/gcc-16/libtsan2_16.2.0-6_amd64.deb
+libubsan1 amd64 16.2.0-6 d0c39e921f44d76e42156533a172a94b613e212d6a8de19772825cfbc919a895 pool/main/g/gcc-16/libubsan1_16.2.0-6_amd64.deb
+libunistring5 amd64 1.4.2-1 509fb596f6b4de34f1d9cb5a0001abc3c6c51f4800e908ef888262ebdaaefa3b pool/main/libu/libunistring/libunistring5_1.4.2-1_amd64.deb
+libuuid1 amd64 2.42.4-1 bdef15911ca5748219f5257bf4f1e81444fb40966499c02b1176bfbbcd9a2d08 pool/main/u/util-linux/libuuid1_2.42.4-1_amd64.deb
+libvorbis0a arm64 1.3.7-3+b2 a78b927958486341bb62218c1ed015672e7dfc627ec4f92c8873374ad8751acc pool/main/libv/libvorbis/libvorbis0a_1.3.7-3+b2_arm64.deb
+libvorbisenc2 arm64 1.3.7-3+b2 251eccc2b605f761be9f627192203fb48e975f8420461d272629801c9c0e6dd0 pool/main/libv/libvorbis/libvorbisenc2_1.3.7-3+b2_arm64.deb
+libvulkan1 arm64 1.4.363.0-1 f5d0bfaa1979362713ceb802de6a79067161d9cc85a9d708ec0da129b179d4eb pool/main/v/vulkan-loader/libvulkan1_1.4.363.0-1_arm64.deb
+libwayland-client0 arm64 1.26.0-1 e074f9f761d79b29cf331b0a8bd726651e0760cc61012fc31db22df56a5f009e pool/main/w/wayland/libwayland-client0_1.26.0-1_arm64.deb
+libwayland-cursor0 arm64 1.26.0-1 9c30b03da57786ca5722a7f0fd28e4700a46dab2f3db0b594bf49f55b4153598 pool/main/w/wayland/libwayland-cursor0_1.26.0-1_arm64.deb
+libwayland-egl1 arm64 1.26.0-1 cc5c696c29f95bd34c56cac2c04555cfc4528b368cc6f12393418c177dd180bc pool/main/w/wayland/libwayland-egl1_1.26.0-1_arm64.deb
+libx11-6 arm64 2:1.8.14-1 51c2ad982f79bd5f871f5314ea94b30e232dc3dcb5950eb43028d55e0890886c pool/main/libx/libx11/libx11-6_1.8.14-1_arm64.deb
+libx11-data all 2:1.8.14-1 4e9d56e61e5eca504179adf0fe32aed8bce39dc2d112049a80387f6c1e1cb66b pool/main/libx/libx11/libx11-data_1.8.14-1_all.deb
+libx11-xcb1 arm64 2:1.8.14-1 ad026b765c7cd831d602613b2b0ddcee4088793162e32825b805f9cf1addf13f pool/main/libx/libx11/libx11-xcb1_1.8.14-1_arm64.deb
+libxau6 arm64 1:1.0.11-1+b2 19fedd999557072f06b95493e66be33bed4c460a976e812f031190db3d848827 pool/main/libx/libxau/libxau6_1.0.11-1+b2_arm64.deb
+libxcb-dri3-0 arm64 1.17.0-2+b2 adc602585ca5de21770768fe3a49124a56a0a17713e5b92a2fcd18b879177347 pool/main/libx/libxcb/libxcb-dri3-0_1.17.0-2+b2_arm64.deb
+libxcb-present0 arm64 1.17.0-2+b2 6bc9e0f84c66b0f92ddbfa8f4ab9d192f326e7364b9506197737b1e27027db55 pool/main/libx/libxcb/libxcb-present0_1.17.0-2+b2_arm64.deb
+libxcb-randr0 arm64 1.17.0-2+b2 3f5d7c3db2bb6ee8e038d5af9835c23d52f2a37f797089642d2e3c88d10c4e49 pool/main/libx/libxcb/libxcb-randr0_1.17.0-2+b2_arm64.deb
+libxcb-sync1 arm64 1.17.0-2+b2 daee5093f316a6da8f13687d21d6cd2381858d591df8d5ecd003991f6f4762be pool/main/libx/libxcb/libxcb-sync1_1.17.0-2+b2_arm64.deb
+libxcb-xfixes0 arm64 1.17.0-2+b2 ee26c1c1b2db3834713c47f397274883ddf680765d5980a6afbcabb8810b478e pool/main/libx/libxcb/libxcb-xfixes0_1.17.0-2+b2_arm64.deb
+libxcb1 arm64 1.17.0-2+b2 65da730d6bb5e167ba2e391990a62b4a52b5f9ebdb837f8578f0962b7bcf37f8 pool/main/libx/libxcb/libxcb1_1.17.0-2+b2_arm64.deb
+libxcursor1 arm64 1:1.2.3-1+b2 33de6289905f14301eb7bb03cd7d81cb55007259e1d2db75d63cfd79d577f17e pool/main/libx/libxcursor/libxcursor1_1.2.3-1+b2_arm64.deb
+libxdmcp6 arm64 1:1.1.5-2+b1 422afbf863c6a592d49582bcad5e96c474372dc9596885204a8390275bdf7ab9 pool/main/libx/libxdmcp/libxdmcp6_1.1.5-2+b1_arm64.deb
+libxext6 arm64 2:1.3.4-1+b4 cf4196f69041c6cee2c3b162e4237108ad7a2f8c11987f5970ae3884c7d30a6c pool/main/libx/libxext/libxext6_1.3.4-1+b4_arm64.deb
+libxfixes3 arm64 1:6.0.0-2+b5 063888619588a7f277ba99dbff615fe1b27dca349960fcac5b43f85e6e1bc72f pool/main/libx/libxfixes/libxfixes3_6.0.0-2+b5_arm64.deb
+libxi6 arm64 2:1.8.4-1 bd3c574475d2c44e5e2745475708d51c12acefa97aa74f4593dff21fbacecad3 pool/main/libx/libxi/libxi6_1.8.4-1_arm64.deb
+libxkbcommon0 arm64 1.13.1-1 4a124636e1acaab46b288f4b659f3eb0107402037cdd97f75d631d7641a688e8 pool/main/libx/libxkbcommon/libxkbcommon0_1.13.1-1_arm64.deb
+libxml2-16 arm64 2.15.4+dfsg-1+b1 06acef645b03587c3c848c4c5859d9c29f1e2bbfe76b5e64f12838398c523f22 pool/main/libx/libxml2/libxml2-16_2.15.4+dfsg-1+b1_arm64.deb
+libxrandr2 arm64 2:1.5.4-1+b4 b2c5039ea618598a21a5280ee08c5e94deefbd04d61b746b73e87f99b6cef675 pool/main/libx/libxrandr/libxrandr2_1.5.4-1+b4_arm64.deb
+libxrender1 arm64 1:0.9.13-1 e89d28896e6a224d45482358b7b475e23e9ab4eaa7ba09ce79b333d83ea2671e pool/main/libx/libxrender/libxrender1_0.9.13-1_arm64.deb
+libxshmfence1 arm64 1.3.3-1+b2 1518768aaea47932532e27e4786b6c8a170b7d76d2a4e5708c3629eef6ba7262 pool/main/libx/libxshmfence/libxshmfence1_1.3.3-1+b2_arm64.deb
+libxss1 arm64 1:1.2.3-1+b4 c9cdb34041754ec0eea5b21152832a3f501f0737efbe6f6c0f70164376842e8b pool/main/libx/libxss/libxss1_1.2.3-1+b4_arm64.deb
+libxtst6 arm64 2:1.2.6-1 1e5280f1b121ed3cb53f984b7fe60fcf6bb29be0231a3dced5739c62a2980718 pool/main/libx/libxtst/libxtst6_1.2.6-1_arm64.deb
+libz3-4 arm64 4.13.3-1.1 85887321b2ad48a5c94d78a51d68561e5ebe22aae794b94d32316ce839361320 pool/main/z/z3/libz3-4_4.13.3-1.1_arm64.deb
+libzstd1 amd64 1.5.7+dfsg-4 93e7930e4c25b918f1dd980cc1c6d4487654a248f5fa71eacb976ed7bbe954bd pool/main/libz/libzstd/libzstd1_1.5.7+dfsg-4_amd64.deb
+libzstd1 arm64 1.5.7+dfsg-4 e99e6e244d6c80f1c8e96cb68bb04bffc6848b12e3dcc5a35f6a775e4332e936 pool/main/libz/libzstd/libzstd1_1.5.7+dfsg-4_arm64.deb
+linux-libc-dev all 7.3.6-1 5385b22cdd5c7796d1b9b40c3d49e47a30600b799f6c336497bd33d04ebaf97d pool/main/l/linux/linux-libc-dev_7.3.6-1_all.deb
+lsb-base all 11.6 f8bedd167280e76636df3a1bc023cd2906d458916c1af4c1d7912c5b971fc642 pool/main/l/lsb/lsb-base_11.6_all.deb
+mawk amd64 1.3.4.20260302-2 6fcd463ea272c05627d5159716336b53bfa14b35b1ac7ba29a878f0ee1352419 pool/main/m/mawk/mawk_1.3.4.20260302-2_amd64.deb
+media-types all 14.0.0 c835983e7cfeac12fc5db143d5de009444e800ddc40eeb439fb556a6b9e99243 pool/main/m/media-types/media-types_14.0.0_all.deb
+mesa-libgallium arm64 26.2.8-1 e1ced4b4ac9bc6824eca2422534ce1ed08cb8f91e5375611758ec8d6162577f3 pool/main/m/mesa/mesa-libgallium_26.2.8-1_arm64.deb
+netbase all 6.6 7bc354cb841d2e35cd8b581cfdf7383fbe6cfec95c54a619f756499ee3e10a4b pool/main/n/netbase/netbase_6.6_all.deb
+openssl-provider-legacy amd64 3.6.5-1 82b7c056f7dfd91e4eedb1a0738d655867b6e13bd25ce03406e9cf464e9345ad pool/main/o/openssl/openssl-provider-legacy_3.6.5-1_amd64.deb
+openssl-provider-legacy arm64 3.6.5-1 d20c164b2d206a1295df5c8b5cefe9b84846b1e3cfa057639b632245f867d426 pool/main/o/openssl/openssl-provider-legacy_3.6.5-1_arm64.deb
+perl amd64 5.44.0-3 9b9eb5e3759228914887625cdb81ea4060ea106054dc0b3f5d3353df8a7277f7 pool/main/p/perl/perl_5.44.0-3_amd64.deb
+perl-base amd64 5.44.0-3 7c5c1d349c773e0f64fe7634f5e5bc9e547806703cc4904439e177fbfd8d2925 pool/main/p/perl/perl-base_5.44.0-3_amd64.deb
+perl-modules-5.44 all 5.44.0-3 b5dd41388403bcdc5b91f348f765678f72230b8027eb41fa34d7b004b9243ced pool/main/p/perl/perl-modules-5.44_5.44.0-3_all.deb
+python3 amd64 3.14.8-1 e6fbf5486378782f2789a1168c48f11927b470909bcceb44359af966622f9247 pool/main/p/python3-defaults/python3_3.14.8-1_amd64.deb
+python3-minimal amd64 3.14.8-1 c7bd041f484f9c5b5193d7f4c6e1dacd2384543b20b132d6bd15d4c4e1c953c5 pool/main/p/python3-defaults/python3-minimal_3.14.8-1_amd64.deb
+python3.14 amd64 3.14.10-1 96f4d045aeb704d72ed40c0c37099d5035b57d2095f3c9e42ab103344cad05f8 pool/main/p/python3.14/python3.14_3.14.10-1_amd64.deb
+python3.14-minimal amd64 3.14.10-1 a23204aa66be03a9ad427367e75ee2142c60685c8c229bcde0bdde8b421cefb8 pool/main/p/python3.14/python3.14-minimal_3.14.10-1_amd64.deb
+readline-common all 8.3-4 0fbae1769293deda3cf2a349c472bc50302225812d8900def5c9dfa02404ad6d pool/main/r/readline/readline-common_8.3-4_all.deb
+sed amd64 4.9-3 04998e405e5967c4ac599c5e1cce1a31b5441097b478143823ea87a01e879d89 pool/main/s/sed/sed_4.9-3_amd64.deb
+sqlite3 amd64 3.54.1-2 49f2dea4c4ad2393b3ee9bc52d34d2bd9e7b4b60ea507d75711cce1c85cc7763 pool/main/s/sqlite3/sqlite3_3.54.1-2_amd64.deb
+sysvinit-utils arm64 3.18-2 daaedd5c234814904cd848c6bcb58e9b6294a752c59e8f62859ac45788b1bd1c pool/main/s/sysvinit/sysvinit-utils_3.18-2_arm64.deb
+tar amd64 1.35+dfsg-7 e4aae649b837198cf8bbe1e1e9c457882ccf18e4ba1b440021d916fe425619b7 pool/main/t/tar/tar_1.35+dfsg-7_amd64.deb
+tzdata all 2026f-1 7ef210d4dfaca780b16cfbd307c4a38d0408b24e6774bde541a45b8ffe742b9f pool/main/t/tzdata/tzdata_2026f-1_all.deb
+x11-common all 1:7.7+26 f87c8913ba89bf843c5cd31758aef96177122ce6307f327cd868c416f5008015 pool/main/x/xorg/x11-common_7.7+26_all.deb
+xkb-data all 2.48-1 b3b59c1c304c50739f3a8f9589e08d0e1427a0de98dd132d2607ed7a62d31cb9 pool/main/x/xkeyboard-config/xkb-data_2.48-1_all.deb
+xz-utils amd64 5.8.4-1 641c17b9ec4becb5d294cdb80398b25f993f42d6b2b6ee4c02bbfc466c406804 pool/main/x/xz-utils/xz-utils_5.8.4-1_amd64.deb
+zlib1g amd64 1:1.3.dfsg+really1.3.2-4 8506ce550a81ac14b047608e0df121037d9cbb10c3cc28446f68cf8c1d9d31ce pool/main/z/zlib/zlib1g_1.3.dfsg+really1.3.2-4_amd64.deb
+zlib1g arm64 1:1.3.dfsg+really1.3.2-4 aaf9e8cfc7d86771144c660d544806c886a5ae406f97bd50b62588a0718229ab pool/main/z/zlib/zlib1g_1.3.dfsg+really1.3.2-4_arm64.deb
